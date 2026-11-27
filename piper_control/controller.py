@@ -7,6 +7,7 @@ import time
 import uuid
 import numpy as np
 from .planning import Planner, vector
+from .model import matrix_from_pose, pose_from_matrix
 
 
 class RobotController:
@@ -59,6 +60,8 @@ class RobotController:
         self._error = None
         self._epoch = 0
         self._cycle_times = deque(maxlen=max(2, int(rate_hz*2)))
+        self._reference_frame = np.eye(4)
+        self._frame_revision = 0
         self._tracking(False)
 
     def _tracking(self, active):
@@ -127,7 +130,53 @@ class RobotController:
                           control_rate_hz=((len(self._cycle_times)-1)/max(.001, self._cycle_times[-1]-self._cycle_times[0])
                                            if len(self._cycle_times) > 1 else 0.))
             result["errors"] = list(data.get("errors", [])) + ([self._error] if self._error else [])
+            result['frames'] = self.frames()
+            result['tcp_pose_reference'] = (pose_from_matrix(np.linalg.inv(self._reference_frame) @ self.model.forward(q))
+                                            if result['tcp_pose'] is not None else None)
             return result
+
+    def frames(self):
+        with self._lock:
+            return dict(tool=pose_from_matrix(self.model.tool_transform),
+                        reference=pose_from_matrix(self._reference_frame), revision=self._frame_revision)
+
+    def configure_frames(self, tool=None, reference=None):
+        # Neither coordinate editing nor reading a new TCP commands the joints.
+        tool_matrix = matrix_from_pose(tool) if tool is not None else None
+        reference_matrix = matrix_from_pose(reference) if reference is not None else None
+        if tool_matrix is not None and np.linalg.norm(tool_matrix[:3, 3]) > 1:
+            raise ValueError('Tool offset must be within 1 m of its mounting frame')
+        with self._lock:
+            if self._plan is not None or self._stream_time is not None:
+                raise RuntimeError('Stop motion before changing tool or reference frames')
+            if tool_matrix is not None:
+                self.model.tool_transform = tool_matrix
+                self.model.tcp_offset = tool_matrix[:3, 3].copy()
+            if reference_matrix is not None:
+                self._reference_frame = reference_matrix
+            self._epoch += 1  # Invalidate any concurrently prepared old-frame plan.
+            self._frame_revision += 1
+            return self.frames()
+
+    def _base_pose(self, pose, frame):
+        if frame not in ('base', 'reference'):
+            raise ValueError('Pose frame must be base or reference')
+        matrix = matrix_from_pose(pose)
+        return pose_from_matrix(self._reference_frame @ matrix if frame == 'reference' else matrix)
+
+    def gripper(self, width, effort=1.):
+        if not all(math.isfinite(v) and v >= 0 for v in (width, effort)):
+            raise ValueError('Gripper width and effort must be finite and nonnegative')
+        with self._lock:
+            data = self._ready()
+            gripper = data.get('gripper', {})
+            if width > gripper.get('max_width', math.inf) or effort > gripper.get('max_effort', math.inf):
+                raise ValueError('Gripper command exceeds advertised device limits')
+            command = getattr(self.backend, 'command_gripper', None)
+            if command is None:
+                raise RuntimeError('This backend has no gripper')
+            command(width, effort)
+            return dict(accepted=True, width=width, effort=effort)
 
     def info(self):
         data = self.model.metadata()
@@ -146,6 +195,12 @@ class RobotController:
                     units={"position":"m", "joint":"rad", "orientation":"quaternion_xyzw",
                            "time":"s", "effort":"Nm"},
                     capabilities=["servo_joints", "servo_pose", "servo_twist", "trajectory", "movej", "movel", "movec"])
+        data['frames'] = self.frames()
+        data['capabilities'] += ['tool_configuration', 'reference_frame']
+        gripper = self.backend.read().get('gripper', {})
+        data['gripper'] = {k: gripper.get(k) for k in ('available', 'max_width', 'max_effort', 'effort_unit')}
+        if gripper.get('available'):
+            data['capabilities'].append('gripper')
         return data
 
     def _settling_speed(self, velocity, now):
@@ -239,13 +294,17 @@ class RobotController:
         start, epoch = self._prepare()
         return self._submit(self.planner.trajectory(start, points, joint_names), "trajectory", epoch)
 
-    def movel(self, pose, duration=None, speed=.03, angular_speed=.3):
-        start, epoch = self._prepare()
+    def movel(self, pose, duration=None, speed=.03, angular_speed=.3, frame='base'):
+        with self._lock:
+            start, epoch = self._prepare()
+            pose = self._base_pose(pose, frame)
         return self._submit(self.planner.cartesian(start, pose, duration=duration, speed=speed,
                                                   angular_speed=angular_speed), "movel", epoch)
 
-    def movec(self, via, pose, duration=None, speed=.03, angular_speed=.3):
-        start, epoch = self._prepare()
+    def movec(self, via, pose, duration=None, speed=.03, angular_speed=.3, frame='base'):
+        with self._lock:
+            start, epoch = self._prepare()
+            via, pose = self._base_pose(via, frame), self._base_pose(pose, frame)
         return self._submit(self.planner.cartesian(start, pose, via, duration, speed, angular_speed), "movec", epoch)
 
     def motion(self, motion_id):
@@ -268,12 +327,13 @@ class RobotController:
             self._mode, self._error = "servo_joints", None
         return {"accepted": True}
 
-    def servo_pose(self, pose):
+    def servo_pose(self, pose, frame='base'):
         from .planning import pose_matrix
         with self._lock:
             data = self._ready()
             seed = self._command_start(data)
             epoch = self._epoch
+            pose = self._base_pose(pose, frame)
         q = self.model.inverse(pose_matrix(pose), seed)
         with self._lock:
             if epoch != self._epoch:
@@ -283,11 +343,14 @@ class RobotController:
             return result
 
     def servo_twist(self, linear, angular, frame="base"):
-        if frame not in ("base", "tool"):
-            raise ValueError("twist frame must be base or tool")
+        if frame not in ("base", "tool", "reference"):
+            raise ValueError("twist frame must be base, tool or reference")
         v, w = vector(linear, 3, "linear"), vector(angular, 3, "angular")
         with self._lock:
             data = self._ready()
+            if frame == 'reference':
+                v, w = self._reference_frame[:3, :3] @ v, self._reference_frame[:3, :3] @ w
+                frame = 'base'
             if self._stream_time is None:
                 self._q = self._command_start(data)
             self._cancel()

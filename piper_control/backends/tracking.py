@@ -354,6 +354,7 @@ class TrackingBackend:
             time_aligned=self._aligned_mapping, rate=self.mapper.rate, cutoff_hz=self.mapper.cutoff_hz,
         )
         state['extra']['tracking_feedforward'] = self.feedforward.last.copy()
+        state['extra']['tracking_feedforward']['friction_scale'] = getattr(self.feedforward, 'scale', None)
         state['extra']['tracking_damping'] = dict(hold=self._hold_kd, moving=self._moving_kd,
                                                  command=list(self.raw.kd), ramp_rate=self._gain_rate)
         state['extra']['position_integral'] = dict(gains=self.integral.gains, bias=self.integral.bias,

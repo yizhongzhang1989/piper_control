@@ -65,6 +65,9 @@ export class RobotViewer {
     this.tcpAxes = new THREE.AxesHelper(0.075);
     this.tcpAxes.visible = false;
     this.scene.add(this.tcpAxes);
+    this.referenceAxes = new THREE.AxesHelper(.1);
+    this.referenceAxes.visible = false;
+    this.scene.add(this.referenceAxes);
     this.trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: '#4b99cf', transparent: true, opacity: 0.75}));
     this.scene.add(this.trail);
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -123,6 +126,21 @@ export class RobotViewer {
     if (this.robot && state.positions) {
       const names = state.joint_names || Object.keys(this.robot.joints).slice(0, state.positions.length);
       names.forEach((name, i) => this.robot.setJointValue(name, state.positions[i] + (this.angleOffsets[i] || 0)));
+    }
+    if (this.robot && Number.isFinite(state.gripper?.width)) {
+      this.robot.setJointValue('joint7', state.gripper.width/2);
+      this.robot.setJointValue('joint8', -state.gripper.width/2);
+    }
+    if (state.frames?.reference) {
+      this.referenceAxes.visible = true;
+      this.referenceAxes.position.fromArray(state.frames.reference.position);
+      this.referenceAxes.quaternion.fromArray(state.frames.reference.orientation);
+      if (this.frameRevision !== state.frames.revision) {
+        this.trailPoints = [];
+        this.trail.geometry.dispose();
+        this.trail.geometry = new THREE.BufferGeometry();
+        this.frameRevision = state.frames.revision;
+      }
     }
     const pose = state.tcp_pose;
     if (!pose?.position || !pose?.orientation) return;

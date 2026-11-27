@@ -93,6 +93,8 @@ class SimulationBackend(BulletModel):
         self._plant_friction = np.zeros(6)
         self._effective_kp, self._effective_kd = self.kp.copy(), self.kd.copy()
         super().__init__(self.model)
+        self._gripper_target = 0.
+        self._gripper_effort = 1.
         self._enabled = False
         self._last_feedback = time.monotonic()
         try:
@@ -171,6 +173,13 @@ class SimulationBackend(BulletModel):
         self._target_velocity = finite_vector(
             velocities if velocities is not None else np.zeros(6), 6, "velocities"
         ).copy()
+
+    def command_gripper(self, width, effort):
+        if len(self._finger_slots) != 2:
+            raise RuntimeError('This model has no parallel gripper')
+        if not all(math.isfinite(v) for v in (width, effort)) or not 0 <= width <= .07 or not 0 <= effort <= 5:
+            raise ValueError('Gripper command is outside device limits')
+        self._gripper_target, self._gripper_effort = width, effort
 
     def step(self, dt: float):
         if not self._connected:
@@ -257,9 +266,12 @@ class SimulationBackend(BulletModel):
                 # a unique rigid-body mass model. Add their difference as an
                 # explicit estimated plant load; retain the URDF mass matrix.
                 torque[self._arm_slots] = self._efforts - self._plant_friction - gravity_disturbance
-                for slot in self._finger_slots:
-                    torque[slot] += -100 * q[slot] - 2 * dq[slot]
-                    torque[slot] = np.clip(torque[slot], -10, 10)
+                for finger, slot in enumerate(self._finger_slots):
+                    target = self._gripper_target * (.5 if finger == 0 else -.5)
+                    torque[slot] += 1000 * (target-q[slot]) - 10 * dq[slot]
+                    # Nominal simulated drive effort; SDK effort is not a calibrated force.
+                    limit = self._gripper_effort * 2
+                    torque[slot] = np.clip(torque[slot], -limit, limit)
                 self._p.setJointMotorControlArray(
                     self._body, self._movable, self._p.TORQUE_CONTROL,
                     forces=torque.tolist(), physicsClientId=self._client,
@@ -271,6 +283,8 @@ class SimulationBackend(BulletModel):
         if not self._connected:
             return {"connected": False, "enabled": False, "errors": ["simulation closed"]}
         states = self._p.getJointStates(self._body, self._arm, physicsClientId=self._client)
+        fingers = [self._p.getJointState(self._body, self._movable[s], physicsClientId=self._client)
+                   for s in self._finger_slots]
         return {
             "positions": [state[0] for state in states],
             "velocities": [state[1] for state in states],
@@ -279,6 +293,11 @@ class SimulationBackend(BulletModel):
             "connected": True,
             "feedback_age": time.monotonic() - self._last_feedback,
             "errors": [],
+            'gripper': dict(available=len(fingers)==2, connected=True, enabled=self._enabled and self._gripper_effort>0,
+                width=float(fingers[0][0]-fingers[1][0]) if len(fingers)==2 else None,
+                velocity=float(fingers[0][1]-fingers[1][1]) if len(fingers)==2 else None,
+                effort=None, target=dict(width=self._gripper_target, effort=self._gripper_effort),
+                max_width=.07, max_effort=5., effort_unit='SDK effort scale; simulated drive approximation'),
             "simulation": {
                 "engine": "PyBullet DIRECT",
                 "dynamics": "URDF inertia and gravity with torque-controlled joints",
@@ -288,6 +307,8 @@ class SimulationBackend(BulletModel):
                 "gravity_model": "upstream calibrated joint-load estimate" if self._gravity_model else "URDF",
                 "friction_model": "upstream fitted moving-friction load and compensation" if self._friction_model else "none",
                 "friction_scale": self._friction_scale,
+                'gravity_scale': self._gravity_scale,
+                'command_kp': self.kp.tolist(),
                 "reference_friction_scale": self._reference_friction_scale,
                 "hold_kd": self._hold_kd.tolist(),
                 "moving_kd": self._moving_kd.tolist(),

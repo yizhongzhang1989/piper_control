@@ -1,0 +1,49 @@
+{
+  "hardware_api": "http://localhost:8090",
+  "native_driver_preserved": true,
+  "joint_hold_target_preserved": true,
+  "max_joint_feedback_change_rad": 0.0,
+  "frame_restore": {
+    "tool": {
+      "position": [
+        0.0,
+        0.0,
+        0.16
+      ],
+      "orientation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    "reference": {
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "orientation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    "revision": 2
+  },
+  "gripper_before": {
+    "width": -0.0024,
+    "velocity": null,
+    "effort": null,
+    "available": true,
+    "connected": true,
+    "enabled": false,
+    "target": null,
+    "max_width": 0.07,
+    "max_effort": 5.0,
+    "effort_unit": "SDK effort scale (not certified contact force)"
+  },
+  "gripper_movement_tested": false,
+  "gripper_note": "Negative reported width -2.4 mm and an attached tool visible; no opening/closing command issued in this check."
+}

@@ -1,3 +1,4 @@
+import {setupWorkbench} from './workbench.js';
 import {RobotViewer} from './viewer.js';
 
 const $ = id => document.getElementById(id);
@@ -116,19 +117,22 @@ function copyJoints() {
   });
 }
 
+function activePose() { return $('motion-frame')?.value === 'reference' ? state?.tcp_pose_reference : state?.tcp_pose; }
+function frameOption() { return state?.frames ? {frame: $('motion-frame').value} : {}; }
+
 function copyTCP() {
-  if (!state?.tcp_pose) return;
-  state.tcp_pose.position.forEach((value, i) => { $(`tcp-p-${i}`).value = fmt(value, 5); });
-  rpyFromQuaternion(state.tcp_pose.orientation).forEach((value, i) => { $(`tcp-r-${i}`).value = fmt(value / RAD, 3); });
+  if (!activePose()) return;
+  activePose().position.forEach((value, i) => { $(`tcp-p-${i}`).value = fmt(value, 5); });
+  rpyFromQuaternion(activePose().orientation).forEach((value, i) => { $(`tcp-r-${i}`).value = fmt(value / RAD, 3); });
 }
 
 function copyArc() {
-  if (!state?.tcp_pose) return;
-  state.tcp_pose.position.forEach((value, i) => {
+  if (!activePose()) return;
+  activePose().position.forEach((value, i) => {
     $(`arc-via-${i}`).value = fmt(value, 5);
     $(`arc-target-${i}`).value = fmt(value, 5);
   });
-  rpyFromQuaternion(state.tcp_pose.orientation).forEach((value, i) => {
+  rpyFromQuaternion(activePose().orientation).forEach((value, i) => {
     $(`arc-via-r-${i}`).value = fmt(value / RAD, 3);
     $(`arc-target-r-${i}`).value = fmt(value / RAD, 3);
   });
@@ -181,6 +185,7 @@ function updateState(next) {
   if (!initialized && next.positions?.length) {
     copyJoints(); copyTCP(); copyArc(); initialized = true;
   }
+  updateWorkbench(next);
   viewer?.update(next);
   const time = typeof next.timestamp === 'number' ? new Date(next.timestamp * 1000) : new Date(next.timestamp || Date.now());
   $('telemetry-stamp').textContent = `更新于 ${time.toLocaleTimeString('zh-CN', {hour12: false})}`;
@@ -214,6 +219,12 @@ fields('arc-target-inputs', 'arc-target', ['X', 'Y', 'Z'], 'any');
 fields('arc-via-orientation-inputs', 'arc-via-r', ['Roll', 'Pitch', 'Yaw'], 'any');
 fields('arc-target-orientation-inputs', 'arc-target-r', ['Roll', 'Pitch', 'Yaw'], 'any');
 $('arc-rotate').onchange = () => { $('arc-orientation-fields').hidden = !$('arc-rotate').checked; };
+const updateWorkbench = setupWorkbench({request, feedback, state:()=>state, fields, vector:readVector, quaternion:quaternionFromRPY, rpy:rpyFromQuaternion, fmt});
+$('motion-frame').onchange = () => {
+  const label = $('motion-frame').value === 'reference' ? 'm · 用户参考坐标' : 'm · 基座坐标系';
+  ['tcp-position-inputs','arc-via-inputs','arc-target-inputs'].forEach(id => { $(id).previousElementSibling.querySelector('span').textContent = label; });
+  copyTCP(); copyArc();
+};
 buildJointRows(['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6'], []);
 setConnected(false, '正在连接');
 
@@ -245,17 +256,17 @@ $('tcp-form').onsubmit = event => {
   event.preventDefault();
   if (!connected || !state?.enabled) return;
   const pose = {position: readVector('tcp-p'), orientation: quaternionFromRPY(readVector('tcp-r').map(v => v * RAD))};
-  command('/api/movel', {pose, speed: Number($('tcp-speed').value),
+  command('/api/movel', {pose, ...frameOption(), speed: Number($('tcp-speed').value),
     angular_speed: Number($('tcp-angular-speed').value) * RAD}, '直线轨迹已提交');
 };
 
 $('arc-form').onsubmit = event => {
   event.preventDefault();
   if (!connected || !state?.enabled || !state?.tcp_pose) return;
-  const orientation = [...state.tcp_pose.orientation];
+  const orientation = [...activePose().orientation];
   const viaOrientation = $('arc-rotate').checked ? quaternionFromRPY(readVector('arc-via-r').map(v => v * RAD)) : orientation;
   const targetOrientation = $('arc-rotate').checked ? quaternionFromRPY(readVector('arc-target-r').map(v => v * RAD)) : orientation;
-  command('/api/movec', {
+  command('/api/movec', { ...frameOption(),
     via: {position: readVector('arc-via'), orientation: viaOrientation},
     pose: {position: readVector('arc-target'), orientation: targetOrientation},
     speed: Number($('arc-speed').value),

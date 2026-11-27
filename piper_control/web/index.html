@@ -43,6 +43,7 @@
 
       <aside class="control-card" aria-label="机械臂控制">
         <div class="card-heading"><div><span class="eyebrow">CONTROL</span><h2>运动调试</h2></div><span class="manual-tag">手动指令</span></div>
+        <div class="workbench-body coordinate-selector"><label>TCP 运动输入坐标<select id="motion-frame"><option value="base">机械臂基座</option><option value="reference">用户参考坐标</option></select></label></div>
         <div class="tabs" role="tablist" aria-label="运动类型"><button id="tab-joints" class="active" role="tab" aria-selected="true" aria-controls="panel-joints" data-tab="joints">关节</button><button id="tab-tcp" role="tab" aria-selected="false" aria-controls="panel-tcp" data-tab="tcp">TCP 直线</button><button id="tab-arc" role="tab" aria-selected="false" aria-controls="panel-arc" data-tab="arc">TCP 圆弧</button></div>
 
         <form id="joint-form" class="control-panel" autocomplete="off">
@@ -88,6 +89,26 @@
       </aside>
     </main>
 
+    <section class="workbench-grid" aria-label="工具与坐标设置">
+      <section class="control-card workbench-card">
+        <div class="card-heading"><div><span class="eyebrow">GRIPPER</span><h2>夹爪</h2></div><span id="gripper-state">等待反馈</span></div>
+        <div class="workbench-body"><strong class="gripper-reading" id="gripper-actual">—</strong><p id="gripper-force">等待反馈</p>
+        <form id="gripper-form"><label>目标开口 / mm<input id="gripper-width" type="number" min="0" max="70" step="0.1" value="20" required></label><label>驱动力度 / SDK 刻度<input id="gripper-effort" type="number" min="0" max="5" step="0.1" value="1" required></label><div class="workbench-actions"><button class="button primary" id="gripper-send">移动夹爪</button><button type="button" class="button subtle" id="gripper-copy">读取宽度</button></div></form>
+        <div class="workbench-actions"><button class="button subtle" id="gripper-open">全开 70 mm</button><button class="button subtle" id="gripper-close">闭合</button></div><p class="panel-note">力度是设备控制刻度，不能视作已标定的接触力。</p></div>
+      </section>
+      <section class="control-card workbench-card">
+        <div class="card-heading"><div><span class="eyebrow">FRAMES</span><h2>TCP 与参考坐标</h2></div><button class="text-button" id="read-frames">读取设置</button></div>
+        <div class="workbench-body"><p id="frame-status" class="panel-note">等待设置</p>
+        <form id="frames-form"><details open><summary>工具 TCP · 相对原 link6 安装坐标</summary><p class="panel-note">改变控制点，不移动机械臂。平移 / m，旋转 / °。</p><div class="three-fields" id="tool-position"></div><div class="three-fields" id="tool-rotation"></div></details>
+        <details><summary>用户参考坐标 · 相对基座</summary><p class="panel-note">定义输入坐标的原点和方向。平移 / m，旋转 / °。</p><div class="three-fields" id="reference-position"></div><div class="three-fields" id="reference-rotation"></div><div class="workbench-actions"><button type="button" class="button subtle" id="reference-current">以当前 TCP 为原点</button><button type="button" class="button subtle" id="reference-base">重置为基座</button></div></details>
+        <button id="apply-frames" class="button primary">应用坐标设置</button></form></div>
+      </section>
+    </section>
+    <section class="telemetry-card"><div class="card-heading"><div><span class="eyebrow">CONTROL HEALTH</span><h2>控制与补偿状态</h2></div><span id="driver-ready">—</span></div>
+      <div class="health-grid"><div>控制循环<strong id="loop-rate">—</strong></div><div>CAN 接收<strong id="can-rate">—</strong></div><div>原驱动重力比例<strong id="gravity-status">—</strong></div><div>原驱动摩擦比例<strong id="friction-status">—</strong></div><div>目标速度摩擦前馈<strong id="feedforward-status">—</strong></div></div>
+<div class="table-scroll"><table><thead><tr><th>关节</th><th>下发 Kp</th><th>下发 Kd</th><th>实际应用 Kp</th><th>实际应用 Kd</th></tr></thead><tbody><tr><td>J1</td><td id="gain-0-0">—</td><td id="gain-0-1">—</td><td id="gain-0-2">—</td><td id="gain-0-3">—</td></tr><tr><td>J2</td><td id="gain-1-0">—</td><td id="gain-1-1">—</td><td id="gain-1-2">—</td><td id="gain-1-3">—</td></tr><tr><td>J3</td><td id="gain-2-0">—</td><td id="gain-2-1">—</td><td id="gain-2-2">—</td><td id="gain-2-3">—</td></tr><tr><td>J4</td><td id="gain-3-0">—</td><td id="gain-3-1">—</td><td id="gain-3-2">—</td><td id="gain-3-3">—</td></tr><tr><td>J5</td><td id="gain-4-0">—</td><td id="gain-4-1">—</td><td id="gain-4-2">—</td><td id="gain-4-3">—</td></tr><tr><td>J6</td><td id="gain-5-0">—</td><td id="gain-5-1">—</td><td id="gain-5-2">—</td><td id="gain-5-3">—</td></tr></tbody></table></div>
+      <details class="workbench-body"><summary>驱动、增益与补偿的完整当前状态</summary><pre id="diagnostic-json"></pre></details>
+    </section>
     <section class="telemetry-card" aria-label="实时关节数据">
       <div class="telemetry-heading"><div><span class="eyebrow">TELEMETRY</span><h2>关节反馈</h2></div><span id="telemetry-stamp">—</span></div>
       <div class="table-scroll"><table><thead><tr><th>关节</th><th>位置 <span>rad</span></th><th>角度 <span>°</span></th><th>速度 <span>rad/s</span></th><th>力矩 <span>N·m</span></th><th class="travel-heading">关节行程</th></tr></thead><tbody id="telemetry-body"></tbody></table></div>

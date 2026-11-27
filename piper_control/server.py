@@ -36,6 +36,7 @@ class MoveL(Request):
     duration: Positive | None = None
     speed: Positive = .03
     angular_speed: Positive = .3
+    frame: Literal['base', 'reference'] = 'base'
 
 
 class MoveC(MoveL):
@@ -44,12 +45,23 @@ class MoveC(MoveL):
 
 class ServoPose(Request):
     pose: Pose
+    frame: Literal['base', 'reference'] = 'base'
+
+
+class Frames(Request):
+    tool: Pose | None = None
+    reference: Pose | None = None
+
+
+class Gripper(Request):
+    width: Annotated[float, Field(ge=0, allow_inf_nan=False)]
+    effort: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 1.
 
 
 class Twist(Request):
     linear: Annotated[list[Finite], Field(min_length=3, max_length=3)]
     angular: Annotated[list[Finite], Field(min_length=3, max_length=3)]
-    frame: Literal["base", "tool"] = "base"
+    frame: Literal["base", "tool", "reference"] = "base"
 
 
 class Point(Request):
@@ -111,6 +123,18 @@ def create_app(controller, ros_bridge=None):
     @app.post("/api/movej")
     def movej(req: MoveJ):
         return controller.movej(**req.model_dump())
+
+    @app.get('/api/frames')
+    def frames():
+        return controller.frames()
+
+    @app.post('/api/frames')
+    def configure_frames(req: Frames):
+        return controller.configure_frames(**req.model_dump())
+
+    @app.post('/api/gripper')
+    def gripper(req: Gripper):
+        return controller.gripper(**req.model_dump())
 
     @app.post("/api/movel")
     def movel(req: MoveL):

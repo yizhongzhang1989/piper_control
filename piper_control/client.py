@@ -18,6 +18,9 @@ class RobotClient:
     def enable(self): return self._request("POST", "enable")
     def disable(self): return self._request("POST", "disable")
     def stop(self): return self._request("POST", "stop")
+    def frames(self): return self._request('GET', 'frames')
+    def configure_frames(self, **frames): return self._request('POST', 'frames', json=frames)
+    def gripper(self, width, effort=1.): return self._request('POST', 'gripper', json=dict(width=width, effort=effort))
     def motion(self, motion_id): return self._request("GET", "motions/"+motion_id)
     def movej(self, positions, duration=None):
         return self._request("POST", "movej", json=dict(positions=list(positions), duration=duration))
@@ -29,8 +32,8 @@ class RobotClient:
         return self._request("POST", "trajectory", json=dict(points=points, joint_names=joint_names))
     def servo_joints(self, positions):
         return self._request("POST", "stream/joints", json=dict(positions=list(positions)))
-    def servo_pose(self, pose):
-        return self._request("POST", "stream/tcp", json=dict(pose=pose))
+    def servo_pose(self, pose, frame='base'):
+        return self._request("POST", "stream/tcp", json=dict(pose=pose, frame=frame))
     def servo_twist(self, linear, angular=(0,0,0), frame="base"):
         return self._request("POST", "stream/twist", json=dict(linear=list(linear), angular=list(angular), frame=frame))
     def wait(self, motion, timeout=None):

@@ -191,3 +191,31 @@ with RobotClient("http://127.0.0.1:8088") as robot:
 `RobotClient` 同样提供 `trajectory`、`movel`、`movec`、`servo_joints`、`servo_pose`、`servo_twist`、`stop`、`disable`。`wait` 遇到取消、中止或客户端超时会抛出异常。关闭客户端或等待超时不会自动取消服务器上已提交的规划运动；需明确调用 `stop`。
 
 HTTP 参数错误、不可达和超限为 422；机器人未使能、反馈失效、已有运动或并发命令变化为 409；未知任务 ID 为 404。错误正文为 `{"detail":...}`，Pydantic 请求校验错误的 `detail` 为结构化列表。控制器拒绝的命令不会提交为新轨迹。
+
+## 工具 TCP、参考坐标与夹爪
+
+`GET /api/frames` 返回 `tool`（原 link6 安装坐标→工具 TCP）、`reference`
+（基座→用户参考坐标）和 `revision`。`POST /api/frames` 可提交其中一个或两个位姿，
+均使用 m 和 xyzw 四元数。仅允许空闲时修改，不改变关节保持目标；目前为会话设置。
+`/api/state.frames` 同步设置，`tcp_pose` 始终在基座中，`tcp_pose_reference` 则在用户参考系中。
+
+`movel`、`movec`、`servo_pose` 请求新增可选 `frame: "base" | "reference"`，默认
+仍是 `base`；WebSocket TCP 消息使用同样字段。Twist 另支持 `frame: "reference"`，
+线速度/角速度在该系的轴方向表达，转动中心保持在当前 TCP，不因原点平移增加额外速度。
+修改坐标会使尚未提交的旧坐标轨迹失效，运行中的轨迹或实时流不能同时修改坐标。
+
+`POST /api/gripper` 接收 `width`（总开口，m）和 `effort`。接口不限制具体设备的
+最大尺寸，而根据后端公布的 `max_width` / `max_effort` 检查。当前 Piper 为 0–0.07 m、
+0–5 SDK 力度刻度；此刻度不是已标定的接触力。返回 `accepted` 只表示已发出指令，
+实际宽度、速度、使能和反馈新鲜度见 `/api/state.gripper`，不能把目标值当作测量值。
+可用能力也在 `/api/info.capabilities` 和 `gripper` 中公布。
+
+```python
+robot.gripper(width=0.02, effort=1.0)
+robot.configure_frames(reference=robot.state()['tcp_pose'])
+robot.movel({'position': [0.01, 0, 0], 'orientation': [0, 0, 0, 1]},
+            frame='reference', speed=0.02)
+```
+
+Dashboard 包含开合和读取宽度、工具平移/旋转、以当前 TCP 定义参考原点、输入坐标
+选择器及基座/工具/参考轴三维显示。改变输入坐标时会重新读取对应坐标系中的目标。

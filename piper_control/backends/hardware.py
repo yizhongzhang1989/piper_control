@@ -162,7 +162,7 @@ class HardwareBackend:
             from rclpy.signals import SignalHandlerOptions
             from sensor_msgs.msg import JointState
             from std_msgs.msg import String
-            from piper_x_interfaces.msg import ArmStatus, MitCommand
+            from piper_x_interfaces.msg import ArmStatus, MitCommand, GripperCommand
             from piper_x_interfaces.srv import ConfigureArm, Enable, SetMode
         except ImportError as exc:
             raise RuntimeError(
@@ -171,6 +171,10 @@ class HardwareBackend:
             ) from exc
         self._rclpy = rclpy
         self._MitCommand, self._Enable, self._SetMode = MitCommand, Enable, SetMode
+        self._GripperCommand = GripperCommand
+        self._gripper_feedback = None
+        self._gripper_received = 0.
+        self._gripper_target = None
         self._ConfigureArm = ConfigureArm
         self._context = Context()
         rclpy.init(context=self._context, signal_handler_options=SignalHandlerOptions.NO)
@@ -181,6 +185,7 @@ class HardwareBackend:
         self._node.create_subscription(String, topic("control_state"), self._on_control, 1)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self._publisher = self._node.create_publisher(MitCommand, topic("command/mit"), qos)
+        self._gripper_publisher = self._node.create_publisher(GripperCommand, topic('command/gripper'), qos)
         self._enable_client = self._node.create_client(Enable, topic("enable_srv"))
         self._mode_client = self._node.create_client(SetMode, topic("set_mode"))
         self._configure_client = self._node.create_client(ConfigureArm, topic("configure_arm"))
@@ -222,6 +227,13 @@ class HardwareBackend:
             self._velocities = [float(msg.velocity[i]) for i in order] if len(msg.velocity) > max(order) else []
             self._efforts = [float(msg.effort[i]) for i in order] if len(msg.effort) > max(order) else []
             self._joint_received = time.monotonic()
+            if 'gripper' in indexes:
+                i = indexes['gripper']
+                if len(msg.position) > i:
+                    self._gripper_feedback = dict(width=float(msg.position[i]),
+                        velocity=float(msg.velocity[i]) if len(msg.velocity) > i else None,
+                        effort=float(msg.effort[i]) if len(msg.effort) > i else None)
+                    self._gripper_received = time.monotonic()
 
     def _on_status(self, msg):
         with self._lock:
@@ -265,11 +277,20 @@ class HardwareBackend:
             connected = self._positions is not None and age < 0.2 and status_age < 0.2
             command_ready = bool(connected and enabled and self._ready_since is not None
                                  and now - self._ready_since >= .1)
+            grip_ages = list(status.feedback_age) if status is not None else []
+            gripper_fresh = len(grip_ages) > 3 and 0 <= grip_ages[3] and grip_ages[3]+status_age < .2
             return {
                 "positions": list(self._positions or []), "velocities": list(self._velocities),
                 "efforts": list(self._efforts), "enabled": enabled, "connected": connected,
                 "feedback_age": age if math.isfinite(age) else None, "errors": errors,
                 "command_ready": command_ready,
+                'gripper': dict(getattr(self, '_gripper_feedback', None) or {},
+                    available=self.config['end_effector'] in ('gripper', 'gripper_with_wrench'),
+                    connected=bool(gripper_fresh and status and getattr(status, 'gripper_valid', False)
+                        and now-getattr(self, '_gripper_received', 0.) < .2),
+                    enabled=bool(status and getattr(status, 'gripper_enabled', False)),
+                    target=getattr(self, '_gripper_target', None), max_width=.07, max_effort=5.,
+                    effort_unit='SDK effort scale (not certified contact force)'),
                 "extra": {"can_port": self.config["can_port"], "namespace": self.namespace,
                           "firmware": None if status is None else {
                               "ctrl_mode": int(status.ctrl_mode), "mode_feedback": int(status.mode_feedback),
@@ -282,6 +303,17 @@ class HardwareBackend:
                           "driver": copy.deepcopy(self._control), "status_age": status_age if math.isfinite(status_age) else None,
                           "driver_pid": self.driver_process.pid if self.driver_process else None},
             }
+
+    def command_gripper(self, width, effort):
+        state = self.read()
+        if not state['gripper']['available'] or not state['gripper']['connected']:
+            raise RuntimeError('Fresh gripper feedback required')
+        if not all(math.isfinite(v) for v in (width, effort)) or not 0 <= width <= .07 or not 0 <= effort <= 5:
+            raise ValueError('Gripper command is outside device limits')
+        message = self._GripperCommand()
+        message.width, message.effort = float(width), float(effort)
+        self._gripper_publisher.publish(message)
+        self._gripper_target = dict(width=width, effort=effort)
 
     def command(self, q, dq=None, torque=None):
         values = list(map(float, q))
