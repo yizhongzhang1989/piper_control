@@ -1,0 +1,249 @@
+{
+  "date": "2026-11-27",
+  "scope": "Dashboard UI redesign; hardware display only, simulation interaction checks",
+  "screens": [
+    [
+      1920,
+      1080
+    ],
+    [
+      1440,
+      1000
+    ],
+    [
+      1280,
+      800
+    ],
+    [
+      1024,
+      768
+    ],
+    [
+      768,
+      1024
+    ],
+    [
+      390,
+      844
+    ],
+    [
+      360,
+      800
+    ]
+  ],
+  "workspaces": [
+    "control",
+    "frames",
+    "parameters",
+    "calibration",
+    "health"
+  ],
+  "horizontal_overflow": false,
+  "simulation": {
+    "checks": [
+      "Workspace navigation never sends robot commands",
+      "Keyboard tabs and drafts survive workspace changes",
+      "Invalid hidden parameter reveals its category without sending",
+      "Parameter apply and restore retain the joint hold target",
+      "Joint target form executes through the public API",
+      "Joint and TCP incremental controls execute and settle",
+      "Gripper control remains accessible in the motion inspector",
+      "Coordinate editing and reference-frame linear motion work",
+      "Rejected arc input is shown globally after workspace navigation",
+      "Calibration modes expose the appropriate prerequisites",
+      "All five workspaces fit seven screen sizes without horizontal overflow",
+      "No JavaScript runtime errors"
+    ],
+    "posts": [
+      {
+        "url": "http://127.0.0.1:8092/api/settings",
+        "body": {
+          "changes": {
+            "motor.kp": [
+              51.01,
+              64,
+              60,
+              32,
+              3,
+              3
+            ]
+          },
+          "revision": 0
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/settings",
+        "body": {
+          "changes": {
+            "motor.kp": [
+              51,
+              64,
+              60,
+              32,
+              3,
+              3
+            ]
+          },
+          "revision": 1
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/enable",
+        "body": {}
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/movej",
+        "body": {
+          "positions": [
+            0.003490658503988659,
+            0.5000368306963754,
+            -0.5000368306963754,
+            0,
+            0.20001473227855018,
+            0
+          ],
+          "duration": 1
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/movej",
+        "body": {
+          "positions": [
+            0.020943951023931956,
+            0.5000368306963754,
+            -0.5000368306963754,
+            0,
+            0.20001473227855018,
+            0
+          ],
+          "duration": 0.5
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/movel",
+        "body": {
+          "pose": {
+            "position": [
+              0.3059792472631846,
+              -0.03134246984860926,
+              0.3610614022372385
+            ],
+            "orientation": [
+              0.4288263551408191,
+              -0.5229570100586762,
+              0.5614242258308504,
+              -0.47689281963283975
+            ]
+          },
+          "frame": "base",
+          "speed": 0.02,
+          "angular_speed": 0.1
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/gripper",
+        "body": {
+          "width": 0.04,
+          "effort": 1
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/frames",
+        "body": {
+          "tool": {
+            "position": [
+              0,
+              0,
+              0.16
+            ],
+            "orientation": [
+              0,
+              0,
+              0,
+              1
+            ]
+          },
+          "reference": {
+            "position": [
+              0.305979,
+              -0.031342,
+              0.361061
+            ],
+            "orientation": [
+              -0.4288265618860511,
+              0.5229569176430737,
+              -0.5614242634299541,
+              0.47689269080410307
+            ]
+          }
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/movel",
+        "body": {
+          "pose": {
+            "position": [
+              0.003,
+              0,
+              0
+            ],
+            "orientation": [
+              0,
+              0,
+              0,
+              1
+            ]
+          },
+          "frame": "reference",
+          "speed": 0.1,
+          "angular_speed": 3.141592653589793
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8092/api/movec",
+        "body": {
+          "frame": "reference",
+          "via": {
+            "position": [
+              0.003,
+              0,
+              0
+            ],
+            "orientation": [
+              1.390320046704984e-10,
+              3.405425685070384e-09,
+              -6.749250033685244e-11,
+              1
+            ]
+          },
+          "pose": {
+            "position": [
+              0.003,
+              0,
+              0
+            ],
+            "orientation": [
+              1.390320046704984e-10,
+              3.405425685070384e-09,
+              -6.749250033685244e-11,
+              1
+            ]
+          },
+          "speed": 0.1,
+          "angular_speed": 3.141592653589793
+        }
+      }
+    ],
+    "page_errors": []
+  },
+  "details": {
+    "hardware_false_booleans_remain_valid": true,
+    "disconnect_disables_controls": true,
+    "reconnect_restores_controls": true,
+    "hardware_api_writes": [],
+    "profile_preview_edits_switch_to_parameter_apply": true,
+    "profile_restore_preserves_hash_revision_and_hold": true,
+    "page_errors": []
+  },
+  "final_capture_page_errors": []
+}

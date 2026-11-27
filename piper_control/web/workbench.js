@@ -4,7 +4,7 @@ import {setupOperations} from './operations.js';
 export function setupWorkbench({request, feedback, state, fields, vector, quaternion, rpy, fmt}) {
   const $ = id => document.getElementById(id), rad = Math.PI / 180;
   const updateSettings = setupSettings({request, feedback, state});
-  const updateOperations = setupOperations({request,feedback,state,fmt});
+  const updateOperations = setupOperations({request,feedback,state,fmt,rpy});
   for (const kind of ['tool', 'reference']) {
     fields(`${kind}-position`, `${kind}-p`, ['X', 'Y', 'Z'], 'any');
     fields(`${kind}-rotation`, `${kind}-r`, ['Roll', 'Pitch', 'Yaw'], 'any');
@@ -50,7 +50,7 @@ export function setupWorkbench({request, feedback, state, fields, vector, quater
     const busy = next.motion?.status === 'running' || next.mode?.startsWith('servo_') || next.operation?.active;
     $('apply-frames').disabled = !frames || !next.connected || busy;
     $('read-frames').disabled = !frames;
-    $('frame-status').textContent = frames ? `会话设置 · 版本 ${frames.revision} · ${busy?'运动中不可修改':'可修改'}` : '等待支持坐标设置的服务';
+    $('frame-status').textContent = frames ? `当前生效 · 版本 ${frames.revision} · ${busy?'运动中不可修改':'可修改'}` : '等待支持坐标设置的服务';
     $('gripper-actual').textContent = Number.isFinite(gripper?.width) ? `${fmt(gripper.width*1000,2)} mm` : '—';
     $('gripper-state').textContent = !gripper?.available ? '无夹爪反馈' : !gripper.connected ? '反馈过期' : gripper.enabled ? '已使能' : '未使能';
     for (const id of ['gripper-send','gripper-open','gripper-close']) $(id).disabled = !next.connected || !next.enabled || !gripper?.connected || !gripper?.available || next.operation?.active;

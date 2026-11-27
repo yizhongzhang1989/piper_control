@@ -12,8 +12,8 @@ export class RobotViewer {
     this.angleOffsets = [];
     this.trailPoints = [];
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#f0f4f8');
-    this.scene.fog = new THREE.Fog('#f0f4f8', 3, 8);
+    this.scene.background = new THREE.Color('#eef3f4');
+    this.scene.fog = new THREE.Fog('#eef3f4', 3, 8);
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.01, 20);
     this.camera.up.set(0, 0, 1);
     this.renderer = new THREE.WebGLRenderer({canvas, antialias: true, alpha: false});
@@ -49,11 +49,11 @@ export class RobotViewer {
     fill.position.set(-1.5, 0.8, 1);
     this.scene.add(fill);
 
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial({color: '#edf2f7', roughness: 1}));
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial({color: '#eef3f4', roughness: 1}));
     floor.position.z = -0.005;
     floor.receiveShadow = true;
     this.scene.add(floor);
-    const grid = new THREE.GridHelper(3.2, 32, '#c6d4e0', '#dae3eb');
+    const grid = new THREE.GridHelper(3.2, 32, '#bdd1d3', '#d7e2e4');
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.004;
     grid.material.transparent = true;
@@ -68,14 +68,16 @@ export class RobotViewer {
     this.referenceAxes = new THREE.AxesHelper(.1);
     this.referenceAxes.visible = false;
     this.scene.add(this.referenceAxes);
-    this.trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: '#4b99cf', transparent: true, opacity: 0.75}));
+    this.trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: '#178e87', transparent: true, opacity: 0.75}));
     this.scene.add(this.trail);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     this.resize();
     this.renderer.setAnimationLoop(() => {
-      this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      if (container.offsetWidth && container.offsetHeight) {
+        this.controls.update();
+        this.renderer.render(this.scene, this.camera);
+      }
     });
   }
 

@@ -1,5 +1,5 @@
 /** Calibration and incremental jogging share the public robot API. */
-export function setupOperations({request, feedback, state, fmt}) {
+export function setupOperations({request, feedback, state, fmt, rpy}) {
   const $=id=>document.getElementById(id), rad=Math.PI/180;
   let busy=false, loaded=false, limits=[],lastFiles='',resultId='';
   const run=async fn=>{busy=true;try{await fn();}catch(e){feedback(e.message,'error');}finally{busy=false;}};
@@ -69,8 +69,14 @@ export function setupOperations({request, feedback, state, fmt}) {
         feedback('点动指令已接收','success');
       });row.append(button);
     }
+    const reading=document.createElement('span');reading.className='jog-reading';reading.id=`jog-reading-${kind}-${axis}`;
+    reading.textContent='—';reading.setAttribute('aria-label',`${label.textContent} 当前反馈`);
+    row.insertBefore(reading,row.lastChild);
     $(`${kind}-jog`).append(row);
   }
+  const kindLabels={gravity:'重力与静摩擦',friction:'运动摩擦',gripper_zero:'夹爪零位'};
+  const statusLabels={running:'采样中',fitting:'拟合中',succeeded:'已完成',failed:'失败',canceled:'已停止',cancelled:'已停止'};
+  const phaseLabels={preparing:'准备采样',approach:'前往采样点',settle:'等待停稳',measure:'记录样本',sweep:'速度扫描',return:'返回起点',fitting:'拟合参数',complete:'完成',zeroing:'写入零位'};
   return next=>{
     if(!loaded&&next.positions?.length&&limits.length){range();loaded=true;}
     const active=next.operation?.active,moving=active||next.motion?.status==='running'||next.mode?.startsWith('servo_');
@@ -81,9 +87,28 @@ export function setupOperations({request, feedback, state, fmt}) {
     document.querySelectorAll('[data-jog]').forEach(b=>b.disabled=busy||moving||!next.connected||!next.enabled);
     const op=next.operation;
     $('calibration-progress').value=op?.progress||0;
-    $('calibration-status').textContent=op?`${op.kind} J${op.joint} · ${op.status} / ${op.phase} · ${(op.progress*100).toFixed(0)}% · ${op.samples} 个样本${op.error?' · '+op.error:''}`:'尚未启动标定';
-    if(op?.active){$('motion-kind').textContent='标定 '+op.kind;$('motion-state').textContent=`${op.phase} · ${op.samples} 个样本`;$('robot-mode').textContent='标定中';}
-    if(op&&JSON.stringify(op.result)!==resultId){resultId=JSON.stringify(op.result);$('calibration-result').textContent=op.result?JSON.stringify(op.result,null,2):'';}
+    $('calibration-empty').hidden=Boolean(op);
+    $('calibration-badge').textContent=op?(statusLabels[op.status]||op.status):'未开始';
+    $('calibration-step-run').classList.toggle('active',Boolean(op?.active));
+    $('calibration-step-result').classList.toggle('active',op?.status==='succeeded');
+    $('calibration-status').textContent=op?`${kindLabels[op.kind]||op.kind}${op.kind==='gripper_zero'?'':` · J${op.joint}`} · ${phaseLabels[op.phase]||op.phase} · ${((op.progress||0)*100).toFixed(0)}% · ${op.samples||0} 个样本${op.error?' · '+op.error:''}`:'尚未启动标定';
+    $('calibration-readiness').textContent=!next.connected?'等待机器人连接':moving?'当前任务结束后可启动新的标定':zero?(next.enabled?'夹爪零位标定需先可靠支撑机械臂并失能':'检查支撑与空载闭合条件后启动'):(next.enabled?'已就绪 · 确认采样范围后可开始':'使能机械臂后可开始采样');
+    (next.positions||[]).forEach((q,i)=>{$(`jog-reading-joint-${i}`).textContent=fmt(q/rad,2)+'°';});
+    const jogSpace=document.querySelector('[data-jog-space][aria-pressed=true]').dataset.jogSpace;
+    const jogFrame=$('jog-frame').value;
+    document.querySelector('.jog-panel .panel-note').textContent=jogSpace==='joint'?'显示实测关节角度。每次点击移动一个步长。':jogFrame==='tool'?'沿工具轴点动；数值显示基座下的 TCP 位姿。':`显示${jogFrame==='reference'?'参考':'基座'}坐标下的 TCP 位姿。每次点击移动一个步长。`;
+    const pose=jogFrame==='reference'?next.tcp_pose_reference:next.tcp_pose;
+    const values=pose?[...pose.position.map(v=>v*1000),...rpy(pose.orientation).map(v=>v/rad)]:[];
+    values.forEach((v,i)=>{$(`jog-reading-tcp-${i}`).textContent=fmt(v,i<3?1:2)+(i<3?' mm':'°');});
+    if(op?.active){$('motion-kind').textContent='标定 '+(kindLabels[op.kind]||op.kind);$('motion-state').textContent=`${phaseLabels[op.phase]||op.phase} · ${op.samples} 个样本`;$('robot-mode').textContent='标定中';}
+    if(JSON.stringify(op?.result||null)!==resultId){resultId=JSON.stringify(op?.result||null);$('calibration-result').textContent=op?.result?JSON.stringify(op.result,null,2):'';
+      $('calibration-metrics').replaceChildren();
+      const labels={rmse_cad:'原模型 RMSE',rmse_calibrated:'标定后 RMSE',static_friction:'静摩擦',rmse_total:'总拟合 RMSE',rmse_stribeck:'摩擦 RMSE',rmse_cogging:'齿槽拟合 RMSE',rmse_modulation:'调制拟合 RMSE'};
+      for(const [key,value] of Object.entries(op?.result?.metrics||{}))if(Number.isFinite(value)){
+        const card=document.createElement('div');card.textContent=labels[key]||key;
+        const number=document.createElement('strong');number.textContent=fmt(value,4);card.append(number);$('calibration-metrics').append(card);
+      }
+    }
     const files=op?op.id+op.files.join(','):'';
     if(files!==lastFiles){lastFiles=files;$('calibration-files').replaceChildren();
       for(const name of op?.files||[]){const a=document.createElement('a');a.href=`/api/calibration/${op.id}/files/${name}`;a.textContent=name;a.download=name;$('calibration-files').append(a);}}

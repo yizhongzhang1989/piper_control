@@ -1,5 +1,6 @@
 import {setupWorkbench} from './workbench.js';
 import {RobotViewer} from './viewer.js';
+import {setupNavigation} from './navigation.js';
 
 const $ = id => document.getElementById(id);
 const RAD = Math.PI / 180;
@@ -100,12 +101,20 @@ function buildJointRows(names, limits) {
 
 function setConnected(value, text) {
   connected = value;
+  if (!value && state) {
+    state = {...state, connected:false};
+    updateWorkbench(state);
+  }
   $('connection-dot').className = value ? 'online' : 'error';
   $('connection-text').textContent = text || (value ? '实时连接' : '连接中断');
   document.body.classList.toggle('disconnected', !value);
   $('enable').disabled = !value || Boolean(state?.enabled) || Boolean(state?.operation?.active);
   $('disable').disabled = !value || !state?.enabled;
-  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !state?.enabled || Boolean(state?.operation?.active); });
+  const moving = state?.motion?.status === 'running' || state?.mode?.startsWith('servo_') || state?.operation?.active;
+  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !state?.enabled || moving; });
+  const ready = value && state?.enabled && !moving;
+  $('control-readiness').dataset.ready = String(Boolean(ready));
+  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
   ['copy-joints', 'copy-tcp', 'copy-arc'].forEach(id => { $(id).disabled = !value; });
 }
 
@@ -149,7 +158,7 @@ function updateState(next) {
   $('power-state').textContent = next.enabled ? '电机已使能' : '电机未使能';
   $('viewer-state').textContent = `${next.backend === 'hardware' ? 'HARDWARE' : next.backend === 'sim' ? 'SIMULATION' : (next.backend || '').toUpperCase()} · ${next.enabled ? 'ENABLED' : 'STANDBY'}`;
   const motion = next.motion || {};
-  $('motion-kind').textContent = motion.kind || '空闲';
+  $('motion-kind').textContent = modes[motion.kind] || motion.kind || '空闲';
   const motionStatus = {running: '执行中', succeeded: '已完成', completed: '已完成', canceled: '已停止', cancelled: '已停止', failed: '执行失败', aborted: '执行中止', idle: '等待指令'};
   const progress = Number.isFinite(motion.progress) && motion.status === 'running' ? ` · ${(motion.progress * 100).toFixed(0)}%` : '';
   const settling = motion.status === 'running' && motion.progress >= 1;
@@ -231,20 +240,11 @@ setConnected(false, '正在连接');
 $('enable').onclick = () => command('/api/enable', {}, '机械臂已使能');
 $('disable').onclick = () => command('/api/disable', {}, '机械臂已失能');
 $('stop').onclick = () => command('/api/stop', {}, '停止指令已发送');
-$('nav-stop').onclick = $('stop').onclick;
 $('copy-joints').onclick = copyJoints;
 $('copy-tcp').onclick = copyTCP;
 $('copy-arc').onclick = copyArc;
 
-document.querySelectorAll('[data-tab]').forEach(button => {
-  button.onclick = () => {
-    document.querySelectorAll('[data-tab]').forEach(tab => {
-      tab.classList.toggle('active', tab === button);
-      tab.setAttribute('aria-selected', String(tab === button));
-    });
-    ['joints', 'tcp', 'arc'].forEach(name => { $(name === 'joints' ? 'joint-form' : `${name}-form`).hidden = name !== button.dataset.tab; });
-  };
-});
+setupNavigation();
 
 $('joint-form').onsubmit = event => {
   event.preventDefault();
