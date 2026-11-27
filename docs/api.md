@@ -196,7 +196,7 @@ HTTP 参数错误、不可达和超限为 422；机器人未使能、反馈失�
 
 `GET /api/frames` 返回 `tool`（原 link6 安装坐标→工具 TCP）、`reference`
 （基座→用户参考坐标）和 `revision`。`POST /api/frames` 可提交其中一个或两个位姿，
-均使用 m 和 xyzw 四元数。仅允许空闲时修改，不改变关节保持目标；目前为会话设置。
+均使用 m 和 xyzw 四元数。仅允许空闲时修改，不改变关节保持目标；可随参数配置保存并显式恢复。
 `/api/state.frames` 同步设置，`tcp_pose` 始终在基座中，`tcp_pose_reference` 则在用户参考系中。
 
 `movel`、`movec`、`servo_pose` 请求新增可选 `frame: "base" | "reference"`，默认
@@ -219,3 +219,36 @@ robot.movel({'position': [0.01, 0, 0], 'orientation': [0, 0, 0, 1]},
 
 Dashboard 包含开合和读取宽度、工具平移/旋转、以当前 TCP 定义参考原点、输入坐标
 选择器及基座/工具/参考轴三维显示。改变输入坐标时会重新读取对应坐标系中的目标。
+
+## 运行时参数与保存配置
+
+`GET /api/settings` 返回 `values`、`fields`、`revision`、机器人标识、坐标和已保存配置名称。字段包含单位、上下限、数组长度、逐轴上限及修改条件：`idle` 为停止运动后更新，`disabled` 为确认电机失能后更新。不同后端提供不同字段，上层可使用描述生成表单。
+
+`POST /api/settings` 接收 `{"changes":{"compensation.reference_friction_scale":0.88},"revision":0}`。版本可省略；传入时必须与当前一致。更新不使能、不运动、不改变保持目标。运动、实时流和标定期间拒绝修改。未知字段、越界、非法类型、积分上限低于保持偏置等返回 422；状态/版本冲突为 409。硬件边界另检查六轴确实失能。原驱动服务分别确认，跨服务通信失败后请读取实际生效值。
+
+| 端点 | 请求/行为 |
+| --- | --- |
+| `POST /api/settings/save` | `{"name":"my_setup"}`：保存当前生效参数、TCP 和参考坐标 |
+| `GET /api/settings/profiles/{name}` | 读取配置内容，适合恢复前预览 |
+| `POST /api/settings/restore` | `{"name":"my_setup","revision":0}`：验证并恢复参数和坐标 |
+
+名称使用 1–64 个 ASCII 字母、数字、下划线或连字符。配置位于 `$XDG_STATE_HOME/piper_control/workspaces`（默认 `~/.local/state/piper_control/workspaces`）。不保存运动目标，不自动使能或改变启动参数；重启由启动 profile 决定参数，随后可显式恢复保存配置。
+
+## 标定任务
+
+`POST /api/calibration/start` 创建独占任务，例如：
+
+```json
+{"kind":"gravity","joint":2,"q_min":0.6,"q_max":0.9,
+ "num_points":7,"settle_time":1.0,"approach_speed":0.05}
+```
+
+角度 rad，速度 rad/s，时间 s。`kind` 支持 `gravity`、`friction`、`gripper_zero`；摩擦任务另接收 `speeds:[0.03,0.06,0.12]`。范围须满足模型限位、当前目标附近范围及最长 15 分钟限制。只运动指定关节，其他关节和原控制参数保持；摩擦扫描有恒速区间及平滑速度渐入/渐出。
+
+`GET /api/calibration` 和 `/api/state.operation` 返回阶段、进度、样本数、拟合指标和文件。`POST /api/calibration/stop` 或 `/api/stop` 停止采样并保持最后目标。标定期间普通运动、夹爪、坐标和参数更新互斥。后台拟合时控制循环继续保持，取消的结果不能应用。
+
+`GET /api/calibration/{id}/files/{name}` 下载 `samples.csv`、`report.json`、`curves.json`、`candidate.yaml`；应用后另有 `previous.yaml`。`POST /api/calibration/{id}/apply` 显式应用成功候选，需电机失能且原文件自采样起未被修改。API 查询/下载入口对应最近任务；历史文件保留在状态目录 `calibration/{id}`。
+
+夹爪零位需要 `confirm_supported:true` 和 `confirm_closed_unloaded:true`，表示已完成可靠支撑与空载物理闭合；不是自动移动命令。电机必须已失能。流程复用原设备永久零位服务，不自动关闭悬空机械臂电机、不自动使能，设备写入提交后不能取消。
+
+Python 客户端提供同名 settings、保存恢复及 calibration 方法。原算法、实测记录与未执行的实物操作见 [dashboard 验证](dashboard-development.md)。

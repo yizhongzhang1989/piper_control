@@ -21,6 +21,16 @@ class RobotClient:
     def frames(self): return self._request('GET', 'frames')
     def configure_frames(self, **frames): return self._request('POST', 'frames', json=frames)
     def gripper(self, width, effort=1.): return self._request('POST', 'gripper', json=dict(width=width, effort=effort))
+    def settings(self): return self._request('GET','settings')
+    def configure_settings(self, changes, revision=None):
+        return self._request('POST','settings',json=dict(changes=changes,revision=revision))
+    def save_settings(self, name): return self._request('POST','settings/save',json=dict(name=name))
+    def restore_settings(self, name, revision=None):
+        return self._request('POST','settings/restore',json=dict(name=name,revision=revision))
+    def calibration(self): return self._request('GET','calibration')
+    def start_calibration(self, kind, **options): return self._request('POST','calibration/start',json=dict(kind=kind,**options))
+    def stop_calibration(self): return self._request('POST','calibration/stop')
+    def apply_calibration(self, job_id): return self._request('POST',f'calibration/{job_id}/apply')
     def motion(self, motion_id): return self._request("GET", "motions/"+motion_id)
     def movej(self, positions, duration=None):
         return self._request("POST", "movej", json=dict(positions=list(positions), duration=duration))

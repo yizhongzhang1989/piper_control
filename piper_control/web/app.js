@@ -103,9 +103,9 @@ function setConnected(value, text) {
   $('connection-dot').className = value ? 'online' : 'error';
   $('connection-text').textContent = text || (value ? '实时连接' : '连接中断');
   document.body.classList.toggle('disconnected', !value);
-  $('enable').disabled = !value || Boolean(state?.enabled);
+  $('enable').disabled = !value || Boolean(state?.enabled) || Boolean(state?.operation?.active);
   $('disable').disabled = !value || !state?.enabled;
-  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !state?.enabled; });
+  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !state?.enabled || Boolean(state?.operation?.active); });
   ['copy-joints', 'copy-tcp', 'copy-arc'].forEach(id => { $(id).disabled = !value; });
 }
 
@@ -231,6 +231,7 @@ setConnected(false, '正在连接');
 $('enable').onclick = () => command('/api/enable', {}, '机械臂已使能');
 $('disable').onclick = () => command('/api/disable', {}, '机械臂已失能');
 $('stop').onclick = () => command('/api/stop', {}, '停止指令已发送');
+$('nav-stop').onclick = $('stop').onclick;
 $('copy-joints').onclick = copyJoints;
 $('copy-tcp').onclick = copyTCP;
 $('copy-arc').onclick = copyArc;

@@ -1,0 +1,63 @@
+{
+  "failure": null,
+  "job": {
+    "id": "4d8eff76370b47068edb1602eebc155b",
+    "kind": "gravity",
+    "joint": 1,
+    "active": false,
+    "status": "succeeded",
+    "phase": "complete",
+    "progress": 1.0,
+    "duration": 9.6,
+    "samples": 61,
+    "error": null,
+    "result": {
+      "metrics": {
+        "rmse_cad": 0.14506587259802314,
+        "rmse_calibrated": 0.14506587259802314,
+        "static_friction_mean": 0.2692730031207206,
+        "static_friction_p85": 0.32063973537323265
+      },
+      "model": {
+        "scale": 1.0,
+        "angle_offset": 0.0,
+        "bias": 0.0,
+        "static_friction": 0.269273
+      },
+      "applied": false,
+      "application_requires": "disabled motors",
+      "source_hash": "0224be40abd251026d94cf620027c14a2649ed765100ef6ff334ae0e6cb004bb",
+      "note": "Fit uses measured joint torque and the original vendor identification algorithm; evaluate residuals before applying."
+    },
+    "config": {
+      "joint": 1,
+      "q_min": 0.04939369597066881,
+      "q_max": 0.0733936959706688,
+      "num_points": 3,
+      "speeds": [
+        0.03,
+        0.06,
+        0.12
+      ],
+      "settle_time": 0.4,
+      "approach_speed": 0.03
+    },
+    "source": "hardware measured joint torque",
+    "files": [
+      "report.json",
+      "samples.csv",
+      "curves.json",
+      "candidate.yaml"
+    ]
+  },
+  "max_joint_excursion_rad": [
+    0.018727382873899148,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "hold_target_returned": true,
+  "native_pid": 216086
+}

@@ -57,6 +57,7 @@ class HardwareBackend:
         self._ready_since = None
         self._status = None
         self._control = {}
+        self._runtime_driver_parameters = {}
         self._closed = False
         self.driver_process = None
         self._writer_lock = None
@@ -163,7 +164,8 @@ class HardwareBackend:
             from sensor_msgs.msg import JointState
             from std_msgs.msg import String
             from piper_x_interfaces.msg import ArmStatus, MitCommand, GripperCommand
-            from piper_x_interfaces.srv import ConfigureArm, Enable, SetMode
+            from piper_x_interfaces.srv import ConfigureArm, Enable, SetMode, CalibrateEffector
+            from rcl_interfaces.srv import SetParametersAtomically, GetParameters
         except ImportError as exc:
             raise RuntimeError(
                 "Hardware requires ROS 2 Humble and piper_x_interfaces. "
@@ -176,6 +178,8 @@ class HardwareBackend:
         self._gripper_received = 0.
         self._gripper_target = None
         self._ConfigureArm = ConfigureArm
+        self._CalibrateEffector = CalibrateEffector
+        self._SetParametersAtomically, self._GetParameters = SetParametersAtomically, GetParameters
         self._context = Context()
         rclpy.init(context=self._context, signal_handler_options=SignalHandlerOptions.NO)
         self._node = rclpy.create_node("piper_control_hardware", context=self._context)
@@ -189,10 +193,35 @@ class HardwareBackend:
         self._enable_client = self._node.create_client(Enable, topic("enable_srv"))
         self._mode_client = self._node.create_client(SetMode, topic("set_mode"))
         self._configure_client = self._node.create_client(ConfigureArm, topic("configure_arm"))
+        self._calibrate_client = self._node.create_client(CalibrateEffector, topic('calibrate_effector'))
+        self._parameters_client = self._node.create_client(SetParametersAtomically, topic('piper_x_driver/set_parameters_atomically'))
+        self._get_parameters_client = self._node.create_client(GetParameters, topic('piper_x_driver/get_parameters'))
+        self._parameter_query = None
+        self._node.create_timer(2., self._poll_driver_parameters)
         self._executor = SingleThreadedExecutor(context=self._context)
         self._executor.add_node(self._node)
         self._thread = threading.Thread(target=self._spin, name="piper-feedback", daemon=True)
         self._thread.start()
+
+    def _poll_driver_parameters(self):
+        if not self._get_parameters_client.service_is_ready():
+            return
+        if self._parameter_query is not None and not self._parameter_query.done():
+            return
+        request = self._GetParameters.Request()
+        request.names = ['s_a','adaptive_stiffness_b','adaptive_stiffness_power','offset_ramp_s',
+                         'friction_error_epsilon','friction_velocity_epsilon','target_velocity_cutoff_hz',
+                         'wrench_estimation_enabled']
+        self._parameter_query = self._get_parameters_client.call_async(request)
+        def received(future):
+            try:
+                from rclpy.parameter import parameter_value_to_python
+                values = {k:parameter_value_to_python(v) for k,v in zip(request.names,future.result().values)}
+                with self._lock:
+                    self._runtime_driver_parameters.update(values)
+            except Exception:
+                pass  # Telemetry freshness and command errors remain owned by read().
+        self._parameter_query.add_done_callback(received)
 
     def _spin(self):
         while not self._closed and self._context.ok():
@@ -279,12 +308,17 @@ class HardwareBackend:
                                  and now - self._ready_since >= .1)
             grip_ages = list(status.feedback_age) if status is not None else []
             gripper_fresh = len(grip_ages) > 3 and 0 <= grip_ages[3] and grip_ages[3]+status_age < .2
+            grip = dict(getattr(self, '_gripper_feedback', None) or {})
+            if now-self._control_received < .2:
+                for key, source in (('velocity','gripper_velocity'),('effort','gripper_force')):
+                    if grip.get(key) is None:
+                        grip[key] = self._control.get(source)
             return {
                 "positions": list(self._positions or []), "velocities": list(self._velocities),
                 "efforts": list(self._efforts), "enabled": enabled, "connected": connected,
                 "feedback_age": age if math.isfinite(age) else None, "errors": errors,
                 "command_ready": command_ready,
-                'gripper': dict(getattr(self, '_gripper_feedback', None) or {},
+                'gripper': dict(grip,
                     available=self.config['end_effector'] in ('gripper', 'gripper_with_wrench'),
                     connected=bool(gripper_fresh and status and getattr(status, 'gripper_valid', False)
                         and now-getattr(self, '_gripper_received', 0.) < .2),
@@ -303,6 +337,59 @@ class HardwareBackend:
                           "driver": copy.deepcopy(self._control), "status_age": status_age if math.isfinite(status_age) else None,
                           "driver_pid": self.driver_process.pid if self.driver_process else None},
             }
+
+    def require_disabled_tuning(self):
+        state = self.read()
+        if not state['connected'] or state['enabled']:
+            raise RuntimeError('Driver tuning requires fresh feedback and disabled motors')
+        if any(self._status.motor_enabled) or not all(self._status.motor_enable_valid):
+            raise RuntimeError('All six motors must be confirmed disabled for driver tuning')
+
+    def configure_driver_parameters(self, changes):
+        """Reuse the vendor services; never stop the persistent CAN driver.
+
+        These settings can change support torque. The disabled precondition is
+        checked again at the hardware boundary, independently of the HTTP API.
+        ROS/configure services are individually acknowledged, not a transaction
+        across two services. Failure is reported and live values remain visible.
+        """
+        from rclpy.parameter import Parameter
+        self.require_disabled_tuning()
+        runtime = {k:v for k,v in changes.items() if k not in ('gravity_scale','friction_scale')}
+        # ConfigureArm reloads its YAML and resets these live values. Preserve
+        # the complete acknowledged runtime set before changing compensation.
+        if 'gravity_scale' in changes:
+            names = ['s_a','adaptive_stiffness_b','adaptive_stiffness_power','offset_ramp_s',
+                     'friction_error_epsilon','friction_velocity_epsilon','target_velocity_cutoff_hz']
+            config = self._control['configuration']
+            preserved = {k:self._runtime_driver_parameters.get(k,config[k]) for k in names}
+            preserved['s_a'] = self._control['s_a_applied']
+            runtime = dict(preserved,**runtime)
+        if any(k in changes for k in ('gravity_scale','friction_scale')):
+            old_gravity,old_friction = self.gravity_scale,self.friction_scale
+            self.gravity_scale = float(changes.get('gravity_scale',self._control['gravity_scale_applied']))
+            self.friction_scale = float(changes.get('friction_scale',self._control['friction_scale_applied']))
+            try:
+                self._apply_gravity_scale()
+                self._apply_friction_scale()
+            except Exception:
+                self.gravity_scale,self.friction_scale = old_gravity,old_friction
+                raise
+        if runtime:
+            request = self._SetParametersAtomically.Request()
+            request.parameters = [Parameter(k,value=v if isinstance(v,bool) else float(v)).to_parameter_msg()
+                                  for k,v in runtime.items()]
+            response = self._call(self._parameters_client,request)
+            if not response.result.successful:
+                raise RuntimeError(response.result.reason)
+            request = self._GetParameters.Request()
+            request.names = list(runtime)
+            reply = self._call(self._get_parameters_client,request)
+            actual = {k:(p.bool_value if isinstance(runtime[k],bool) else p.double_value)
+                      for k,p in zip(request.names,reply.values)}
+            self._runtime_driver_parameters.update(actual)
+            if actual != runtime:
+                raise RuntimeError('Driver did not confirm all parameter values; refresh current settings')
 
     def command_gripper(self, width, effort):
         state = self.read()
@@ -384,7 +471,7 @@ class HardwareBackend:
             time.sleep(.005)
         raise RuntimeError("Driver did not confirm the requested runtime friction_scale")
 
-    def _apply_gravity_scale(self):
+    def _apply_gravity_scale(self, force=False):
         if self.gravity_scale is None:
             return
 
@@ -395,7 +482,7 @@ class HardwareBackend:
                         and isinstance(value, (int, float)) and math.isfinite(value)
                         and abs(value-self.gravity_scale) < 1e-6)
 
-        if confirmed():
+        if confirmed() and not force:
             return
         state = self.read()
         target = list(self._last_target or self.initial_target)
@@ -426,6 +513,28 @@ class HardwareBackend:
                 return
             time.sleep(.005)
         raise RuntimeError('Driver did not confirm the requested runtime gravity_scale')
+
+    def reload_calibration(self):
+        self.require_disabled_tuning()
+        names=['s_a','adaptive_stiffness_b','adaptive_stiffness_power','offset_ramp_s',
+               'friction_error_epsilon','friction_velocity_epsilon','target_velocity_cutoff_hz']
+        config=self._control['configuration']
+        runtime={k:self._runtime_driver_parameters.get(k,config[k]) for k in names}
+        runtime['s_a']=self._control['s_a_applied']
+        self.gravity_scale=self._control['gravity_scale_applied']
+        self.friction_scale=self._control['friction_scale_applied']
+        self._apply_gravity_scale(force=True)
+        self.configure_driver_parameters(runtime)
+
+    def calibrate_gripper_zero(self):
+        self.require_disabled_tuning()
+        if not self.read()['gripper']['connected']:
+            raise RuntimeError('Fresh gripper feedback is required')
+        self._set_mode('standby')
+        request=self._CalibrateEffector.Request()
+        request.confirm_closed=True
+        response=self._call(self._calibrate_client,request,timeout=6.)
+        if not response.success:raise RuntimeError(response.message)
 
     def enable(self, enabled, hold_target=None):
         state = self.read()

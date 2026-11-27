@@ -1,0 +1,57 @@
+{
+  "parameter_save_restore": true,
+  "jog_joint": true,
+  "calibration_stop": true,
+  "calibration": {
+    "id": "3e6d5629745242de88677c7e830ac9be",
+    "kind": "gravity",
+    "joint": 2,
+    "active": false,
+    "status": "succeeded",
+    "phase": "complete",
+    "progress": 0.9996952417924962,
+    "duration": 16.40310195833144,
+    "samples": 60,
+    "error": null,
+    "result": {
+      "metrics": {
+        "rmse_cad": 0.00018116470269299002,
+        "rmse_calibrated": 7.595012701640715e-05,
+        "static_friction_mean": 0.0002540501205305457,
+        "static_friction_p85": 0.0003531905313992091
+      },
+      "model": {
+        "scale": 1.000987,
+        "angle_offset": 2.4e-05,
+        "bias": 0.0,
+        "static_friction": 0.000254
+      },
+      "applied": false,
+      "application_requires": "disabled motors",
+      "source_hash": null,
+      "note": "Fit uses measured joint torque and the original vendor identification algorithm; evaluate residuals before applying."
+    },
+    "config": {
+      "joint": 2,
+      "q_min": 0.4537856055185257,
+      "q_max": 0.5410520681182421,
+      "num_points": 3,
+      "speeds": [
+        0.03,
+        0.06,
+        0.12
+      ],
+      "settle_time": 0.4,
+      "approach_speed": 0.05
+    },
+    "source": "simulation",
+    "files": [
+      "report.json",
+      "samples.csv",
+      "curves.json",
+      "candidate.yaml"
+    ]
+  },
+  "page_errors": [],
+  "mobile_overflow": false
+}

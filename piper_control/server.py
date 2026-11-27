@@ -58,6 +58,29 @@ class Gripper(Request):
     effort: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 1.
 
 
+class Settings(Request):
+    changes: dict
+    revision: int | None = None
+
+
+class Profile(Request):
+    name: str
+    revision: int | None = None
+
+
+class Calibration(Request):
+    kind: Literal['gravity','friction','gripper_zero']
+    joint: Annotated[int,Field(ge=1,le=6)] = 2
+    q_min: Finite | None = None
+    q_max: Finite | None = None
+    num_points: Annotated[int,Field(ge=3,le=31)] = 7
+    speeds: Annotated[list[Positive],Field(min_length=2,max_length=8)] = [.03,.06,.12]
+    settle_time: Positive = 1.
+    approach_speed: Positive = .05
+    confirm_supported: bool = False
+    confirm_closed_unloaded: bool = False
+
+
 class Twist(Request):
     linear: Annotated[list[Finite], Field(min_length=3, max_length=3)]
     angular: Annotated[list[Finite], Field(min_length=3, max_length=3)]
@@ -135,6 +158,47 @@ def create_app(controller, ros_bridge=None):
     @app.post('/api/gripper')
     def gripper(req: Gripper):
         return controller.gripper(**req.model_dump())
+
+    @app.get('/api/settings')
+    def settings():
+        return controller.settings()
+
+    @app.post('/api/settings')
+    def configure_settings(req: Settings):
+        return controller.configure_settings(**req.model_dump())
+
+    @app.post('/api/settings/save')
+    def save_settings(req: Profile):
+        return controller.save_settings(req.name)
+
+    @app.get('/api/settings/profiles/{name}')
+    def load_settings(name: str):
+        return controller.load_settings(name)
+
+    @app.post('/api/settings/restore')
+    def restore_settings(req: Profile):
+        return controller.restore_settings(**req.model_dump())
+
+    @app.get('/api/calibration')
+    def calibration():
+        return controller.calibration()
+
+    @app.post('/api/calibration/start')
+    def start_calibration(req: Calibration):
+        return controller.start_calibration(**req.model_dump())
+
+    @app.post('/api/calibration/stop')
+    def stop_calibration():
+        controller.stop()
+        return controller.calibration()
+
+    @app.post('/api/calibration/{job_id}/apply')
+    def apply_calibration(job_id: str):
+        return controller.apply_calibration(job_id)
+
+    @app.get('/api/calibration/{job_id}/files/{name}')
+    def calibration_file(job_id: str,name: str):
+        return FileResponse(controller.calibration_file(job_id,name),filename=name)
 
     @app.post("/api/movel")
     def movel(req: MoveL):

@@ -26,8 +26,9 @@
     </section>
 
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <nav class="section-nav" aria-label="控制台区域"><a href="#motion">运动与三维</a><a href="#jog">点动</a><a href="#tools">夹爪与坐标</a><a href="#parameters">参数</a><a href="#calibration">标定</a><a href="#health">控制状态</a><button id="nav-stop" class="button danger">停止并保持</button></nav>
 
-    <main class="workspace">
+    <main class="workspace" id="motion">
       <section class="viewer-card" aria-label="机械臂三维状态">
         <div class="card-heading"><div><span class="eyebrow">LIVE VIEW</span><h2>机器人三维视图</h2></div><div class="view-legend"><i></i> 实际关节反馈</div></div>
         <div class="viewport" id="viewport">
@@ -89,7 +90,11 @@
       </aside>
     </main>
 
-    <section class="workbench-grid" aria-label="工具与坐标设置">
+    <section class="telemetry-card" id="jog"><div class="card-heading"><div><span class="eyebrow">JOG</span><h2>点动调试</h2></div><span class="panel-note">每次点击移动一步</span></div><div class="workbench-body">
+      <div class="jog-settings"><label>角度步长 / °<input id="jog-angle" type="number" min="0.1" max="10" step="0.1" value="1"></label><label>平移步长 / mm<input id="jog-distance" type="number" min="0.1" max="20" step="0.1" value="1"></label><label>TCP 点动坐标<select id="jog-frame"><option value="base">基座</option><option value="tool">工具 TCP</option><option value="reference">用户参考坐标</option></select></label></div>
+      <div class="jog-columns"><div id="joint-jog" aria-label="关节点动"></div><div id="tcp-jog" aria-label="TCP 点动"></div></div><p class="panel-note">关节点动使用当前保持目标，TCP 点动使用当前反馈位姿；每步均经通用接口校验并平滑加减速。</p>
+    </div></section>
+    <section class="workbench-grid" id="tools" aria-label="工具与坐标设置">
       <section class="control-card workbench-card">
         <div class="card-heading"><div><span class="eyebrow">GRIPPER</span><h2>夹爪</h2></div><span id="gripper-state">等待反馈</span></div>
         <div class="workbench-body"><strong class="gripper-reading" id="gripper-actual">—</strong><p id="gripper-force">等待反馈</p>
@@ -104,7 +109,22 @@
         <button id="apply-frames" class="button primary">应用坐标设置</button></form></div>
       </section>
     </section>
-    <section class="telemetry-card"><div class="card-heading"><div><span class="eyebrow">CONTROL HEALTH</span><h2>控制与补偿状态</h2></div><span id="driver-ready">—</span></div>
+    <section class="telemetry-card" id="parameters"><div class="card-heading"><div><span class="eyebrow">PARAMETERS</span><h2>参数与保存配置</h2></div><button class="text-button" id="settings-read">读取生效值</button></div>
+      <div class="workbench-body"><p class="panel-note" id="settings-status">正在读取参数</p><p class="panel-note">改变静态支撑力的参数需在机械臂可靠支撑、电机失能后应用。保存记录当前生效值；恢复配置不会自动使能。</p>
+        <form id="settings-form"><div id="settings-fields"></div><button class="button primary" id="settings-apply">应用参数 / 恢复预览配置</button></form>
+        <div class="settings-profiles"><label>保存名称<input id="settings-name" value="my_setup" pattern="[A-Za-z0-9_-]{1,64}" maxlength="64"></label><button class="button subtle" id="settings-save">保存当前参数与坐标</button><label>已有配置<select id="saved-settings"></select></label><button class="button subtle" id="settings-preview">预览恢复</button></div>
+      </div>
+    </section>
+    <section class="telemetry-card" id="calibration"><div class="card-heading"><div><span class="eyebrow">CALIBRATION</span><h2>标定工作台</h2></div><button class="button danger" id="calibration-stop" disabled>停止采样并保持</button></div><div class="workbench-body">
+      <form id="calibration-form"><label>标定项目<select id="calibration-kind"><option value="gravity">重力与静摩擦 · 双向点位采样</option><option value="friction">运动摩擦 · 多速度双向扫描</option><option value="gripper_zero">夹爪闭合零位</option></select></label>
+      <div id="calibration-arm-fields"><p class="panel-note">只运动选定关节，其他关节保持当前目标。先检查范围和周围空间。使用实测关节力矩和原标定算法，采样后返回起始目标；停止时保持最后目标。拟合结果不会自动覆盖已有标定。</p>
+        <div class="jog-settings"><label>关节<select id="calibration-joint"><option value="1">J1</option><option value="2" selected>J2</option><option value="3">J3</option><option value="4">J4</option><option value="5">J5</option><option value="6">J6</option></select></label><label>最小角度 / °<input id="calibration-min" type="number" step="any" value="25"></label><label>最大角度 / °<input id="calibration-max" type="number" step="any" value="35"></label></div>
+        <button class="button subtle" type="button" id="calibration-range">填入当前位置附近范围</button><div class="jog-settings"><label>每方向点数<input id="calibration-points" type="number" min="3" max="31" value="7"></label><label>每点停留 / s<input id="calibration-settle" type="number" min="0.2" max="5" step="0.1" value="1"></label><label id="calibration-speeds-row" hidden>扫描速度 / rad/s<input id="calibration-speeds" value="0.03,0.06,0.12"></label></div>
+      </div><div id="calibration-zero-fields" hidden><p class="panel-note">此流程写入设备永久零位。必须先支撑机械臂、失能所有电机，并让空载夹爪物理闭合。设备写入提交后不能中途撤销；不会自动使能。</p><label class="checkbox-row"><input id="calibration-supported" type="checkbox"> 机械臂已可靠支撑，失能也不会下落</label><label class="checkbox-row"><input id="calibration-closed" type="checkbox"> 夹爪已空载并物理闭合</label></div>
+      <button class="button primary" id="calibration-start">开始标定</button></form>
+      <p id="calibration-status" role="status">尚未启动标定</p><progress id="calibration-progress" max="1" value="0"></progress><div id="calibration-files" class="workbench-actions"></div><pre id="calibration-result"></pre><button class="button subtle" id="calibration-apply" disabled>应用拟合结果 · 需失能</button>
+    </div></section>
+    <section class="telemetry-card" id="health"><div class="card-heading"><div><span class="eyebrow">CONTROL HEALTH</span><h2>控制与补偿状态</h2></div><span id="driver-ready">—</span></div>
       <div class="health-grid"><div>控制循环<strong id="loop-rate">—</strong></div><div>CAN 接收<strong id="can-rate">—</strong></div><div>原驱动重力比例<strong id="gravity-status">—</strong></div><div>原驱动摩擦比例<strong id="friction-status">—</strong></div><div>目标速度摩擦前馈<strong id="feedforward-status">—</strong></div></div>
 <div class="table-scroll"><table><thead><tr><th>关节</th><th>下发 Kp</th><th>下发 Kd</th><th>实际应用 Kp</th><th>实际应用 Kd</th></tr></thead><tbody><tr><td>J1</td><td id="gain-0-0">—</td><td id="gain-0-1">—</td><td id="gain-0-2">—</td><td id="gain-0-3">—</td></tr><tr><td>J2</td><td id="gain-1-0">—</td><td id="gain-1-1">—</td><td id="gain-1-2">—</td><td id="gain-1-3">—</td></tr><tr><td>J3</td><td id="gain-2-0">—</td><td id="gain-2-1">—</td><td id="gain-2-2">—</td><td id="gain-2-3">—</td></tr><tr><td>J4</td><td id="gain-3-0">—</td><td id="gain-3-1">—</td><td id="gain-3-2">—</td><td id="gain-3-3">—</td></tr><tr><td>J5</td><td id="gain-4-0">—</td><td id="gain-4-1">—</td><td id="gain-4-2">—</td><td id="gain-4-3">—</td></tr><tr><td>J6</td><td id="gain-5-0">—</td><td id="gain-5-1">—</td><td id="gain-5-2">—</td><td id="gain-5-3">—</td></tr></tbody></table></div>
       <details class="workbench-body"><summary>驱动、增益与补偿的完整当前状态</summary><pre id="diagnostic-json"></pre></details>

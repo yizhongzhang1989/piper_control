@@ -62,7 +62,43 @@ class RobotController:
         self._cycle_times = deque(maxlen=max(2, int(rate_hz*2)))
         self._reference_frame = np.eye(4)
         self._frame_revision = 0
+        self._settings = None
+        self._operation = None
+        self._calibration = None
         self._tracking(False)
+
+    def _require_idle(self, action):
+        if self._operation is not None:
+            raise RuntimeError('An exclusive operation is active; stop it before '+action)
+        if self._plan is not None or self._stream_time is not None:
+            raise RuntimeError('Stop motion before '+action)
+
+    def settings(self):
+        from .settings import RuntimeSettings
+        with self._lock:
+            if self._settings is None:
+                self._settings = RuntimeSettings(self)
+            return self._settings.snapshot()
+
+    def configure_settings(self, changes, revision=None):
+        with self._lock:
+            self.settings()
+            return self._settings.apply(changes, revision)
+
+    def save_settings(self, name):
+        with self._lock:
+            self.settings()
+            return self._settings.save(name)
+
+    def load_settings(self, name):
+        with self._lock:
+            self.settings()
+            return self._settings.load(name)
+
+    def restore_settings(self, name, revision=None):
+        with self._lock:
+            self.settings()
+            return self._settings.restore(name, revision)
 
     def _tracking(self, active):
         # Once the endpoint is within position tolerance, freeze corrections
@@ -74,7 +110,8 @@ class RobotController:
     def _tracking_requested(self, now):
         return ((self._plan is not None and
                  (now-self._start < self._plan.duration or not self._goal_position_reached)) or
-                (self._stream_time is not None and now-self._stream_time <= self.stream_timeout))
+                (self._stream_time is not None and now-self._stream_time <= self.stream_timeout) or
+                (self._operation is not None and self._operation.phase in ('approach','sweep','return')))
 
     def start(self):
         if self._thread is None:
@@ -105,6 +142,8 @@ class RobotController:
         self._epoch += 1
 
     def _ready(self):
+        if self._operation is not None:
+            raise RuntimeError('Exclusive calibration is active; stop it before sending motion')
         state = self.backend.read()
         if not state.get("connected") or state.get("feedback_age", 0.) > self.feedback_timeout:
             raise RuntimeError("robot feedback is stale or disconnected")
@@ -133,7 +172,42 @@ class RobotController:
             result['frames'] = self.frames()
             result['tcp_pose_reference'] = (pose_from_matrix(np.linalg.inv(self._reference_frame) @ self.model.forward(q))
                                             if result['tcp_pose'] is not None else None)
+            result['operation'] = self._calibration.snapshot() if self._calibration else None
             return result
+
+    def start_calibration(self, **config):
+        from .calibration import CalibrationJob
+        with self._lock:
+            self._require_idle('starting calibration')
+            if config.get('kind')!='gripper_zero':
+                self._ready()
+            else:
+                data=self.backend.read()
+                if not data.get('connected'):
+                    raise RuntimeError('Fresh feedback required for calibration')
+            job=CalibrationJob(self,**config)
+            self._cancel()
+            self._operation=self._calibration=job
+            self._mode='calibration'
+            if job.kind=='gripper_zero':job.start_zero()
+            return job.snapshot()
+
+    def calibration(self):
+        with self._lock:
+            return self._calibration.snapshot() if self._calibration else None
+
+    def apply_calibration(self, job_id):
+        with self._lock:
+            if self._calibration is None or self._calibration.id!=job_id:raise KeyError(job_id)
+            return self._calibration.apply()
+
+    def calibration_file(self, job_id, name):
+        with self._lock:
+            if self._calibration is None or self._calibration.id!=job_id:raise KeyError(job_id)
+            if name not in ('samples.csv','report.json','candidate.yaml','previous.yaml','curves.json'):raise KeyError(name)
+            path=self._calibration.directory/name
+            if not path.is_file():raise KeyError(name)
+            return path
 
     def frames(self):
         with self._lock:
@@ -147,8 +221,7 @@ class RobotController:
         if tool_matrix is not None and np.linalg.norm(tool_matrix[:3, 3]) > 1:
             raise ValueError('Tool offset must be within 1 m of its mounting frame')
         with self._lock:
-            if self._plan is not None or self._stream_time is not None:
-                raise RuntimeError('Stop motion before changing tool or reference frames')
+            self._require_idle('changing tool or reference frames')
             if tool_matrix is not None:
                 self.model.tool_transform = tool_matrix
                 self.model.tcp_offset = tool_matrix[:3, 3].copy()
@@ -227,6 +300,8 @@ class RobotController:
 
     def enable(self):
         with self._lock:
+            if self._operation is not None:
+                raise RuntimeError('An exclusive calibration operation is active')
             data = self.backend.read()
             if not data.get("connected") or data.get("feedback_age", 0) > self.feedback_timeout:
                 raise RuntimeError("fresh feedback required to enable")
@@ -242,6 +317,10 @@ class RobotController:
 
     def disable(self):
         with self._lock:
+            if self._operation is not None:
+                if self._operation.kind=='gripper_zero':
+                    raise RuntimeError('Gripper zero write is in progress; motors are already disabled')
+                self._operation.cancel()
             self._cancel()
             self.backend.enable(False)
             self._tracking(False)
@@ -250,6 +329,10 @@ class RobotController:
 
     def stop(self):
         with self._lock:
+            if self._operation is not None:
+                if self._operation.kind=='gripper_zero':
+                    raise RuntimeError('Device zero write is atomic and cannot be cancelled after submission; motors remain disabled')
+                self._operation.cancel()
             self._cancel()
             self._tracking(False)
             data = self.backend.read()
@@ -367,6 +450,8 @@ class RobotController:
             data = self.backend.read()
             fresh = data.get("connected") and data.get("feedback_age", 0) <= self.feedback_timeout
             if not fresh or data.get("errors"):
+                if self._operation is not None and self._operation.kind!='gripper_zero':
+                    self._operation.cancel('feedback lost or hardware fault')
                 self._tracking(False)
                 if self._plan is not None:
                     self._record("aborted", "feedback lost or hardware fault")
@@ -380,7 +465,10 @@ class RobotController:
                 self._epoch += 1
                 return
             measured = np.asarray(data["positions"])
+            if self._operation is not None and self._operation.kind=='gripper_zero':
+                return  # Device service owns an atomic zero write; never publish or enable.
             if not data.get("enabled"):
+                if self._operation is not None:self._operation.cancel('robot disabled during calibration')
                 self._tracking(False)
                 if self._plan is not None:
                     self._record("aborted", "robot disabled during motion")
@@ -396,6 +484,7 @@ class RobotController:
                 self._mode = "idle"
             dq = np.zeros(len(measured))
             if not data.get("command_ready", True):
+                if self._operation is not None:self._operation.cancel('firmware left external control')
                 self._tracking(False)
                 if self._plan is not None:
                     self._record("aborted", "firmware left external joint control")
@@ -411,6 +500,14 @@ class RobotController:
             if self._error == "firmware has not confirmed external joint control":
                 self._error = None
                 self._mode = "idle"
+            if self._operation is not None:
+                try:
+                    self._q,dq=self._operation.tick(now,data)
+                except Exception as exc:
+                    self._operation.cancel(str(exc))
+                    dq=np.zeros(len(measured))
+                self.backend.command(self._q.tolist(),dq.tolist())
+                return
             if self._plan is not None:
                 elapsed = now-self._start
                 self._q, dq = self._plan.sample(elapsed)
@@ -487,6 +584,8 @@ class RobotController:
                 self._tick(now, min(max(now-previous, .00001), period*4))
             except Exception as exc:
                 with self._lock:
+                    if self._operation is not None and self._operation.kind!='gripper_zero':
+                        self._operation.cancel(str(exc))
                     self._tracking(False)
                     if self._plan is not None:
                         self._record("aborted", str(exc))
@@ -504,6 +603,11 @@ class RobotController:
     def close(self):
         if self._closed.is_set():
             return
+        with self._lock:
+            operation=self._operation
+            if operation is not None and operation.kind!='gripper_zero':operation.cancel()
+        if operation is not None and operation.kind=='gripper_zero' and operation._thread:
+            operation._thread.join(timeout=8.)
         if hasattr(self.backend, "hold"):
             # Keep publishing until the persistent owner acknowledges takeover.
             # On failure keep this non-daemon control thread alive; never silently
