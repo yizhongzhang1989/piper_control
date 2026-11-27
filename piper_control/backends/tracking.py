@@ -367,6 +367,43 @@ class TrackingBackend:
                                                   velocity_gated=self._tracking_active and self.integral.velocity_gated)
         return state
 
+    def command_freedrive(self):
+        with self._command_lock:
+            if self._holding:
+                raise RuntimeError('Hardware hold handoff is in progress')
+            sample = self.receiver.sample()
+            sample.validate()
+            if self._reconstruction:
+                sample = self._reconstruction.correct(sample, self.mapper.offset)
+            self.raw.kd = list(self._hold_kd)
+            self.raw.command_freedrive(sample.motor)
+            self._nominal, self._actuator = list(sample.joints), list(sample.motor)
+            self._last_velocity = (0.,)*6
+            # Rebase the coordinate map for a consistent restart checkpoint.
+            # Old integral corrections must not pull toward the pre-drag pose.
+            self.mapper = CoordinateMapper(tuple(m-q for m,q in zip(sample.motor, sample.joints)), **self._mapping_options)
+            self.integral.bias = (0.,)*6
+            self._queue_checkpoint()
+            return list(sample.joints)
+
+    def exit_freedrive(self):
+        with self._command_lock:
+            sample = self.receiver.sample()
+            sample.validate()
+            if self._reconstruction:
+                sample = self._reconstruction.correct(sample, self.mapper.offset)
+            self.mapper = CoordinateMapper(tuple(m-q for m,q in zip(sample.motor, sample.joints)), **self._mapping_options)
+            self.integral.bias = (0.,)*6
+            self._freeze_until = time.monotonic()+6.
+            self._last_velocity = (0.,)*6
+            self._nominal, self._actuator = list(sample.joints), list(sample.motor)
+            self.raw.kd = list(self._hold_kd)
+            self.raw.exit_freedrive(sample.motor)
+            if getattr(self.feedforward, 'dynamics', None):
+                self.feedforward.dynamics.reset()
+            self._queue_checkpoint()
+            return list(sample.joints)
+
     def enable(self, enabled):
         state = self.raw.read()
         if enabled and state['enabled'] and state['command_ready']:

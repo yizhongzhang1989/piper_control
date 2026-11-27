@@ -47,13 +47,13 @@ export function setupWorkbench({request, feedback, state, fields, vector, quater
     $('motion-frame').querySelector('[value=reference]').disabled = !frames;
     if (!frames) $('motion-frame').value = 'base';
     if (frames && !loaded) { fill('tool',frames.tool); fill('reference',frames.reference); loaded=true; }
-    const busy = next.motion?.status === 'running' || next.mode?.startsWith('servo_') || next.operation?.active;
+    const busy = next.freedrive?.active || next.motion?.status === 'running' || next.mode?.startsWith('servo_') || next.operation?.active;
     $('apply-frames').disabled = !frames || !next.connected || busy;
     $('read-frames').disabled = !frames;
     $('frame-status').textContent = frames ? `当前生效 · 版本 ${frames.revision} · ${busy?'运动中不可修改':'可修改'}` : '等待支持坐标设置的服务';
     $('gripper-actual').textContent = Number.isFinite(gripper?.width) ? `${fmt(gripper.width*1000,2)} mm` : '—';
     $('gripper-state').textContent = !gripper?.available ? '无夹爪反馈' : !gripper.connected ? '反馈过期' : gripper.enabled ? '已使能' : '未使能';
-    for (const id of ['gripper-send','gripper-open','gripper-close']) $(id).disabled = !next.connected || !next.enabled || !gripper?.connected || !gripper?.available || next.operation?.active;
+    for (const id of ['gripper-send','gripper-open','gripper-close']) $(id).disabled = next.freedrive?.active || !next.connected || !next.enabled || !gripper?.connected || !gripper?.available || next.operation?.active;
     $('gripper-force').textContent = `反馈力度 ${fmt(gripper?.effort)} · 速度 ${fmt(Number.isFinite(gripper?.velocity)?gripper.velocity*1000:null)} mm/s`;
     const d=next.extra?.driver, sim=next.simulation;
     $('loop-rate').textContent = `${fmt(next.control_rate_hz,1)} Hz`;

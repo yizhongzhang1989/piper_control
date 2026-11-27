@@ -222,6 +222,9 @@
          失能
         </button>
        </div>
+       <button aria-pressed="false" class="button subtle" disabled="" id="freedrive-toggle" type="button">
+        零力拖动
+       </button>
        <button class="button danger" id="stop" title="软件停止：中止当前任务并保持位置">
         <span class="stop-symbol">
         </span>
@@ -229,6 +232,9 @@
        </button>
       </div>
      </section>
+     <div class="freedrive-notice" hidden="" id="freedrive-notice" role="status">
+      零力拖动中 · 保留重力补偿与阻尼，可手动移动机械臂。退出或停止后保持当前位置；关闭网页不会退出。
+     </div>
      <div aria-live="polite" class="notice" hidden="" id="notice" role="status">
      </div>
     </div>

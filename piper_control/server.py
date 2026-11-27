@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 Finite = Annotated[float, Field(allow_inf_nan=False)]
@@ -21,6 +21,10 @@ class Request(BaseModel):
 class Pose(Request):
     position: Annotated[list[Finite], Field(min_length=3, max_length=3)]
     orientation: Annotated[list[Finite], Field(min_length=4, max_length=4)]
+
+
+class Freedrive(Request):
+    enabled: StrictBool
 
 
 class Joints(Request):
@@ -143,6 +147,10 @@ def create_app(controller, ros_bridge=None):
     @app.post("/api/disable")
     def disable():
         return controller.disable()
+
+    @app.post("/api/freedrive")
+    def freedrive(req: Freedrive):
+        return controller.freedrive(req.enabled)
 
     @app.post("/api/stop")
     def stop():

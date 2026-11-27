@@ -476,3 +476,16 @@ body.disconnected .pose-values b, body.disconnected .joint-current { color: #829
   .jog-row { padding-block: 4px; }
   .jog-panel .panel-note { font-size: 11px; margin-top: 9px; }
 }
+
+/* Freedrive is an explicit robot mode, available from every workspace. */
+#freedrive-toggle[aria-pressed=true] { background: #e5f5ef; color: #087466; border-color: #8fc9bc; }
+.freedrive-notice { margin-top: 10px; padding: 10px 14px; border: 1px solid #b9ddd2; border-radius: 7px; background: #edf8f3; color: #216d5c; font-size: 12px; line-height: 1.7; }
+.status-actions { flex-wrap: wrap; }
+@media (min-width: 1051px) { .status-strip { grid-template-columns: 1.15fr .9fr 1fr auto; } .feedback-status { display: none !important; } }
+@media (max-width: 580px) {
+  .status-strip .status-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  .power-actions { justify-content: stretch; }
+  .power-actions .button { min-width: 0; flex: 1; }
+  #stop { grid-column: 1 / -1; width: 100%; }
+  #freedrive-toggle { padding-inline: 7px; }
+}

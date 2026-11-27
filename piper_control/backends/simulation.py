@@ -142,6 +142,25 @@ class SimulationBackend(BulletModel):
             path = self.config_path.parent / self.config["friction_config"]
             self._friction_model = load_friction_model(path)
 
+    def command_freedrive(self):
+        if not self._enabled:
+            raise RuntimeError('Enable the simulation before freedrive')
+        self._freedrive_active = True
+        self._tracking_active = False
+        self._integral.bias = (0.,)*6
+        self._target = np.asarray(self.read()['positions'])
+        self._target_velocity = np.zeros(6)
+        if self._dynamics:
+            self._dynamics.reset()
+        return self._target.tolist()
+
+    def exit_freedrive(self):
+        self._target = np.asarray(self.read()['positions'])
+        self._target_velocity = np.zeros(6)
+        self._integral.bias = (0.,)*6
+        self._freedrive_active = False
+        return self._target.tolist()
+
     def enable(self, enabled: bool = True):
         if not self._connected:
             raise RuntimeError("simulation is closed")
@@ -214,10 +233,14 @@ class SimulationBackend(BulletModel):
                     self._adaptive_applied + dt * max(1.0, self._adaptive_amount) / self._offset_ramp_s,
                 )
             multiplier = 1 + self._adaptive_applied / (1 + (np.abs(error) / self._adaptive_b) ** self._adaptive_power)
-            active = (self.kp > 0) & (self.kd > 0)
+            freedrive = getattr(self, '_freedrive_active', False)
+            active = (self.kp > 0) & (self.kd > 0) & (not freedrive)
             self._effective_kp = np.where(active, np.minimum(500, self.kp * multiplier), self.kp)
             gain_ratio = np.divide(self._effective_kp, self.kp, out=np.ones(6), where=self.kp > 0)
             self._effective_kd = np.where(active, np.minimum(100, self.kd * np.sqrt(gain_ratio)), self.kd)
+            if freedrive:
+                self._effective_kp = np.zeros(6)
+                self._effective_kd = self._hold_kd.copy()
             raw_gravity = (np.asarray(self._gravity_model.torques(arm_q))
                            if self._gravity_model else gravity[self._arm_slots])
             gravity_disturbance = raw_gravity - gravity[self._arm_slots]
@@ -290,6 +313,7 @@ class SimulationBackend(BulletModel):
             "velocities": [state[1] for state in states],
             "efforts": self._efforts.tolist(),
             "enabled": self._enabled,
+            'freedrive_confirmed': bool(getattr(self, '_freedrive_active', False)),
             "connected": True,
             "feedback_age": time.monotonic() - self._last_feedback,
             "errors": [],

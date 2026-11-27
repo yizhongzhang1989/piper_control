@@ -110,11 +110,16 @@ function setConnected(value, text) {
   document.body.classList.toggle('disconnected', !value);
   $('enable').disabled = !value || Boolean(state?.enabled) || Boolean(state?.operation?.active);
   $('disable').disabled = !value || !state?.enabled;
-  const moving = state?.motion?.status === 'running' || state?.mode?.startsWith('servo_') || state?.operation?.active;
+  const free = Boolean(state?.freedrive?.active);
+  const moving = free || state?.motion?.status === 'running' || state?.mode?.startsWith('servo_') || state?.operation?.active;
   ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !state?.enabled || moving; });
+  $('freedrive-toggle').disabled = !value || !state?.enabled || !state?.freedrive?.available || (!free && moving);
+  $('freedrive-toggle').textContent = free ? '退出拖动并保持' : '零力拖动';
+  $('freedrive-toggle').setAttribute('aria-pressed', String(free));
+  $('freedrive-notice').hidden = !free;
   const ready = value && state?.enabled && !moving;
   $('control-readiness').dataset.ready = String(Boolean(ready));
-  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
+  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : free ? '零力拖动中 · 退出后可执行运动' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
   ['copy-joints', 'copy-tcp', 'copy-arc'].forEach(id => { $(id).disabled = !value; });
 }
 
@@ -153,7 +158,7 @@ function updateState(next) {
   sampleTimes.push(lastReceived);
   sampleTimes = sampleTimes.filter(t => t > lastReceived - 2000);
   setConnected(next.connected !== false, next.connected === false ? '机器人离线' : undefined);
-  const modes = {idle:'等待指令', disabled:'已失能', fault:'故障', movej:'关节运动', trajectory:'轨迹执行', movel:'直线运动', movec:'圆弧运动', servo_joints:'关节实时控制', servo_pose:'TCP 实时控制', servo_twist:'TCP 速度控制'};
+  const modes = {freedrive:'零力拖动',idle:'等待指令', disabled:'已失能', fault:'故障', movej:'关节运动', trajectory:'轨迹执行', movel:'直线运动', movec:'圆弧运动', servo_joints:'关节实时控制', servo_pose:'TCP 实时控制', servo_twist:'TCP 速度控制'};
   $('robot-mode').textContent = modes[next.mode] || next.mode || (next.enabled ? '已使能' : '待机');
   $('power-state').textContent = next.enabled ? '电机已使能' : '电机未使能';
   $('viewer-state').textContent = `${next.backend === 'hardware' ? 'HARDWARE' : next.backend === 'sim' ? 'SIMULATION' : (next.backend || '').toUpperCase()} · ${next.enabled ? 'ENABLED' : 'STANDBY'}`;
@@ -164,6 +169,10 @@ function updateState(next) {
   const settling = motion.status === 'running' && motion.progress >= 1;
   const endpointError = Number.isFinite(motion.tcp_position_error) ? ` · TCP 偏差 ${(motion.tcp_position_error * 1000).toFixed(2)} mm` : '';
   $('motion-state').textContent = settling ? '等待停稳' + endpointError : (motionStatus[motion.status] || motion.status || '等待指令') + progress;
+  if (next.freedrive?.active) {
+    $('motion-kind').textContent = '手动引导';
+    $('motion-state').textContent = next.freedrive.confirmed ? '零刚度已确认' : '等待零刚度反馈';
+  }
   if (motion.error && motion.error !== latestFault) feedback(motion.error, 'error');
   latestFault = motion.error || '';
   const errors = Array.isArray(next.errors) ? next.errors : next.errors ? [next.errors] : [];
@@ -239,7 +248,8 @@ setConnected(false, '正在连接');
 
 $('enable').onclick = () => command('/api/enable', {}, '机械臂已使能');
 $('disable').onclick = () => command('/api/disable', {}, '机械臂已失能');
-$('stop').onclick = () => command('/api/stop', {}, '停止指令已发送');
+$('stop').onclick = () => command('/api/stop', {}, '停止并保持指令已发送');
+$('freedrive-toggle').onclick = () => command('/api/freedrive', {enabled:!state?.freedrive?.active}, state?.freedrive?.active ? '已退出零力拖动，保持当前位置' : '已进入零力拖动');
 $('copy-joints').onclick = copyJoints;
 $('copy-tcp').onclick = copyTCP;
 $('copy-arc').onclick = copyArc;

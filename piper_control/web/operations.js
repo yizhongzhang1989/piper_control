@@ -79,7 +79,7 @@ export function setupOperations({request, feedback, state, fmt, rpy}) {
   const phaseLabels={preparing:'准备采样',approach:'前往采样点',settle:'等待停稳',measure:'记录样本',sweep:'速度扫描',return:'返回起点',fitting:'拟合参数',complete:'完成',zeroing:'写入零位'};
   return next=>{
     if(!loaded&&next.positions?.length&&limits.length){range();loaded=true;}
-    const active=next.operation?.active,moving=active||next.motion?.status==='running'||next.mode?.startsWith('servo_');
+    const active=next.operation?.active,moving=active||next.freedrive?.active||next.motion?.status==='running'||next.mode?.startsWith('servo_');
     const zero=$('calibration-kind').value==='gripper_zero';
     $('calibration-start').disabled=busy||!next.connected||moving||(zero?next.enabled:!next.enabled);
     $('calibration-stop').disabled=!active||next.operation.kind==='gripper_zero';

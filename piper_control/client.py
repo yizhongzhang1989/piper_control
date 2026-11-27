@@ -17,6 +17,7 @@ class RobotClient:
     def state(self): return self._request("GET", "state")
     def enable(self): return self._request("POST", "enable")
     def disable(self): return self._request("POST", "disable")
+    def freedrive(self, enabled=True): return self._request('POST', 'freedrive', json={'enabled':enabled})
     def stop(self): return self._request("POST", "stop")
     def frames(self): return self._request('GET', 'frames')
     def configure_frames(self, **frames): return self._request('POST', 'frames', json=frames)

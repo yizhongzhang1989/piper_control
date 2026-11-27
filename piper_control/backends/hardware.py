@@ -318,6 +318,9 @@ class HardwareBackend:
                 "efforts": list(self._efforts), "enabled": enabled, "connected": connected,
                 "feedback_age": age if math.isfinite(age) else None, "errors": errors,
                 "command_ready": command_ready,
+                "freedrive_confirmed": bool(connected and now-self._control_received < .2
+                    and self._control.get('mode') == 'mit'
+                    and self._control.get('applied_kp') == [0.]*6),
                 'gripper': dict(grip,
                     available=self.config['end_effector'] in ('gripper', 'gripper_with_wrench'),
                     connected=bool(gripper_fresh and status and getattr(status, 'gripper_valid', False)
@@ -406,7 +409,29 @@ class HardwareBackend:
         self._gripper_publisher.publish(message)
         self._gripper_target = dict(width=width, effort=effort)
 
-    def command(self, q, dq=None, torque=None):
+    def command_freedrive(self, actuator=None):
+        """Reuse native gravity/friction compensation with zero position stiffness.
+
+        Normal gains remain untouched. No firmware drag/teach or gripper command
+        is sent; the same native MIT watchdog continues owning the CAN bus.
+        """
+        state = self.read()
+        if not state['connected'] or not state['enabled'] or not state['command_ready']:
+            raise RuntimeError('Fresh, enabled MIT feedback required for freedrive')
+        target = list(state['positions'] if actuator is None else actuator)
+        self.command(target, kp_override=[0.]*6)
+        return list(state['positions'])
+
+    def exit_freedrive(self, actuator=None):
+        state = self.read()
+        if not state['connected']:
+            raise RuntimeError('Fresh feedback required to capture the freedrive hold pose')
+        target = list(state['positions'] if actuator is None else actuator)
+        if state['enabled']:
+            self.command(target)
+        return list(state['positions'])
+
+    def command(self, q, dq=None, torque=None, *, kp_override=None):
         values = list(map(float, q))
         velocity = [0.0] * 6 if dq is None else list(map(float, dq))
         effort = [0.0] * 6 if torque is None else list(map(float, torque))
@@ -417,7 +442,7 @@ class HardwareBackend:
             raise RuntimeError("Hardware backend is closed")
         message = self._MitCommand()
         message.position, message.velocity = values, velocity
-        message.kp, message.kd = self.kp, self.kd
+        message.kp, message.kd = self.kp if kp_override is None else kp_override, self.kd
         message.torque = effort
         self._publisher.publish(message)
         self._last_target = values

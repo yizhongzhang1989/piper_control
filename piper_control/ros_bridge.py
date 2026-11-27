@@ -46,6 +46,7 @@ class RosBridge:
         self.node.create_subscription(TwistStamped, "servo_twist", self._servo_twist, qos)
         self.node.create_service(Trigger, "stop", self._stop, callback_group=self._group)
         self.node.create_service(SetBool, "enable", self._enable, callback_group=self._group)
+        self.node.create_service(SetBool, "freedrive", self._freedrive, callback_group=self._group)
         self._server = ActionServer(
             self.node, FollowJointTrajectory, "follow_joint_trajectory",
             execute_callback=self._execute, goal_callback=self._goal,
@@ -99,6 +100,14 @@ class RosBridge:
                      [twist.linear.x, twist.linear.y, twist.linear.z],
                      [twist.angular.x, twist.angular.y, twist.angular.z],
                      frame="base" if frame in ("base", "base_link") else "tool")
+
+    def _freedrive(self, request, response):
+        try:
+            self.controller.freedrive(request.data)
+            response.success, response.message = True, 'freedrive enabled' if request.data else 'holding current pose'
+        except (ValueError, RuntimeError) as error:
+            response.success, response.message = False, str(error)
+        return response
 
     def _stop(self, request, response):
         try:

@@ -54,6 +54,7 @@ class RobotController:
         self._stream_time = None
         self._stream_goal = None
         self._twist = None
+        self._freedrive = False
         self._mode = "idle"
         self._motion = None
         self._history = {}
@@ -68,6 +69,8 @@ class RobotController:
         self._tracking(False)
 
     def _require_idle(self, action):
+        if self._freedrive:
+            raise RuntimeError('Exit freedrive before '+action)
         if self._operation is not None:
             raise RuntimeError('An exclusive operation is active; stop it before '+action)
         if self._plan is not None or self._stream_time is not None:
@@ -142,6 +145,8 @@ class RobotController:
         self._epoch += 1
 
     def _ready(self):
+        if self._freedrive:
+            raise RuntimeError('Exit freedrive before sending motion')
         if self._operation is not None:
             raise RuntimeError('Exclusive calibration is active; stop it before sending motion')
         state = self.backend.read()
@@ -172,6 +177,8 @@ class RobotController:
             result['frames'] = self.frames()
             result['tcp_pose_reference'] = (pose_from_matrix(np.linalg.inv(self._reference_frame) @ self.model.forward(q))
                                             if result['tcp_pose'] is not None else None)
+            result['freedrive'] = dict(active=self._freedrive, available=callable(getattr(self.backend, 'command_freedrive', None)),
+                                       confirmed=bool(self._freedrive and data.get('freedrive_confirmed', False)))
             result['operation'] = self._calibration.snapshot() if self._calibration else None
             return result
 
@@ -268,6 +275,8 @@ class RobotController:
                     units={"position":"m", "joint":"rad", "orientation":"quaternion_xyzw",
                            "time":"s", "effort":"Nm"},
                     capabilities=["servo_joints", "servo_pose", "servo_twist", "trajectory", "movej", "movel", "movec"])
+        if callable(getattr(self.backend, 'command_freedrive', None)):
+            data['capabilities'].append('freedrive')
         data['frames'] = self.frames()
         data['capabilities'] += ['tool_configuration', 'reference_frame']
         gripper = self.backend.read().get('gripper', {})
@@ -298,6 +307,27 @@ class RobotController:
         squared = np.asarray([row[1] for row in history])[:-1]**2
         return float(np.max(np.sqrt(np.sum(weights[:, None]*squared, axis=0)/self.goal_velocity_window)))
 
+    def freedrive(self, enabled):
+        """Gravity-supported manual guidance; stop/exit captures the current pose."""
+        if type(enabled) is not bool:
+            raise ValueError('freedrive enabled must be boolean')
+        with self._lock:
+            if not enabled:
+                return self.stop() if self._freedrive else self.state()
+            if self._freedrive:
+                return self.state()
+            self._require_idle('entering freedrive')
+            self._ready()
+            command = getattr(self.backend, 'command_freedrive', None)
+            if command is None:
+                raise RuntimeError('This backend does not support freedrive')
+            self._tracking(False)
+            self._q = np.asarray(command(), dtype=float)
+            self._cancel()
+            self._freedrive = True
+            self._mode, self._error = 'freedrive', None
+        return self.state()
+
     def enable(self):
         with self._lock:
             if self._operation is not None:
@@ -323,12 +353,18 @@ class RobotController:
                 self._operation.cancel()
             self._cancel()
             self.backend.enable(False)
+            if self._freedrive:
+                self._q = np.asarray(self.backend.exit_freedrive(), dtype=float)
+                self._freedrive = False
             self._tracking(False)
             self._mode = "disabled"
         return self.state()
 
     def stop(self):
         with self._lock:
+            if self._freedrive:
+                self._q = np.asarray(self.backend.exit_freedrive(), dtype=float)
+                self._freedrive = False
             if self._operation is not None:
                 if self._operation.kind=='gripper_zero':
                     raise RuntimeError('Device zero write is atomic and cannot be cancelled after submission; motors remain disabled')
@@ -475,8 +511,19 @@ class RobotController:
                 self._plan = None
                 self._stream_time = None
                 self._q = measured.copy()
+                if self._freedrive:
+                    self.backend.exit_freedrive()
+                    self._freedrive = False
                 self._mode = "disabled"
                 self._epoch += 1
+                return
+            if self._freedrive:
+                if not data.get('command_ready', True):
+                    self._mode = 'fault'
+                    self._error = 'firmware has not confirmed external joint control'
+                    return
+                self._q = np.asarray(self.backend.command_freedrive(), dtype=float)
+                self._mode, self._error = 'freedrive', None
                 return
             if self._q is None:
                 self._q = measured.copy()
@@ -604,6 +651,8 @@ class RobotController:
         if self._closed.is_set():
             return
         with self._lock:
+            if self._freedrive:
+                self.stop()
             operation=self._operation
             if operation is not None and operation.kind!='gripper_zero':operation.cancel()
         if operation is not None and operation.kind=='gripper_zero' and operation._thread:
