@@ -96,3 +96,17 @@ def test_friction_collection_and_vendor_fitting(robot):
     assert len(job.samples)>300
     assert all(np.isfinite(list(job.result['metrics'].values())))
     assert not job.result['applied']
+
+
+@pytest.mark.parametrize('field',['positions','velocities','efforts'])
+def test_invalid_calibration_feedback_aborts_without_advancing_target(robot,monkeypatch,field):
+    robot.start_calibration(kind='gravity',joint=2,q_min=.4,q_max=.6)
+    before=robot.state()['target_positions']
+    read=robot.backend.read
+    def invalid():
+        data=read();data[field][0]=float('nan');return data
+    monkeypatch.setattr(robot.backend,'read',invalid)
+    robot._tick(time.monotonic(),.005)
+    assert robot.calibration()['status']=='failed'
+    assert 'finite' in robot.calibration()['error']
+    assert robot._q.tolist()==before

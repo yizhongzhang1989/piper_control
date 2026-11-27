@@ -7,6 +7,7 @@ is automatically applied to an already enabled arm on process startup.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -137,10 +138,17 @@ class RuntimeSettings:
                 ('adaptive_stiffness_power','刚度衰减指数',.1,10.), ('offset_ramp_s','刚度渐入时间',0.,10.),
                 ('friction_error_epsilon','摩擦位置误差门限',0.,.5),
                 ('friction_velocity_epsilon','摩擦速度门限',0.,.5),
-                ('target_velocity_cutoff_hz','目标速度滤波截止频率',0.,100.),
+                ('target_velocity_cutoff_hz','目标速度滤波截止频率',.001,100.),
                 ('wrench_estimation_enabled','力/力矩估计',0.,1.)]:
                 def read(k=key):
                     d = raw.read()['extra']['driver']
+                    # A disabled driver acknowledges new setpoints but does not
+                    # advance its applied compensation until MIT output resumes.
+                    # Editing/saving must use acknowledged setpoints, not ramps.
+                    if k in ('gravity_scale','friction_scale') and getattr(raw,k,None) is not None:
+                        return getattr(raw,k)
+                    cached=getattr(raw,'_runtime_driver_parameters',{})
+                    if k in cached:return cached[k]
                     return d.get(k+'_applied', d.get(k, getattr(raw,'_runtime_driver_parameters',{}).get(k,d.get('configuration', {}).get(k))))
                 self.fields['driver.'+key] = dict(label=label,group='原驱动',min=lo,max=hi,unit='',
                     mode='disabled',type='boolean' if key=='wrench_estimation_enabled' else 'number',
@@ -151,9 +159,11 @@ class RuntimeSettings:
 
     def snapshot(self):
         c = self.controller
+        d=c.backend.read().get('extra',{}).get('driver',{})
+        applied={'driver.'+key:d[key+'_applied'] for key in ('gravity_scale','friction_scale','s_a') if key+'_applied' in d}
         return dict(revision=self.revision, identity=self.identity, values=self.values(),
                     fields={k:{n:v for n,v in f.items() if n not in ('read','write')} for k,f in self.fields.items()},
-                    profiles=self.profiles(), frames=c.frames(),
+                    profiles=self.profiles(), frames=c.frames(), applied=applied,
                     note='Updates require idle control; static support settings require disabled motors. Saved workspaces are applied explicitly.')
 
     def validate(self, changes):
@@ -250,12 +260,16 @@ class RuntimeSettings:
     def load(self, name):
         path = self._path(name)
         if not path.is_file(): raise KeyError(name)
-        payload = json.loads(path.read_text())
+        content=path.read_bytes()
+        payload = json.loads(content)
         if payload.get('version')!=1 or payload.get('identity')!=self.identity:
             raise ValueError('Saved workspace belongs to a different robot, backend or format')
         self.validate(payload['values'])
+        payload['content_hash']=hashlib.sha256(content).hexdigest()
         return payload
 
-    def restore(self, name, revision=None):
+    def restore(self, name, revision=None, content_hash=None):
         payload = self.load(name)
+        if content_hash is not None and content_hash!=payload['content_hash']:
+            raise RuntimeError('Saved profile changed since preview; read it again before restoring')
         return self.apply(payload['values'],revision,frames=payload['frames'])

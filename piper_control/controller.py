@@ -95,10 +95,10 @@ class RobotController:
             self.settings()
             return self._settings.load(name)
 
-    def restore_settings(self, name, revision=None):
+    def restore_settings(self, name, revision=None, content_hash=None):
         with self._lock:
             self.settings()
-            return self._settings.restore(name, revision)
+            return self._settings.restore(name, revision, content_hash)
 
     def _tracking(self, active):
         # Once the endpoint is within position tolerance, freeze corrections

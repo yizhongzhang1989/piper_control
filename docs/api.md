@@ -222,7 +222,7 @@ Dashboard 包含开合和读取宽度、工具平移/旋转、以当前 TCP 定�
 
 ## 运行时参数与保存配置
 
-`GET /api/settings` 返回 `values`、`fields`、`revision`、机器人标识、坐标和已保存配置名称。字段包含单位、上下限、数组长度、逐轴上限及修改条件：`idle` 为停止运动后更新，`disabled` 为确认电机失能后更新。不同后端提供不同字段，上层可使用描述生成表单。
+`GET /api/settings` 返回 `values`、`applied`、`fields`、`revision`、机器人标识、坐标和已保存配置名称。`values` 是已确认的设定值，`applied` 是驱动反馈的实际补偿值；电机失能时两者可能不同，因为原驱动只在 MIT 输出中推进渐变。字段包含单位、上下限、数组长度、逐轴上限及修改条件：`idle` 为停止运动后更新，`disabled` 为确认电机失能后更新。不同后端提供不同字段，上层可使用描述生成表单。
 
 `POST /api/settings` 接收 `{"changes":{"compensation.reference_friction_scale":0.88},"revision":0}`。版本可省略；传入时必须与当前一致。更新不使能、不运动、不改变保持目标。运动、实时流和标定期间拒绝修改。未知字段、越界、非法类型、积分上限低于保持偏置等返回 422；状态/版本冲突为 409。硬件边界另检查六轴确实失能。原驱动服务分别确认，跨服务通信失败后请读取实际生效值。
 
@@ -231,6 +231,8 @@ Dashboard 包含开合和读取宽度、工具平移/旋转、以当前 TCP 定�
 | `POST /api/settings/save` | `{"name":"my_setup"}`：保存当前生效参数、TCP 和参考坐标 |
 | `GET /api/settings/profiles/{name}` | 读取配置内容，适合恢复前预览 |
 | `POST /api/settings/restore` | `{"name":"my_setup","revision":0}`：验证并恢复参数和坐标 |
+
+读取保存配置还返回 `content_hash`。恢复时可附带该值；如果配置在预览后被覆盖，返回 409，要求重新读取。Dashboard 自动使用此保护。驱动服务超时返回 504 和具体错误信息；不能把超时当作已确认应用。
 
 名称使用 1–64 个 ASCII 字母、数字、下划线或连字符。配置位于 `$XDG_STATE_HOME/piper_control/workspaces`（默认 `~/.local/state/piper_control/workspaces`）。不保存运动目标，不自动使能或改变启动参数；重启由启动 profile 决定参数，随后可显式恢复保存配置。
 

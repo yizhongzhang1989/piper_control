@@ -21,6 +21,7 @@ export function setupSettings({request, feedback, state}) {
       const label=document.createElement('div');label.className='setting-label';
       const title=document.createElement('strong');title.textContent=f.label;
       const note=document.createElement('small');note.textContent=`${f.unit||'无量纲'}${f.size?' · 从左到右 J1–J6':''} · ${f.mode==='disabled'?'需失能后应用':'停止运动后应用'}`;
+      if(data.applied?.[key]!==undefined)note.textContent+=` · 读取时实际应用值 ${data.applied[key]}`;
       label.append(title,note);row.append(label);
       const valuesBox=document.createElement('div');valuesBox.className='setting-inputs';
       const elements=[];
@@ -30,7 +31,7 @@ export function setupSettings({request, feedback, state}) {
         input.type=f.type==='boolean'?'checkbox':'number';input.step='any';input.min=f.min;input.max=f.element_max?.[i]??f.max;
         if(f.type==='boolean') input.checked=values[key];
         else input.value=(f.size?values[key]?.[i]:values[key])??'';
-        if(f.nullable) input.placeholder='未启用'; else input.required=true;
+        if(f.nullable) input.placeholder='未启用'; else input.required=f.type!=='boolean';
         elements.push(input);valuesBox.append(input);
       }
       inputs.set(key,elements);row.append(valuesBox);groups.get(f.group).append(row);
@@ -52,7 +53,7 @@ export function setupSettings({request, feedback, state}) {
     }
     // Profile restore validates parameters and coordinates together on the server.
     const result=previewFrames
-      ? await request('/api/settings/restore',{name:previewFrames,revision:snapshot.revision})
+      ? await request('/api/settings/restore',{...previewFrames,revision:snapshot.revision})
       : await request('/api/settings',{changes,revision:snapshot.revision});
     previewFrames=null;render(result);feedback('参数已应用，关节保持目标不变','success');
   });};
@@ -65,7 +66,7 @@ export function setupSettings({request, feedback, state}) {
     const name=$('saved-settings').value;
     if(!name)throw new Error('请先保存一个配置');
     const [saved,current]=await Promise.all([request('/api/settings/profiles/'+encodeURIComponent(name)),request('/api/settings')]);
-    render(current,saved.values);previewFrames=name;
+    render(current,saved.values);previewFrames={name,content_hash:saved.content_hash};
     $('settings-status').textContent=`待恢复 ${name}：包含参数、工具 TCP 和参考坐标。点击应用后生效。`;
     // Editing a loaded profile switches to parameter-only apply instead of silently discarding edits.
     for(const fields of inputs.values())for(const input of fields)input.oninput=()=>{

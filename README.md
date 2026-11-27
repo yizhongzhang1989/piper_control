@@ -4,7 +4,7 @@ AgileX Piper X 的通用机械臂服务：启动后等待上层命令，通过�
 动力学仿真，并实时返回关节和 TCP 状态。提供 Python、HTTP/WebSocket 和 ROS 2
 接口，以及可显示真实三维模型、执行基本调试运动的 Web dashboard。
 
-Dashboard 现包含夹爪、工具 TCP/参考坐标、分步点动、参数编辑与保存恢复，以及重力/摩擦/夹爪零位标定工作台。当前真机提供 42 项参数；159 项软件测试、浏览器实操和真机小范围标定采样通过。功能、使用条件和实物验证边界见 [dashboard 说明](docs/dashboard-development.md)。
+Dashboard 现包含夹爪、工具 TCP/参考坐标、分步点动、参数编辑与保存恢复，以及重力/摩擦/夹爪零位标定工作台。当前真机提供 42 项参数；167 项软件测试、浏览器实操和真机小范围标定采样通过。功能、使用条件和实物验证边界见 [dashboard 说明](docs/dashboard-development.md)。
 
 本仓库复用 `~/Documents/Piper_workspace` 的 C++ SocketCAN 驱动、重力/摩擦补偿
 与标定代码。`vendor/Piper_workspace` 只保留驱动、接口、模型及两种标定包，

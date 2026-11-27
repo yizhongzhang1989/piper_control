@@ -25,8 +25,8 @@ class RobotClient:
     def configure_settings(self, changes, revision=None):
         return self._request('POST','settings',json=dict(changes=changes,revision=revision))
     def save_settings(self, name): return self._request('POST','settings/save',json=dict(name=name))
-    def restore_settings(self, name, revision=None):
-        return self._request('POST','settings/restore',json=dict(name=name,revision=revision))
+    def restore_settings(self, name, revision=None, content_hash=None):
+        return self._request('POST','settings/restore',json=dict(name=name,revision=revision,content_hash=content_hash))
     def calibration(self): return self._request('GET','calibration')
     def start_calibration(self, kind, **options): return self._request('POST','calibration/start',json=dict(kind=kind,**options))
     def stop_calibration(self): return self._request('POST','calibration/stop')

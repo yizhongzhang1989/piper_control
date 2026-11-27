@@ -66,6 +66,7 @@ class Settings(Request):
 class Profile(Request):
     name: str
     revision: int | None = None
+    content_hash: str | None = None
 
 
 class Calibration(Request):
@@ -118,6 +119,10 @@ def create_app(controller, ros_bridge=None):
     @app.exception_handler(RuntimeError)
     async def conflict(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(TimeoutError)
+    async def service_timeout(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=504)
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):

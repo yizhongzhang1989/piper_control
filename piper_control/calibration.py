@@ -198,7 +198,10 @@ class CalibrationJob:
         if self.segment_start is None:self.segment_start=now
         if self.status=='fitting':return self.c._q,np.zeros(6)
         q=np.asarray(data['positions']);dq=np.asarray(data.get('velocities',[]))
-        if dq.shape!=(6,) or np.max(np.abs(dq))>1.2:
+        effort=np.asarray(data.get('efforts',[]))
+        if any(v.shape!=(6,) or not np.isfinite(v).all() for v in (q,dq,effort)):
+            raise RuntimeError('Calibration stopped: six finite positions, velocities and torques are required')
+        if np.max(np.abs(dq))>1.2:
             raise RuntimeError('Calibration stopped: velocity feedback invalid or above 1.2 rad/s')
         if np.max(np.abs(q-self.c._q))>.15:
             raise RuntimeError('Calibration stopped: following error exceeds 0.15 rad')
@@ -227,6 +230,8 @@ class CalibrationJob:
             # Use original output-angle packets for fitting. Reconstructed zero
             # feedback is useful for control, not independent calibration data.
             raw_q=np.asarray(data.get('extra',{}).get('feedback_reconstruction',{}).get('raw_positions',q))
+            if raw_q.shape!=(6,) or not np.isfinite(raw_q).all():
+                raise RuntimeError('Calibration stopped: raw output encoder feedback is invalid')
             if self.kind=='gravity':
                 sample=self.modules[0].ProbeSample(t=self.elapsed+elapsed,joint=self.joint,direction=segment['direction'],
                     q_target=float(target[axis]),q=float(raw_q[axis]),dq=float(dq[axis]),tau_meas=float(data['efforts'][axis]),

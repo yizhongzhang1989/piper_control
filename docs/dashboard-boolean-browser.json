@@ -1,0 +1,10 @@
+{
+  "real_browser_submit_with_unchecked_boolean": true,
+  "reference_friction_restored": true,
+  "hold_target_preserved": true,
+  "max_actual_joint_change_rad": 0.0,
+  "page_errors": [],
+  "native_pid": 216086,
+  "api_pid": 669586,
+  "wrench_estimation_enabled": false
+}

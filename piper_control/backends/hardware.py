@@ -358,20 +358,24 @@ class HardwareBackend:
         runtime = {k:v for k,v in changes.items() if k not in ('gravity_scale','friction_scale')}
         # ConfigureArm reloads its YAML and resets these live values. Preserve
         # the complete acknowledged runtime set before changing compensation.
-        if 'gravity_scale' in changes:
+        if any(k in changes for k in ('gravity_scale','friction_scale')):
             names = ['s_a','adaptive_stiffness_b','adaptive_stiffness_power','offset_ramp_s',
                      'friction_error_epsilon','friction_velocity_epsilon','target_velocity_cutoff_hz']
             config = self._control['configuration']
             preserved = {k:self._runtime_driver_parameters.get(k,config[k]) for k in names}
-            preserved['s_a'] = self._control['s_a_applied']
             runtime = dict(preserved,**runtime)
         if any(k in changes for k in ('gravity_scale','friction_scale')):
             old_gravity,old_friction = self.gravity_scale,self.friction_scale
-            self.gravity_scale = float(changes.get('gravity_scale',self._control['gravity_scale_applied']))
-            self.friction_scale = float(changes.get('friction_scale',self._control['friction_scale_applied']))
+            self.gravity_scale = float(changes.get('gravity_scale',old_gravity if old_gravity is not None else self._control['gravity_scale_applied']))
+            self.friction_scale = float(changes.get('friction_scale',old_friction if old_friction is not None else self._control['friction_scale_applied']))
             try:
-                self._apply_gravity_scale()
-                self._apply_friction_scale()
+                if 'gravity_scale' in changes:
+                    # This service sets both scales. A disabled drive may still
+                    # show the old applied value even after a different request
+                    # was accepted, so equality with applied is not a no-op test.
+                    self._apply_gravity_scale(force=True)
+                else:
+                    self._apply_friction_scale(force=True)
             except Exception:
                 self.gravity_scale,self.friction_scale = old_gravity,old_friction
                 raise
@@ -437,7 +441,7 @@ class HardwareBackend:
                 keepalive()
         return future.result()
 
-    def _apply_friction_scale(self):
+    def _apply_friction_scale(self, force=False):
         if self.friction_scale is None:
             return
 
@@ -448,7 +452,7 @@ class HardwareBackend:
                         and isinstance(applied, (int, float))
                         and math.isfinite(applied) and abs(applied-self.friction_scale) < 1e-6)
 
-        if confirmed():
+        if confirmed() and not force:
             return
         state = self.read()
         target = list(self._last_target or self.initial_target)
@@ -456,12 +460,15 @@ class HardwareBackend:
         request = self._ConfigureArm.Request()
         request.end_effector = self.config["end_effector"]
         request.gravity_scale = float(self.config.get("gravity_scale", 1.0))
-        # Upstream's restore branch preserves adaptive stiffness; -2.0 would
-        # additionally turn it off for friction calibration. Neither writes files.
+        # The restore branch reloads models and the source adaptive stiffness;
+        # runtime editing reapplies the acknowledged parameter set afterwards.
+        # -2.0 would turn stiffness off for calibration. Neither writes files.
         request.friction_scale = -4.0-self.friction_scale
         response = self._call(self._configure_client, request, keepalive=keepalive)
         if not response.success:
             raise RuntimeError(response.message)
+        if not state['enabled']:
+            return  # Service confirms the setpoint; no MIT output advances its applied ramp.
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if keepalive:
@@ -505,6 +512,8 @@ class HardwareBackend:
                 temporary = self.config_path.with_suffix('.profile-restore.tmp')
                 temporary.write_bytes(original)
                 temporary.replace(self.config_path)
+        if not state['enabled']:
+            return  # Do not enable or publish merely to observe the compensation ramp.
         deadline = time.monotonic()+5.
         while time.monotonic() < deadline:
             if keepalive:
@@ -520,9 +529,8 @@ class HardwareBackend:
                'friction_error_epsilon','friction_velocity_epsilon','target_velocity_cutoff_hz']
         config=self._control['configuration']
         runtime={k:self._runtime_driver_parameters.get(k,config[k]) for k in names}
-        runtime['s_a']=self._control['s_a_applied']
-        self.gravity_scale=self._control['gravity_scale_applied']
-        self.friction_scale=self._control['friction_scale_applied']
+        self.gravity_scale=self.gravity_scale if self.gravity_scale is not None else self._control['gravity_scale_applied']
+        self.friction_scale=self.friction_scale if self.friction_scale is not None else self._control['friction_scale_applied']
         self._apply_gravity_scale(force=True)
         self.configure_driver_parameters(runtime)
 

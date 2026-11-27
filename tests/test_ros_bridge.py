@@ -2,6 +2,7 @@
 
 import threading
 import time
+import uuid
 
 import numpy as np
 import pytest
@@ -34,10 +35,11 @@ def test_standard_action_reordering_cancel_and_tool_twist(monkeypatch):
     from piper_control.ros_bridge import RosBridge
 
     monkeypatch.setenv("ROS_DOMAIN_ID", "126")
+    namespace='/test_robot_'+uuid.uuid4().hex
     model = RobotModel()
     controller = RobotController(SimulationBackend(model), model).start()
     controller.enable()
-    bridge = RosBridge(controller, namespace="/test_robot")
+    bridge = RosBridge(controller, namespace=namespace)
     context = Context()
     rclpy.init(context=context, signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("test_client", context=context)
@@ -45,7 +47,7 @@ def test_standard_action_reordering_cancel_and_tool_twist(monkeypatch):
     executor.add_node(node)
     thread = threading.Thread(target=executor.spin, daemon=True)
     thread.start()
-    client = ActionClient(node, FollowJointTrajectory, "/test_robot/follow_joint_trajectory")
+    client = ActionClient(node, FollowJointTrajectory, namespace+"/follow_joint_trajectory")
     try:
         assert client.wait_for_server(timeout_sec=5)
         start = np.array(controller.state()["positions"])
@@ -77,7 +79,7 @@ def test_standard_action_reordering_cancel_and_tool_twist(monkeypatch):
         assert controller.state()["mode"] == "idle"
 
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        publisher = node.create_publisher(TwistStamped, "/test_robot/servo_twist", qos)
+        publisher = node.create_publisher(TwistStamped, namespace+"/servo_twist", qos)
         deadline = time.monotonic() + 3
         while publisher.get_subscription_count() == 0 and time.monotonic() < deadline:
             time.sleep(.02)

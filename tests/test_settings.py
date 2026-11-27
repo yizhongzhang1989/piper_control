@@ -103,3 +103,18 @@ def test_profiles_preserve_distinct_per_joint_velocity_limits(robot):
     assert robot.planner.velocity[5]==pytest.approx(3.)
     with pytest.raises(ValueError,match='individual URDF'):
         robot.configure_settings({'motion.joint_velocity':[np.pi]*6})
+
+
+def test_restore_rejects_profile_changed_after_preview(robot):
+    robot.save_settings('shared')
+    preview=robot.load_settings('shared')
+    robot.configure_settings({'compensation.reference_friction_scale':.5})
+    robot.save_settings('shared')
+    # A second browser can overwrite the file without changing this browser's
+    # desired settings revision; the content itself must also be checked.
+    before=robot.settings()
+    with pytest.raises(RuntimeError,match='changed since preview'):
+        robot.restore_settings('shared',revision=before['revision'],content_hash=preview['content_hash'])
+    assert robot.settings()['values']==before['values']
+    current=robot.load_settings('shared')
+    assert robot.restore_settings('shared',content_hash=current['content_hash'])['accepted']
