@@ -605,3 +605,7 @@ completed / aborted`、转换时间、错误、原状态和监测证据。停止
 `holding_damping`、`restore_holding_gains`、`holding_stiffness`、
 `holding_stiffness_reduction`、`holding_gains_accept` 的显式可选扩展；
 其租约、实例身份、请求去重与恢复语义同 HTTP 控制器。
+
+可选 `experimental_paired_holding_stiffness` 另提供刚度与内部支撑参考成对调整。
+首次请求需要独立观察到的六轴原生报文，恢复使用原事务 ID；持久化、停止、
+反向返回和重启核对见[成对保持刚度契约](paired-holding-stiffness.md)。

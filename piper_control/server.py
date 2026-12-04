@@ -82,6 +82,19 @@ class HoldingStiffness(Request):
     native_identity: dict
 
 
+class NativeHoldFrame(Request):
+    can_id: Annotated[int, Field(strict=True,ge=0,le=0x7ff)]
+    data: Annotated[list[Annotated[int, Field(strict=True,ge=0,le=255)]], Field(min_length=8,max_length=8)]
+
+
+class PairedHoldingStiffness(HoldingStiffness):
+    target_kp: Annotated[list[Annotated[float, Field(strict=True,gt=0,allow_inf_nan=False)]], Field(min_length=6,max_length=6)]
+    effort_limits: Annotated[list[Annotated[float, Field(strict=True,gt=0,allow_inf_nan=False)]], Field(min_length=6,max_length=6)]
+    reference_frames: Annotated[list[NativeHoldFrame], Field(min_length=6,max_length=6)] | None = None
+    resume_id: str | None = None
+    restore: StrictBool = False
+
+
 class AcceptHoldingGains(Request):
     experiment_id: str
     target_kp: Annotated[list[Positive], Field(min_length=6, max_length=6)]
@@ -268,6 +281,10 @@ def create_app(controller, ros_bridge=None):
     @app.post('/api/experimental/holding-damping/derate')
     def derate_damping(req: DerateDamping):
         return controller.derate_holding_damping(**req.model_dump())
+
+    @app.post('/api/experimental/holding-stiffness/paired')
+    def paired_stiffness(req: PairedHoldingStiffness):
+        return controller.paired_holding_stiffness(**req.model_dump())
 
     @app.post('/api/experimental/holding-damping/restore')
     def restore_damping(req: RestoreDamping):

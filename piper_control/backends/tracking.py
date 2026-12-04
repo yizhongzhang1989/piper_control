@@ -20,6 +20,7 @@ from .position_integral import PositionIntegral
 from .settling_brake import SettlingBrake
 from .reference_friction import (attenuate_reference_friction, reference_friction,
                                  validate_velocity_feedback, velocity_epsilons, velocity_margins)
+from .paired_hold_backend import PairedHoldBackend, recover_pending_pair
 
 
 class ReferenceFeedforward:
@@ -141,7 +142,7 @@ class ReferenceFeedforward:
             self.dynamics.close()
 
 
-class TrackingBackend:
+class TrackingBackend(PairedHoldBackend):
     """Coordinate conversion, reference feedforward and restart continuity.
 
     A checkpoint retains public coordinates across API restarts. The native
@@ -226,6 +227,7 @@ class TrackingBackend:
             saved = {}
             try:
                 saved = json.loads(self._path.read_text())
+                saved = recover_pending_pair(self, saved)
                 if not isinstance(saved, dict):
                     raise RuntimeError('Invalid tracking checkpoint; retained native hold is unchanged')
                 if (all(saved.get(k) == v for k, v in self._identity.items())
@@ -258,6 +260,8 @@ class TrackingBackend:
                     if self._hold_reference_revision != saved.get('hold_reference_revision'):
                         raise RuntimeError('Tracking reference does not match the retained native hold')
             except FileNotFoundError:
+                # A missing checkpoint cannot silently abandon a paired intent.
+                recover_pending_pair(self, {})
                 if saved:
                     raise RuntimeError("Tracking reference evidence is missing")
             except json.JSONDecodeError as exc:
@@ -825,6 +829,8 @@ class TrackingBackend:
     def hold(self):
         if self._firmware_phase != 'mit':
             raise RuntimeError('Return explicitly to MIT before closing the API; native joint hold remains active')
+        if self.retain_native_pair_on_close():
+            return
         # Raw backend owns the actuator hold; never apply the offset twice.
         # The controller's keepalive thread is still running during handoff.
         # Freeze observers/integrators first; both publishers must send the same

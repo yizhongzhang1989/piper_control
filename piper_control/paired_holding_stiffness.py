@@ -1,0 +1,311 @@
+"""Leased, recoverable stiffness changes paired with a support reference.
+
+The native keeper remains the sole CAN writer. Each pair and its tracking
+checkpoint are saved before publication. Stop freezes progression; explicit
+resume or return follows the saved pairs and never recaptures measured joints.
+"""
+from __future__ import annotations
+
+import copy
+import math
+import time
+import uuid
+
+from .backends.hold_gain_preflight import _six, equivalent_effort
+from .backends.load_preserving_stiffness import encode_supported_hold
+from .backends.paired_hold_checkpoint import prepare_checkpoint_set, validate_checkpoint_set, identify_pair
+from .damping_derating import RecoverableHoldingDamping
+from .holding_damping import near
+
+
+LIMITS = dict(displacement_rad=.002, velocity_rad_s=.02, effort_change_nm=.3,
+              step_equivalent_nm=.01, baseline_equivalent_nm=.1)
+
+
+def validate_paired_intent(record):
+    paired = validate_checkpoint_set(record['paired_checkpoints'])
+    before = paired['checkpoint_before']; inputs = paired['inputs']; evidence = record['gain_observation']
+    if (record['id'] != paired['transaction_id'] or record['motor_velocity_limit'] != .02
+            or record['paired_limits'] != LIMITS or record['kp'] != inputs['kp']
+            or record['original_kd'] != inputs['kd'] or evidence['target_kd'] != inputs['kd']
+            or evidence['native_identity'] != paired['native_identity']
+            or evidence['target_kp'] != inputs['target_kp'] or evidence['duration_s'] != inputs['duration_s']
+            or any(record['identity'][k] != before[k] for k in ('namespace','can_port'))
+            or any(record['anchor'][k] != before[v] for k,v in (
+                ('nominal','nominal_target'),('actuator','actuator_target'),('offset','offset'),('bias','tracking_bias')))
+            or record['anchor']['hold_reference']['reference'] != before['hold_reference']
+            or record['anchor']['hold_reference']['revision'] != before['hold_reference_revision']
+            or record['anchor']['hold_reference']['context'] != before['hold_reference_context']
+            or record['physical_anchor']['motor_positions'] != inputs['motor_positions']
+            or any(not 0 < v <= 20 for v in _six(record['effort_limits']))):
+        raise ValueError('Paired intent anchors, gains or bounds are inconsistent')
+    for key in ('motor_positions','output_positions','efforts'):_six(record['physical_anchor'][key])
+    baseline = record.get('baseline_confirmation')
+    if baseline is not None and (type(baseline['observed_s']) not in (int,float)
+            or not math.isfinite(baseline['observed_s']) or baseline['observed_s'] < 1
+            or type(baseline['samples']) is not int or baseline['samples'] < 50):
+        raise ValueError('Invalid paired baseline evidence')
+    if record.get('completed_transition') is not None and baseline is None:
+        raise ValueError('Paired endpoint requires a confirmed baseline')
+    if not record['requires_restore'] and record.get('accepted') is None and record.get('restored_unix') is None:
+        raise ValueError('Paired lock can clear only after return or stationary acceptance')
+    return [dict(kp=row['kp'],kd=row['kd']) for row in paired['candidates']]
+
+
+class PairedHoldingStiffness(RecoverableHoldingDamping):
+    @property
+    def paired(self):
+        return bool(getattr(self,'_starting_paired',False) or self.record and self.record['schema_version']==7)
+
+    def snapshot(self):
+        result = super().snapshot()
+        if self.paired:
+            result.update(kind='load_preserving_stiffness',
+                          requested_pair=getattr(self,'sequence_index',None),
+                          confirmed_pair=getattr(self,'confirmed_index',None),
+                          physical_precision_verified=False)
+        return result
+
+    def _identify_gains(self,value):
+        if not self.paired:return super()._identify_gains(value)
+        d = value['state']['extra']['driver']
+        kp,kd = list(_six(d['mit_target_kp'])),list(_six(d['mit_target_kd']))
+        if self.record and self.record['schema_version']==7:
+            index = identify_pair(self.record['paired_checkpoints'],kp,kd,d['mit_target'])
+        else:index = 0
+        return dict(kp=kp,kd=kd,index=index,source='native_retained_pair')
+
+    def _owns_observed_target(self,value,driver):
+        if not self.paired or not self.record or self.record['schema_version']!=7:
+            return super()._owns_observed_target(value,driver)
+        observed = value['gain_observation']['index']
+        requested = identify_pair(self.record['paired_checkpoints'],self.b.raw.kp,self.b.raw.kd,value['actuator'])
+        allowed = {requested}
+        if self.pending_since is not None:allowed.add(self.confirmed_index)
+        return observed in allowed
+
+    def _observe(self):
+        value = super()._observe()
+        if not self.paired:return value
+        state=value['state']; d=state['extra']['driver']
+        if (d['s_a_applied'] != 0 or state['extra'].get('feedback_reconstruction')
+                or state['extra'].get('driver_pid') not in (None,self.gain_observation['native_identity']['pid'])
+                or self.b._reconstruction is not None or self.b._mapping_learning_enabled
+                or getattr(self.b.feedforward,'dynamics',None) is not None
+                or any(self.b._last_velocity)
+                or self.pending_since is None and not self.b.settling_damping_returned()):
+            raise RuntimeError('Paired hold requires raw stationary feedback, fixed mapping and unscaled native gains')
+        if not near(value['output_positions'],state['positions'],.0003):
+            raise RuntimeError('Native and passive output feedback disagree')
+        if self.record and self.record['schema_version']==7:self._check_physical(value)
+        return value
+
+    def _check_local_pair(self,value):
+        paired=self.record['paired_checkpoints']
+        index=identify_pair(paired,self.b.raw.kp,self.b.raw.kd,value['actuator'])
+        if (self.b.paired_hold_checkpoint() != paired['candidates'][index]['checkpoint']
+                or self.b.integral.limit != paired['integral_limit']):
+            raise RuntimeError('Paired reference, nominal, integral or mapping changed')
+
+    def _anchor(self,value):
+        anchor=super()._anchor(value)
+        if self.paired:
+            if self.record and self.record['schema_version']==7:
+                self._check_local_pair(value)
+                anchor['actuator']=self.record['anchor']['actuator']
+                anchor['hold_reference']=copy.deepcopy(self.record['anchor']['hold_reference'])
+            else:anchor['hold_reference']=copy.deepcopy(self.b.hold_reference_status())
+        return anchor
+
+    def _check_physical(self,value):
+        anchor=self.record['physical_anchor']
+        if (not near(value['state']['positions'],anchor['output_positions'],.002)
+                or not near(value['output_positions'],anchor['output_positions'],.002)
+                or not near(value['motor_positions'],anchor['motor_positions'],.002)
+                or not near(value['state']['efforts'],anchor['efforts'],.3)
+                or any(abs(a)>b for a,b in zip(value['state']['efforts'],self.record['effort_limits']))):
+            raise RuntimeError('Paired hold exceeded the original displacement or effort bounds')
+
+    def _check_anchor(self,value):
+        if not self.paired:return super()._check_anchor(value)
+        if self._anchor(value) != self.record['anchor']:
+            raise RuntimeError('Paired hold target, frames, compensation or native configuration changed')
+        self._check_physical(value)
+
+    def _acknowledged(self,value):
+        result=super()._acknowledged(value)
+        if self.paired:
+            result=result and near(value['state']['extra']['driver']['mit_target'],value['actuator'])
+            if self.pending_since is not None:
+                result=result and value['state']['extra']['driver']['can_tx_frames']>self.pending_tx
+        return result
+
+    def start_paired(self,target_kp,native_identity,effort_limits,reference_frames=None,
+                     duration_s=4.,resume_id=None,restore=False):
+        if type(restore) is not bool:raise ValueError('restore must be boolean')
+        if self.active:raise RuntimeError('Paired hold is already active')
+        if not self.b.velocity_guard_available:raise RuntimeError('Paired hold requires received-frame monitoring')
+        saved=self.record
+        try:
+            if resume_id is None:
+                if restore:raise ValueError('Return requires a saved paired transaction id')
+                if not isinstance(reference_frames,(list,tuple)) or len(reference_frames)!=6:
+                    raise ValueError('A new paired transaction requires six observed native reference frames')
+                self.require_clear();self.record=None;self._starting_paired=True
+                self.gain_observation=dict(kind='declared_native_output',native_identity=copy.deepcopy(native_identity),
+                    target_kp=list(_six(target_kp)),target_kd=list(self.b.raw.kd),duration_s=duration_s,
+                    candidates=[dict(kp=list(self.b.raw.kp),kd=list(self.b.raw.kd))])
+                self.witness=None
+                value=self._observe()
+                if not self._acknowledged(value):raise RuntimeError('Current native pair is not confirmed')
+                if max(map(abs,value['motor_velocity']+value['state']['velocities']))>.005:
+                    raise RuntimeError('Paired hold requires a stationary baseline')
+                limits=list(_six(effort_limits))
+                if any(not 0 < v <= min(20,m) for v,m in zip(limits,self.c.model.effort)):
+                    raise ValueError('Explicit effort limits must fit model limits and 20 Nm')
+                inputs=dict(kp=list(self.b.raw.kp),kd=list(self.b.raw.kd),actuator=value['actuator'],
+                    gravity=value['state']['extra']['driver']['gravity_torque'],motor_positions=value['motor_positions'],
+                    reference_frames=reference_frames,target_kp=list(target_kp),duration_s=duration_s)
+                transaction_id=uuid.uuid4().hex
+                paired=prepare_checkpoint_set(inputs,self.b.paired_hold_checkpoint(),native_identity,
+                                               transaction_id,integral_limit=self.b.integral.limit)
+                self.gain_observation['candidates']=[dict(kp=r['kp'],kd=r['kd']) for r in paired['candidates']]
+                record=dict(schema_version=7,id=transaction_id,identity=self.identity(),
+                    original_kd=list(self.b.raw.kd),kp=list(self.b.raw.kp),anchor=self._anchor(value),
+                    requires_restore=True,created_unix=time.time(),gain_observation=copy.deepcopy(self.gain_observation),
+                    paired_checkpoints=paired,motor_velocity_limit=.02,paired_limits=dict(LIMITS),effort_limits=limits,
+                    physical_anchor=dict(motor_positions=value['motor_positions'],
+                                         output_positions=value['state']['positions'],efforts=value['state']['efforts']))
+                validate_paired_intent(record)
+                self.record=record
+                # Planning may take longer than one feedback period; validate a
+                # fresh hold and lease again before committing any intent.
+                self._check_anchor(self._observe());self.c.control_lease.require()
+                if self.c.control_lease.snapshot()['remaining_s'] < 1.5:
+                    raise RuntimeError('Renew the lease after paired planning before committing the intent')
+                try:self._persist(record)
+                except Exception:
+                    if self.path.exists():self.locked=True;self.status='recovery_required'
+                    raise
+                self.locked=True
+                index=0
+            else:
+                if not self.locked or not self.paired or not self.record or self.record['id']!=resume_id:
+                    raise RuntimeError('Explicit recovery requires this saved paired transaction')
+                evidence=self.record['gain_observation']
+                if (list(target_kp)!=evidence['target_kp'] or native_identity!=evidence['native_identity']
+                        or duration_s!=evidence['duration_s'] or list(effort_limits)!=self.record['effort_limits']
+                        or reference_frames is not None):
+                    raise RuntimeError('Recovery cannot change the saved pairs, native identity or limits')
+                self.gain_observation=copy.deepcopy(evidence)
+                value=self._observe();self._check_anchor(value)
+                index=value['gain_observation']['index']
+                if max(map(abs,value['motor_velocity']+value['state']['velocities']))>.005:
+                    raise RuntimeError('Paired recovery requires a stationary baseline')
+                self.b.adopt_confirmed_pair(self.record['paired_checkpoints'],index)
+            self.sequence_index=self.confirmed_index=index
+            self.confirmed_kp=list(self.b.raw.kp);self.confirmed=list(self.b.raw.kd)
+            self.target_kp=list(target_kp);self.target=list(self.b.raw.kd)
+            self.sequence_end=0 if restore else len(self.gain_observation['candidates'])-1
+            self.sequence_interval=duration_s/(len(self.gain_observation['candidates'])-1)
+            self.duration=duration_s;self.restoring=restore
+            self.started=self.last_advance=self.clock()
+            self.pending_since=None;self.accepting=False;self.acceptance=None
+            self.baseline_started=None;self.baseline_samples=0;self.baseline_tx=None
+            self.active=True;self.status='observing_paired_baseline';self.error=None
+            try:
+                if resume_id is not None:self.b.configure_velocity_guard(None)
+                self.b.configure_velocity_guard(.02);self.c._velocity_guard_event=None
+                self.paired_generation=self.b.velocity_guard_status()['generation']
+            except Exception as exc:self.stop(str(exc));raise
+            self._invalidate_settings()
+            return self.snapshot()
+        finally:
+            self._starting_paired=False
+            if not self.locked:
+                self.record=saved
+                self.gain_observation=None if saved is None else saved.get('gain_observation')
+                self.witness=None
+
+    def restore(self,*args,**kwargs):
+        if self.paired:raise RuntimeError('Use explicit paired recovery with its id; gains cannot be restored separately')
+        return super().restore(*args,**kwargs)
+
+    def accept(self,*args,**kwargs):
+        if self.paired:
+            self._check_anchor(self._observe())
+            self.b.flush_paired_checkpoint()
+        return super().accept(*args,**kwargs)
+
+    def _paired_output_guard(self,value,index):
+        candidates=self.record['paired_checkpoints']['candidates']
+        gravity=value['state']['extra']['driver']['gravity_torque']
+        frames=[]
+        for i in (self.sequence_index,index,0):
+            row=candidates[i]
+            frames.append(encode_supported_hold(row['kp'],row['kd'],row['checkpoint']['actuator_target'],gravity))
+        changes=[];totals=[]
+        for velocity in (value['motor_velocity'],[.02]*6,[-.02]*6):
+            efforts=[equivalent_effort(f,value['motor_positions'],velocity) for f in frames]
+            changes.extend(abs(a-b) for a,b in zip(efforts[1],efforts[0]))
+            totals.extend(abs(a-b) for a,b in zip(efforts[1],efforts[2]))
+        self.guard_metrics=dict(max_step_equivalent_nm=max(changes),max_baseline_equivalent_nm=max(totals),
+                                scope='same-feedback native protocol calculation; not contact force')
+        if max(changes)>.01 or max(totals)>.1:
+            raise RuntimeError('Paired publication exceeds live protocol effort bounds')
+
+    def tick(self,now):
+        if not self.paired:return super().tick(now)
+        if self.accepting:
+            self._acceptance_tick(now)
+            return True
+        try:
+            value=self._observe();self._check_anchor(value)
+            if not self.active:
+                # Stop never retries an ambiguous publication. Native timeout
+                # holds its actual last pair until explicit recovery selects it.
+                return True
+            monitor=self.b.velocity_guard_status()
+            if (not monitor['armed'] or monitor['limit_rad_s']!=.02 or monitor['event'] is not None
+                    or monitor['generation']!=self.paired_generation):
+                raise RuntimeError('Paired received-frame velocity monitoring changed or failed')
+            if not monitor['ready']:
+                if now-self.started>1:raise RuntimeError('Paired monitor readiness timed out')
+                return True
+            if not self._acknowledged(value):
+                if self.pending_since is None or now-self.pending_since>.15:
+                    raise RuntimeError('Native paired acknowledgement missing')
+                return True
+            self.confirmed_index=self.sequence_index
+            self.confirmed_kp=list(self.b.raw.kp);self.confirmed=list(self.b.raw.kd);self.pending_since=None
+            if self.status=='observing_paired_baseline':
+                tx=value['state']['extra']['driver']['can_tx_frames']
+                if type(tx) is not int or tx<0 or self.baseline_tx is not None and tx<self.baseline_tx:
+                    raise RuntimeError('Paired native publication counter is invalid')
+                if tx!=self.baseline_tx:
+                    self.baseline_tx=tx;self.baseline_samples+=1
+                    if self.baseline_started is None:self.baseline_started=now
+                if now-self.started>3:raise RuntimeError('Paired baseline timed out')
+                if self.baseline_started is None or now-self.baseline_started<1 or self.baseline_samples<50:return True
+                record=dict(self.record,baseline_confirmation=dict(observed_s=now-self.baseline_started,samples=self.baseline_samples))
+                self._persist(record);self.record=record
+                self.started=self.last_advance=now;self.status='ramping'
+                return True
+            if now-self.started>3*self.duration+2:raise RuntimeError('Paired transition deadline exceeded')
+            if self.sequence_index==self.sequence_end:
+                self.b.flush_paired_checkpoint()
+                if self.restoring:self._finish_restore()
+                else:
+                    record=dict(self.record,completed_transition=dict(restoring=False,kp=list(self.b.raw.kp),
+                                                                      kd=list(self.b.raw.kd),completed_unix=time.time()))
+                    self._persist(record);self.record=record;self.active=False;self.status='held_requires_restore'
+                return True
+            if now-self.last_advance<self.sequence_interval:return True
+            index=self.sequence_index+(1 if self.sequence_end>self.sequence_index else -1)
+            self._paired_output_guard(value,index)
+            self.pending_since=now;self.pending_tx=value['state']['extra']['driver']['can_tx_frames']
+            self.sequence_index=index;self.last_advance=now
+            self.b.command_paired_hold(self.record['paired_checkpoints']['candidates'][index])
+            return True
+        except Exception as exc:
+            self.stop(str(exc));raise

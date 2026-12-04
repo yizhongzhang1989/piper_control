@@ -77,8 +77,8 @@ class RobotController:
             from .holding_probe import HoldingProbe
             self._holding_probe = HoldingProbe(self)
         if callable(getattr(backend, 'holding_damping_path', None)):
-            from .damping_derating import RecoverableHoldingDamping
-            self._holding_damping = RecoverableHoldingDamping(self)
+            from .paired_holding_stiffness import PairedHoldingStiffness
+            self._holding_damping = PairedHoldingStiffness(self)
         self._damping_recovery_unavailable = bool(self._holding_damping is None and
                                                  getattr(backend,'_pending_damping_recovery',False))
 
@@ -419,6 +419,24 @@ class RobotController:
             return self.holding_damping(list(self.backend.raw.kd),duration_s,
                                         native_identity=native_identity,target_kp=target_kp)
 
+    def paired_holding_stiffness(self, target_kp, native_identity, effort_limits, reference_frames=None,
+                                 duration_s=4., resume_id=None, restore=False):
+        """Explicit small stiffness/reference pairs; no goal or measurement rebasing."""
+        with self._lock:
+            self.control_lease.require()
+            if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                raise RuntimeError('Paired stiffness requires an exclusive lease with 1.5 seconds remaining')
+            self._require_idle('starting paired holding stiffness',allow_damping=True)
+            if resume_id is None:self._ready()
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no paired holding stiffness')
+            if resume_id is None:self._require_velocity_guard_disabled()
+            self._tracking(False)
+            result=self._holding_damping.start_paired(target_kp,native_identity,effort_limits,reference_frames,
+                                                       duration_s,resume_id,restore)
+            self._mode,self._error='gain_hold',None
+            return result
+
     def holding_stiffness_reduction(self, target_kp, duration_s=4., native_identity=None):
         with self._lock:
             if self._holding_damping is None:
@@ -552,6 +570,7 @@ class RobotController:
             data['capabilities'].append('experimental_holding_stiffness_reduction')
             data['capabilities'].append('experimental_holding_gains_accept')
             data['capabilities'].append('experimental_damping_derating')
+            data['capabilities'].append('experimental_paired_holding_stiffness')
         if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):
             data['capabilities'].append('experimental_holding_probe')
         if callable(getattr(self.backend, 'rebase_hold_reference', None)):
