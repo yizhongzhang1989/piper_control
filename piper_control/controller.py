@@ -397,7 +397,7 @@ class RobotController:
                           ('idle' if self.backend.read()['enabled'] else 'disabled'))
             return result
 
-    def derate_holding_damping(self, target_kd, native_identity, effort_limits, duration_s=30., resume_id=None):
+    def derate_holding_damping(self, target_kd, native_identity, effort_limits, duration_s=30., resume_id=None, velocity_limits=None):
         """Explicit frozen-hold recovery; an existing reference is pinned unchanged."""
         with self._lock:
             self.control_lease.require()
@@ -408,7 +408,7 @@ class RobotController:
                 raise RuntimeError('This backend has no damping derating recovery')
             if resume_id is None:self._require_velocity_guard_disabled()
             self._tracking(False)
-            result=self._holding_damping.start_derating(target_kd,duration_s,native_identity,effort_limits,resume_id)
+            result=self._holding_damping.start_derating(target_kd,duration_s,native_identity,effort_limits,resume_id,velocity_limits)
             self._mode,self._error='gain_hold',None
             return result
 

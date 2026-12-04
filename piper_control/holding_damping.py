@@ -27,7 +27,7 @@ def near(a, b, tolerance=1e-8):
 def read_intent(path, identity):
     """Validate durable recovery metadata before trusting even a completed flag."""
     record = json.loads(path.read_text())
-    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5)
+    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6)
             or record['identity'] != identity or type(record['requires_restore']) is not bool):
         raise ValueError('Damping intent schema or identity does not match this backend')
     uuid.UUID(record['id'])
@@ -41,11 +41,11 @@ def read_intent(path, identity):
             or not isinstance(anchor['frames'],dict) or len(anchor['scales']) != 3
             or any(type(v) not in (int,float) or not math.isfinite(v) for v in anchor['scales'])):
         raise ValueError('Invalid damping hold anchor')
-    if record['schema_version'] in (2,3,4,5):
+    if record['schema_version'] in (2,3,4,5,6):
         evidence=record['gain_observation']
         if evidence['kind']!='declared_native_output':raise ValueError('Unknown gain observation kind')
         validate_native_identity(evidence['native_identity'])
-        if record['schema_version'] == 5:
+        if record['schema_version'] in (5,6):
             from .damping_derating import validate_derating_intent
             expected=validate_derating_intent(record)
         elif record['schema_version'] in (3,4):

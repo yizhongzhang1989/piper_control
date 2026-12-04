@@ -41,7 +41,7 @@ class DeratingRaw(Raw):
         if self.path is not None and self.path.exists() and self.kd!=self.last_checked_gain:
             record=json.loads(self.path.read_text())
             self.last_checked_gain=list(self.kd)
-            if record['requires_restore'] and record['schema_version']==5:
+            if record['requires_restore'] and record['schema_version'] in (5,6):
                 assert dict(kp=self.kp,kd=self.kd) in record['gain_observation']['candidates']
         super().command(q,dq,torque)
         self.driver['can_tx_frames']+=6
@@ -232,3 +232,38 @@ def test_interrupted_acceptance_can_be_explicitly_reobserved_without_raising_gai
     with control_scope(token):e.c.holding_gains_accept(result['id'],e.raw.kp,TARGET,IDENTITY)
     run(e,token,6)
     assert e.c.state()['holding_damping']['status']=='accepted'
+
+
+def test_declared_coupled_axis_envelope_is_frozen_and_still_stops_at_its_bound(rig):
+    e=rig;e.raw.velocity[4]=.14;e.tick()
+    with pytest.raises(RuntimeError,match='envelope'):begin(e)
+    e.c.stop()
+    limits=[.02,.02,.02,.9,.15,.02]
+    token,result=begin(e,velocity_limits=limits)
+    record=read_intent(e.raw.path,e.c._holding_damping.identity())
+    assert record['schema_version']==6 and record['derating_limits']['velocity_rad_s']==limits
+    run(e,token,2);held=list(e.raw.kd)
+    e.raw.velocity[4]=.151;e.tick()
+    assert not e.c._holding_damping.active and e.raw.kd==held
+    larger=limits[:];larger[4]=.2
+    with control_scope(token),pytest.raises(RuntimeError,match='cannot change'):
+        e.c.derate_holding_damping(TARGET,IDENTITY,EFFORT,resume_id=result['id'],velocity_limits=larger)
+
+
+@pytest.mark.parametrize('limits',[[.2]*6,[.02,.02,.02,.9,.201,.02],
+                                 [.02,.02,.02,.9,0.,.02],[.02]*5,
+                                 [.02,.02,.02,.9,float('nan'),.02]])
+def test_velocity_envelope_bounds_reject_before_intent_or_command(rig,limits):
+    with pytest.raises(ValueError):begin(rig,velocity_limits=limits)
+    assert not rig.raw.sent and not rig.raw.path.exists()
+
+
+def test_schema_five_keeps_its_original_nonselected_velocity_limit(rig):
+    e=rig;begin(e);record=json.loads(e.raw.path.read_text())
+    record['schema_version']=5
+    record['derating_limits'].pop('velocity_rad_s')
+    record['derating_limits']['other_velocity_rad_s']=.02
+    e.raw.path.write_text(json.dumps(record))
+    assert read_intent(e.raw.path,e.c._holding_damping.identity())['schema_version']==5
+    record['derating_limits']['other_velocity_rad_s']=.15;e.raw.path.write_text(json.dumps(record))
+    with pytest.raises(ValueError,match='Schema 5'):read_intent(e.raw.path,e.c._holding_damping.identity())

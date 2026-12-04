@@ -35,6 +35,20 @@ def derating_candidates(kp, original_kd, target_kd, duration_s):
     return [dict(kp=list(kp),kd=kd) for kd in values]
 
 
+def bounded_velocity_limits(axis,values=None):
+    if values is None:
+        values=[.02]*6;values[axis]=.9
+    values=list(_six(values))
+    if values[axis] != .9 or any(not .005 <= v <= .2 for i,v in enumerate(values) if i!=axis):
+        raise ValueError('Derating velocity envelope requires 0.9 on selected axis and 0.005..0.2 on others')
+    return values
+
+
+def record_velocity_limits(record):
+    limits=record['derating_limits']
+    return bounded_velocity_limits(limits['axis'],limits.get('velocity_rad_s'))
+
+
 def validate_derating_intent(record):
     evidence=record['gain_observation'];limits=record['derating_limits']
     candidates=derating_candidates(record['kp'],record['original_kd'],
@@ -42,10 +56,16 @@ def validate_derating_intent(record):
     axis=next(i for i,(a,b) in enumerate(zip(record['original_kd'],evidence['target_kd'])) if a != b)
     if ('target_kp' in evidence or record['motor_velocity_limit'] != .9
             or type(limits['axis']) is not int or limits['axis'] != axis
-            or limits['displacement_rad'] != .005 or limits['other_velocity_rad_s'] != .02
+            or limits['displacement_rad'] != .005
             or any(not 0 < v <= 20 for v in _six(limits['effort_nm']))
             or not isinstance(record['anchor']['hold_reference'],dict)):
         raise ValueError('Invalid damping derating limits or frozen reference')
+    if record['schema_version']==5:
+        if limits['other_velocity_rad_s'] != .02 or 'velocity_rad_s' in limits:
+            raise ValueError('Schema 5 retains the original nonselected velocity limit')
+    elif 'velocity_rad_s' not in limits or 'other_velocity_rad_s' in limits:
+        raise ValueError('Schema 6 requires explicit per-axis velocity limits')
+    record_velocity_limits(record)
     for key in ('motor_positions','output_positions'):_six(record['physical_anchor'][key])
     baseline=record.get('baseline_confirmation')
     if baseline is not None:
@@ -72,7 +92,7 @@ class RecoverableHoldingDamping(HoldingDamping):
     @property
     def derating(self):
         return bool(getattr(self,'_starting_derating',False) or
-                    self.record and self.record['schema_version']==5)
+                    self.record and self.record['schema_version'] in (5,6))
 
     @property
     def monitored_recovery(self):
@@ -94,7 +114,7 @@ class RecoverableHoldingDamping(HoldingDamping):
                     or value['state']['extra'].get('feedback_reconstruction')
                     or value['state']['extra'].get('driver_pid') != self.gain_observation['native_identity']['pid']):
                 raise RuntimeError('Derating requires retained native gains, zero adaptive scale and raw feedback')
-            if self.record and self.record['schema_version']==5:
+            if self.record and self.record['schema_version'] in (5,6):
                 self._check_physical_bounds(value)
         return value
 
@@ -122,11 +142,11 @@ class RecoverableHoldingDamping(HoldingDamping):
                 or not near(value['output_positions'],anchor['output_positions'],limits['displacement_rad'])
                 or not near(value['motor_positions'],anchor['motor_positions'],limits['displacement_rad'])):
             raise RuntimeError('Derating displacement exceeded the original 0.005 rad envelope')
-        for i,(speed,velocity,effort,limit) in enumerate(zip(value['motor_velocity'],
-                value['state']['velocities'],value['state']['efforts'],limits['effort_nm'])):
+        for speed,velocity,effort,limit,velocity_limit in zip(value['motor_velocity'],
+                value['state']['velocities'],value['state']['efforts'],limits['effort_nm'],record_velocity_limits(self.record)):
             if abs(effort)>limit:raise RuntimeError('Derating measured effort exceeded explicit limit')
-            if i != limits['axis'] and max(abs(speed),abs(velocity)) > limits['other_velocity_rad_s']:
-                raise RuntimeError('Derating nonselected axis velocity exceeded 0.02 rad/s')
+            if max(abs(speed),abs(velocity)) > velocity_limit:
+                raise RuntimeError('Derating axis velocity exceeded its declared envelope')
 
     def _check_anchor(self,value):
         if not self.derating:return super()._check_anchor(value)
@@ -134,13 +154,15 @@ class RecoverableHoldingDamping(HoldingDamping):
             raise RuntimeError('Derating frozen target, reference, compensation, frames or native settings changed')
         self._check_physical_bounds(value)
 
-    def start_derating(self,target_kd,duration_s,native_identity,effort_limits,resume_id=None):
+    def start_derating(self,target_kd,duration_s,native_identity,effort_limits,resume_id=None,velocity_limits=None):
         if self.active:raise RuntimeError('Derating is already active')
         if not self.b.velocity_guard_available:raise RuntimeError('Derating requires received-frame velocity monitoring')
         saved=self.record
         if resume_id is None:
             self.require_clear()
             candidates=derating_candidates(self.b.raw.kp,self.b.raw.kd,target_kd,duration_s)
+            axis=next(i for i,(a,b) in enumerate(zip(self.b.raw.kd,target_kd)) if a!=b)
+            velocity_limits=bounded_velocity_limits(axis,velocity_limits)
             effort_limits=list(_six(effort_limits))
             if any(not 0 < v <= min(20,m) for v,m in zip(effort_limits,self.c.model.effort)):
                 raise ValueError('Explicit positive effort limits must be <=20 Nm and model limits')
@@ -153,8 +175,10 @@ class RecoverableHoldingDamping(HoldingDamping):
             if not self.locked or not self.derating or self.record['id'] != resume_id:
                 raise RuntimeError('Resume requires this locked saved derating transaction')
             evidence=self.record['gain_observation']
+            velocity_limits=bounded_velocity_limits(self.record['derating_limits']['axis'],velocity_limits)
             if (list(target_kd) != evidence['target_kd'] or native_identity != evidence['native_identity']
-                    or duration_s != evidence['duration_s'] or list(effort_limits) != self.record['derating_limits']['effort_nm']):
+                    or duration_s != evidence['duration_s'] or list(effort_limits) != self.record['derating_limits']['effort_nm']
+                    or velocity_limits != record_velocity_limits(self.record)):
                 raise RuntimeError('Resume cannot change the saved derating target, identity or limits')
             self.gain_observation=copy.deepcopy(evidence)
         try:
@@ -162,11 +186,11 @@ class RecoverableHoldingDamping(HoldingDamping):
             if not self._acknowledged(value):raise RuntimeError('Current native damping is not confirmed')
             if resume_id is None:
                 axis=next(i for i,(a,b) in enumerate(zip(self.b.raw.kd,target_kd)) if a != b)
-                record=dict(schema_version=5,id=uuid.uuid4().hex,identity=self.identity(),
+                record=dict(schema_version=6,id=uuid.uuid4().hex,identity=self.identity(),
                     original_kd=list(self.b.raw.kd),kp=list(self.b.raw.kp),anchor=self._anchor(value),
                     requires_restore=True,created_unix=time.time(),gain_observation=copy.deepcopy(self.gain_observation),
                     motor_velocity_limit=.9,derating_limits=dict(axis=axis,displacement_rad=.005,
-                        other_velocity_rad_s=.02,effort_nm=effort_limits),
+                        velocity_rad_s=velocity_limits,effort_nm=effort_limits),
                     physical_anchor=dict(motor_positions=list(value['motor_positions']),
                                          output_positions=list(value['state']['positions'])))
                 validate_derating_intent(record)
