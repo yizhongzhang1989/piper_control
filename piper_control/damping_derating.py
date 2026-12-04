@@ -112,7 +112,10 @@ class RecoverableHoldingDamping(HoldingDamping):
             d=value['state']['extra']['driver']
             if ('mit_target_kp' not in d or 'mit_target_kd' not in d or d['s_a_applied'] != 0
                     or value['state']['extra'].get('feedback_reconstruction')
-                    or value['state']['extra'].get('driver_pid') != self.gain_observation['native_identity']['pid']):
+                    # Attach-only hardware does not own a subprocess handle,
+                    # so driver_pid is None. The explicit witness still checks
+                    # the separately qualified process on every observation.
+                    or value['state']['extra'].get('driver_pid') not in (None,self.gain_observation['native_identity']['pid'])):
                 raise RuntimeError('Derating requires retained native gains, zero adaptive scale and raw feedback')
             if self.record and self.record['schema_version'] in (5,6):
                 self._check_physical_bounds(value)

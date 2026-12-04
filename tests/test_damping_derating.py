@@ -267,3 +267,19 @@ def test_schema_five_keeps_its_original_nonselected_velocity_limit(rig):
     assert read_intent(e.raw.path,e.c._holding_damping.identity())['schema_version']==5
     record['derating_limits']['other_velocity_rad_s']=.15;e.raw.path.write_text(json.dumps(record))
     with pytest.raises(ValueError,match='Schema 5'):read_intent(e.raw.path,e.c._holding_damping.identity())
+
+
+@pytest.mark.parametrize('pid',[None,IDENTITY['pid'],IDENTITY['pid']+1])
+def test_attach_only_pid_metadata_keeps_the_explicit_process_witness(rig,monkeypatch,witness,pid):
+    e=rig;original=e.raw.read
+    def read():
+        value=original();value['extra']['driver_pid']=pid;return value
+    monkeypatch.setattr(e.raw,'read',read)
+    if pid not in (None,IDENTITY['pid']):
+        with pytest.raises(RuntimeError,match='retained native'):begin(e)
+        assert not e.raw.sent and not e.raw.path.exists()
+        return
+    token,_=begin(e);run(e,token,2)
+    assert e.c._holding_damping.active and e.raw.kd[3]<KD[3]
+    held=list(e.raw.kd);witness.valid=False;e.tick()
+    assert not e.c._holding_damping.active and e.c._holding_damping.locked and e.raw.kd==held
