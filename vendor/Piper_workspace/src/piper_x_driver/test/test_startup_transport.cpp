@@ -63,6 +63,8 @@ protected:
   std::thread firmware_thread_;
   std::atomic<bool> stop_{false}, feedback_{true}, acknowledge_mode_{true}, valid_firmware_{true};
   std::atomic<bool> answer_firmware_{true};
+  std::atomic<bool> existing_mit_{false};
+  std::atomic<int16_t> reported_speed_{0};
   std::atomic<bool> stream_ok_{true};
   std::mutex recorded_mu_;
   std::vector<can_frame> recorded_;
@@ -119,12 +121,14 @@ protected:
           }
         }
         if (feedback_.load() && Clock::now() >= next_feedback) {
+          if (existing_mit_.load()) { control = 1; motion = 6; }
           bool ok = true;
           for (size_t i = 0; i < 3; ++i) ok = send(0x2a5 + i, positions[i].data) && ok;
           ok = send(0x2a8, {{0, 0, 0, 0, 0, 0, 64, 0}}) && ok;
           ok = send(0x2a1, {{control, 0, motion, 2, 0, 0, 0, 0}}) && ok;
           for (size_t i = 0; i < 6; ++i) {
-            ok = send(0x251 + i, {}) && ok;
+            const auto speed = static_cast<uint16_t>(i == 0 ? reported_speed_.load() : 0);
+            ok = send(0x251 + i, {{static_cast<uint8_t>(speed >> 8), static_cast<uint8_t>(speed), 0, 0, 0, 0, 0, 0}}) && ok;
             ok = send(0x261 + i, {{0, 0, 0, 0, 0, 64, 0, 0}}) && ok;
           }
           if (!ok) stream_ok_.store(false);
@@ -173,6 +177,8 @@ protected:
     EXPECT_FALSE(arm_->controlled_startup_status().hold_confirmed);
   }
   void exercise_ros(const std::string & scenario) {
+    const bool reseed = scenario == "reseed_commit";
+    existing_mit_.store(reseed);
     const auto * domain = std::getenv("ROS_DOMAIN_ID");
     const auto * localhost = std::getenv("ROS_LOCALHOST_ONLY");
     ASSERT_NE(domain, nullptr); ASSERT_STREQ(domain, "198");
@@ -227,9 +233,11 @@ protected:
     }
     if (scenario == "cancel_preparing") answer_firmware_.store(false);
     const auto started = Clock::now();
-    ASSERT_TRUE(request("prepare")->accepted);
+    const std::string prepare_action = reseed ? "prepare_recovery" : "prepare";
+    ASSERT_TRUE(request(prepare_action)->accepted);
     EXPECT_LT(std::chrono::duration<double>(Clock::now() - started).count(), .25);
-    ASSERT_TRUE(request("prepare")->accepted); // Lost response: no second query.
+    ASSERT_TRUE(request(prepare_action)->accepted); // Lost response: no second query.
+    EXPECT_FALSE(request(reseed ? "prepare" : "prepare_recovery")->accepted);
     if (scenario == "cancel_preparing") {
       const auto cancel_started = Clock::now();
       ASSERT_TRUE(request("cancel")->accepted);
@@ -287,7 +295,7 @@ protected:
       if (frame.can_id == 0x151) ++mode_count;
       else EXPECT_TRUE(frame.can_id == 0x4af || (frame.can_id >= 0x15a && frame.can_id <= 0x15f));
     }
-    EXPECT_EQ(mode_count, 2u);
+    EXPECT_EQ(mode_count, reseed ? 0u : 2u);
     const auto count = raw->can_tx_frames();
     driver->shutdown_driver();
     EXPECT_EQ(raw->can_tx_frames(), count);
@@ -315,6 +323,24 @@ TEST_F(StartupTransport, RosInactiveHasNoOrdinaryInterfacesOrWrites) { exercise_
 TEST_F(StartupTransport, RosFirmwareWaitKeepsStatusAndCancellationResponsive) { exercise_ros("cancel_preparing"); }
 TEST_F(StartupTransport, RosCancelledHoldNeverExposesOrdinaryControl) { exercise_ros("cancel_holding"); }
 TEST_F(StartupTransport, RosCommitInitializesRealControllerAndSurvivesCallerExit) { exercise_ros("commit"); }
+TEST_F(StartupTransport, RosExplicitRecoveryReseedsExistingMitWithoutModeOrEnableWrites) { exercise_ros("reseed_commit"); }
+TEST_F(StartupTransport, TransientCancellationKeepsSameOutputUntilStationarityIsConfirmed) {
+  prepare(); ASSERT_FALSE(HasFatalFailure());
+  arm_->activate_controlled_startup(identity_);
+  ASSERT_TRUE(eventually([&] { return arm_->controlled_startup_status().phase == Phase::Settling; }));
+  reported_speed_.store(16);
+  ASSERT_TRUE(eventually([&] { return arm_->snapshot().velocity[0] == .016; }));
+  arm_->cancel_controlled_startup(identity_);
+  EXPECT_EQ(arm_->controlled_startup_status().phase, Phase::Settling);
+  EXPECT_FALSE(arm_->controlled_startup_status().hold_confirmed);
+  const auto before = arm_->can_tx_frames();
+  ASSERT_TRUE(eventually([&] { return arm_->can_tx_frames() >= before + 18; }));
+  EXPECT_FALSE(arm_->controlled_startup_status().hold_confirmed);
+  reported_speed_.store(0);
+  ASSERT_TRUE(eventually([&] { return arm_->controlled_startup_status().phase == Phase::HeldCancelled; }));
+  EXPECT_TRUE(arm_->controlled_startup_status().hold_confirmed);
+  EXPECT_THROW(arm_->commit_controlled_startup(identity_), std::runtime_error);
+}
 TEST_F(StartupTransport, CurrentBatchEchoDoesNotDependOnFixedEpochSamplingError) {
   prepare(); ASSERT_FALSE(HasFatalFailure());
   SocketCanArmTestPeer::bias_epoch_estimate(*arm_);

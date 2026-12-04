@@ -23,6 +23,7 @@ const char * phase_name(Phase phase) {
     case Phase::AwaitStandby: return "await_standby";
     case Phase::AwaitSeed: return "await_seed";
     case Phase::AwaitCan: return "await_can";
+    case Phase::Settling: return "settling";
     case Phase::Holding: return "holding";
     case Phase::Ready: return "ready";
     case Phase::Committed: return "committed";
@@ -98,19 +99,24 @@ void DriverNode::handle_startup(const std::shared_ptr<StartupSrv::Request> reque
       throw std::invalid_argument("Startup instance, configuration, owner or operation differs");
     }
     const detail::StartupIdentity identity{request->operation_id, request->owner_token, request->configuration_id};
-    if (request->action == "prepare") {
+    if (request->action == "prepare" || request->action == "prepare_recovery") {
+      const bool reseed = request->action == "prepare_recovery";
       if (!startup_identity_.operation.empty()) {
         if (!(identity == startup_identity_)) throw std::invalid_argument("A different operation already owns startup");
+        if (reseed != startup_reseed_) throw std::invalid_argument("Startup intent cannot change within an operation");
         response->message = "Existing operation returned; preparation was not repeated";
       } else {
         startup_identity_ = identity;
+        startup_reseed_ = reseed;
         auto promise = std::make_shared<std::promise<std::string>>();
         startup_preparation_ = promise->get_future().share();
-        startup_preparation_thread_ = std::thread([socket = startup_socket_, identity, promise] {
-          try { socket->prepare_controlled_startup(identity); promise->set_value(""); }
+        startup_preparation_thread_ = std::thread([socket = startup_socket_, identity, promise, reseed] {
+          try { socket->prepare_controlled_startup(identity, reseed); promise->set_value(""); }
           catch (const std::exception & error) { promise->set_value(error.what()); }
         });
-        response->message = "Preparation accepted; query status for firmware and static observation";
+        response->message = reseed
+          ? "Explicit stationary MIT reseed preparation accepted; no old target is assumed or inherited"
+          : "Preparation accepted; query status for firmware and static observation";
       }
     } else {
       if (!(identity == startup_identity_)) throw std::invalid_argument("Prepare this exact startup operation first");
@@ -129,7 +135,7 @@ void DriverNode::handle_startup(const std::shared_ptr<StartupSrv::Request> reque
         if (request->action == "freeze") {
           if (!status.frozen_output) {
             if (status.phase != Phase::Prepared) throw std::runtime_error("Static preparation has not completed");
-            const auto output = control_->prepare_startup_hold();
+            const auto output = control_->prepare_startup_hold(startup_reseed_);
             startup_socket_->freeze_controlled_startup(identity, output);
           }
           response->message = "Frozen production-controller proposal; this is not physical acceptance";
@@ -227,6 +233,7 @@ void DriverNode::append_startup_state(std::string & out) const {
     "\", \"phase\": \"" + json_escape(state.phase) +
     "\", \"failure\": \"" + json_escape(state.failure) + "\", ";
   out += "\"hold_confirmed\": "; out += state.hold_confirmed ? "true" : "false";
+  out += ", \"reseed_existing_mit\": "; out += startup_reseed_ ? "true" : "false";
   out += ", \"transferred\": "; out += state.transferred ? "true" : "false";
   out += ", \"interfaces_ready\": "; out += state.interfaces_ready ? "true" : "false";
   out += ", \"cancel_requested\": "; out += state.cancel_requested ? "true" : "false";

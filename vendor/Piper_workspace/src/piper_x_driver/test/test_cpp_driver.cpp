@@ -261,6 +261,23 @@ TEST(PiperXDriverCppTest, StartupCalculationRejectsBadMeasurementsWithoutActuati
   }
 }
 
+TEST(PiperXDriverCppTest, RecoveryComputationRequiresExplicitExistingMitIntentAndNeverWrites) {
+  MockArm arm; double now = 1.;
+  arm.enabled_.fill(true); arm.motor_ages_.fill(0.);
+  arm.status_ = ArmStatusFields{1, 0, 6, 2, 0, 0, 0};
+  Controller control(arm, [&] { return now; }, std::nullopt, 1., std::nullopt,
+    0., std::nullopt, .05, .02, 5., 0., .08, 3., 0.,
+    Vec6{{17., 16., 15., 4., 3., 3.}}, Vec6{{6., 6., 3., .6, .4, .1}});
+  EXPECT_THROW(control.prepare_startup_hold(), std::runtime_error);
+  const auto output = control.prepare_startup_hold(true);
+  EXPECT_TRUE(arm.calls.empty());
+  EXPECT_FALSE(control.mit_target);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_NEAR(output.position[i] - output.gravity_offset[i], arm.pos_[i], 1e-12);
+    EXPECT_EQ(output.velocity[i], 0.);
+  }
+}
+
 TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
   MockArm arm;
   double now = 0.0;

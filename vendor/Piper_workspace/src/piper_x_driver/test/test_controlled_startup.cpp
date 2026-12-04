@@ -42,20 +42,29 @@ struct Harness {
     if (action && transmit) confirm(*action);
     return action;
   }
-  void prepared() {
-    transaction.prepare(identity, "S-V1.9-1", sample, time, true);
-    for (int i = 0; i < 110 && transaction.phase() == Phase::Observing; ++i) EXPECT_FALSE(tick());
+  void prepared(bool reseed = false) {
+    if (reseed) sample.status->ctrl_mode = 1;
+    transaction.prepare(identity, "S-V1.9-1", sample, time, true, reseed);
+    for (int i = 0; i < 210 && transaction.phase() == Phase::Observing; ++i) EXPECT_FALSE(tick());
     ASSERT_EQ(transaction.phase(), Phase::Prepared);
     transaction.freeze(identity, output, sample, time);
     EXPECT_TRUE(sent.empty());
   }
-  void holding() {
-    prepared();
+  void settling(bool reseed = false) {
+    prepared(reseed);
     auto action = transaction.activate(identity, sample, time); ASSERT_TRUE(action);
-    EXPECT_EQ(action->kind, Kind::Standby); confirm(*action);
-    action = tick(); ASSERT_TRUE(action); EXPECT_EQ(action->kind, Kind::Seed);
-    action = tick(); ASSERT_TRUE(action); EXPECT_EQ(action->kind, Kind::SelectCan);
+    EXPECT_EQ(action->kind, reseed ? Kind::Seed : Kind::Standby); confirm(*action);
+    if (!reseed) {
+      action = tick(); ASSERT_TRUE(action); EXPECT_EQ(action->kind, Kind::Seed);
+      action = tick(); ASSERT_TRUE(action); EXPECT_EQ(action->kind, Kind::SelectCan);
+    }
     action = tick(); ASSERT_TRUE(action); EXPECT_EQ(action->kind, Kind::Retain);
+    ASSERT_EQ(transaction.phase(), Phase::Settling);
+    EXPECT_FALSE(transaction.controlled_hold_confirmed());
+  }
+  void holding() {
+    settling();
+    for (int i = 0; i < 30 && transaction.phase() == Phase::Settling; ++i) tick();
     ASSERT_EQ(transaction.phase(), Phase::Holding);
   }
   void ready() {
@@ -114,6 +123,94 @@ TEST(ControlledStartup, PreparationCannotReplaceAnExistingCanController) {
   Harness h; h.sample.status->ctrl_mode = 1;
   EXPECT_THROW(h.transaction.prepare(h.identity, "S-V1.9-1", h.sample, h.time, true), std::runtime_error);
   EXPECT_EQ(h.transaction.action_count(), 0u);
+}
+
+TEST(ControlledStartup, ExplicitRecoveryReseedsOnlyExistingMitWithoutPowerOrModeCommands) {
+  Harness h; h.settling(true);
+  for (int i = 0; i < 140 && h.transaction.phase() != Phase::Ready; ++i) h.tick();
+  ASSERT_EQ(h.transaction.phase(), Phase::Ready);
+  h.transaction.commit(h.identity, h.sample, h.time);
+  for (const auto & action : h.sent) {
+    same_frames(action.frames, h.sent.front().frames);
+    for (const auto & frame : action.frames) EXPECT_TRUE(frame.can_id >= 0x15a && frame.can_id <= 0x15f);
+  }
+  for (int mode : {0, 2}) {
+    Harness other; other.sample.status->ctrl_mode = mode;
+    EXPECT_THROW(other.transaction.prepare(other.identity, "S-V1.9-1", other.sample, other.time, true, true), std::runtime_error);
+    EXPECT_EQ(other.transaction.action_count(), 0u);
+  }
+}
+
+TEST(ControlledStartup, BoundedStartupTransientMustBecomeQuietBeforeHoldingAndCommit) {
+  Harness h; h.settling();
+  h.sample.velocity[0] = -.016;
+  (*h.sample.position)[0] -= .0002;
+  for (int i = 0; i < 3; ++i) ASSERT_TRUE(h.tick());
+  EXPECT_EQ(h.transaction.phase(), Phase::Settling);
+  EXPECT_FALSE(h.transaction.controlled_hold_confirmed());
+  EXPECT_THROW(h.transaction.commit(h.identity, h.sample, h.time), std::runtime_error);
+  h.sample.velocity[0] = 0.;
+  for (int i = 0; i < 15; ++i) h.tick();
+  EXPECT_EQ(h.transaction.phase(), Phase::Settling);
+  for (int i = 0; i < 10; ++i) h.tick();
+  EXPECT_EQ(h.transaction.phase(), Phase::Holding);
+  h.sample.velocity[0] = .006; // Transient allowance ends when quiet is established.
+  EXPECT_THROW(h.tick(), std::runtime_error);
+  EXPECT_EQ(h.transaction.phase(), Phase::Uncertain);
+}
+
+TEST(ControlledStartup, SettlingHasHardSpeedExcursionAndTimeBounds) {
+  for (const auto & bad : {"speed", "excursion", "time"}) {
+    SCOPED_TRACE(bad); Harness h; h.settling();
+    if (std::string(bad) == "speed") h.sample.velocity[0] = .021;
+    if (std::string(bad) == "excursion") (*h.sample.position)[0] += .0021;
+    if (std::string(bad) == "time") {
+      for (int i = 0; i < 105; ++i) {
+        h.sample.velocity[0] = i % 10 == 0 ? .006 : 0.;
+        h.tick();
+      }
+    } else EXPECT_THROW(h.tick(), std::runtime_error);
+    EXPECT_EQ(h.transaction.phase(), Phase::Uncertain);
+    EXPECT_FALSE(h.transaction.controlled_hold_confirmed());
+    EXPECT_FALSE(h.tick());
+  }
+}
+
+TEST(ControlledStartup, TransientVelocityTravelIsBoundedEvenWhenJointAngleDoesNotChange) {
+  Harness h; h.settling();
+  h.sample.velocity[0] = .016;
+  EXPECT_THROW({ for (int i = 0; i < 30; ++i) h.tick(); }, std::runtime_error);
+  EXPECT_EQ(h.transaction.phase(), Phase::Uncertain);
+  EXPECT_NE(h.transaction.failure().find("velocity integral"), std::string::npos);
+  EXPECT_FALSE(h.tick());
+}
+
+TEST(ControlledStartup, CancellationDuringSettlingRetainsSameOutputWithoutPrematureHoldClaim) {
+  Harness h; h.settling(); h.sample.velocity[0] = .016;
+  h.transaction.cancel(h.identity);
+  ASSERT_TRUE(h.tick());
+  EXPECT_EQ(h.transaction.phase(), Phase::Settling);
+  EXPECT_FALSE(h.transaction.controlled_hold_confirmed());
+  EXPECT_THROW(h.transaction.commit(h.identity, h.sample, h.time), std::runtime_error);
+  h.sample.velocity[0] = 0.;
+  for (int i = 0; i < 25; ++i) h.tick();
+  EXPECT_EQ(h.transaction.phase(), Phase::HeldCancelled);
+  EXPECT_TRUE(h.transaction.controlled_hold_confirmed());
+  same_frames(h.sent.back().frames, h.sent[1].frames);
+  EXPECT_THROW(h.transaction.commit(h.identity, h.sample, h.time), std::runtime_error);
+}
+
+TEST(ControlledStartup, RecoveryStillRejectsPartialSeedOrMissingConfirmationWithoutRetry) {
+  for (bool partial : {false, true}) {
+    Harness h; h.prepared(true);
+    auto action = h.transaction.activate(h.identity, h.sample, h.time); ASSERT_TRUE(action);
+    ASSERT_EQ(action->kind, Kind::Seed);
+    h.transaction.submitted(action->serial, partial ? 5 : 6);
+    for (int i = 0; i < 7; ++i) EXPECT_FALSE(h.tick());
+    EXPECT_EQ(h.transaction.phase(), Phase::Uncertain);
+    EXPECT_FALSE(h.transaction.activate(h.identity, h.sample, h.time));
+    EXPECT_EQ(h.transaction.action_count(), 1u);
+  }
 }
 
 TEST(ControlledStartup, InvalidPreconditionsCannotProduceCommands) {

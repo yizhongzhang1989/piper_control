@@ -353,7 +353,7 @@ void Controller::start_mit() {
   hold_reason.clear();
 }
 
-MitTarget Controller::prepare_startup_hold() {
+MitTarget Controller::prepare_startup_hold(bool reseed_existing_mit) {
   if ((mode != "standby" && mode != "inactive") || startup_nominal_ || mit_target || cartesian_mit_target) {
     throw std::runtime_error("Startup computation requires a new inactive controller");
   }
@@ -361,7 +361,8 @@ MitTarget Controller::prepare_startup_hold() {
   if (!sample.has_velocity_torque || !fresh(sample.age, .2) || !fresh(sample.motor_age, .05) ||
       sample.age[4] > .025 || sample.status->arm_status != 0 ||
       (sample.status->teach_status != 0 && sample.status->teach_status != 2 && sample.status->teach_status != 6) ||
-      (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2)) {
+      (reseed_existing_mit ? !mit_feedback_ready(sample) :
+       (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2))) {
     throw std::runtime_error("Startup computation requires fresh no-writer feedback");
   }
   for (size_t i = 0; i < 6; ++i) {

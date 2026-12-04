@@ -145,6 +145,7 @@ private:
   std::string startup_instance_, startup_configuration_, startup_owner_token_;
   detail::StartupIdentity startup_identity_;
   bool startup_cancel_requested_{false}, startup_commit_requested_{false};
+  bool startup_reseed_{false};
   bool startup_interfaces_created_{false};
   double startup_commit_deadline_{0};
   std::optional<std::shared_future<std::string>> startup_preparation_;

@@ -34,11 +34,12 @@ class ControlledStartup {
 public:
   enum class Phase {
     Inactive, Observing, Prepared, AwaitStandby, AwaitSeed, AwaitCan,
-    Holding, Ready, Committed, HeldCancelled, Cancelled, Uncertain
+    Settling, Holding, Ready, Committed, HeldCancelled, Cancelled, Uncertain
   };
   // Already-enabled stationary activation; never auto-enable, disable or reset.
   void prepare(const StartupIdentity & identity, const std::string & firmware,
-               const Feedback & sample, double now, bool tx_echo_supported);
+               const Feedback & sample, double now, bool tx_echo_supported,
+               bool reseed_existing_mit = false);
   void freeze(const StartupIdentity & identity, const MitTarget & computed_output,
               const Feedback & sample, double now);
   std::optional<StartupAction> activate(const StartupIdentity & identity,
@@ -77,12 +78,16 @@ private:
   std::string ignored_echo_;
   Vec6 origin_{};
   double started_{0}, last_observed_{0}, prepared_at_{0}, holding_since_{0}, issued_at_{0};
+  double settling_since_{0};
+  double previous_max_speed_{0}, transition_travel_{0};
+  std::optional<double> quiet_since_;
   uint64_t serial_{0};
   std::optional<StartupAction> pending_;
   bool submitted_{false};
   std::vector<bool> echoed_;
   std::vector<RawCanFrame> hold_;
   bool frozen_{false};
+  bool reseed_existing_mit_{false}, cancel_while_settling_{false};
 };
 
 }  // namespace piper_x_driver::detail

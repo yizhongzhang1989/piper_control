@@ -18,9 +18,13 @@ physical verification for the installed tool; a computed proposal does not estab
 
 The transaction sends standby, waits for its own kernel echo and a newer standby status, sends
 all six fixed MIT seed frames, waits for all six echoes, selects CAN MIT, then waits for its echo
-and newer MIT status. Only then does it report holding and retain the same six bytes. A further
-0.5-second stationary interval precedes commit. Motor feedback must remain at most 50 ms old,
-status at most 25 ms old, absolute velocity at most 0.005 rad/s, and excursion at most 0.002 rad.
+and newer MIT status. It then retains the same six bytes while settling; this is not yet a confirmed
+stationary hold. Initial control transitions/settling permit at most 0.02 rad/s, at most 0.002 rad
+reported excursion, and at most 0.002 rad travel estimated from motor velocity using the larger
+endpoint speed. The settling phase must observe 0.1 seconds continuously at or below 0.005 rad/s
+within a finite 0.5-second interval. A further 0.5-second stationary holding interval precedes commit.
+Preparation and established holding retain the 0.005 rad/s limit. Motor feedback must remain at most
+50 ms old and status at most 25 ms old throughout.
 An action must reach the transport within 5 ms; each echo/acknowledgement interval is 30 ms.
 These are rejection thresholds, not claims about physical control accuracy.
 
@@ -73,8 +77,20 @@ stale lifecycle state before configuration, enable or target publication.
 `cancel` before activation sends no actuator commands. After confirmed holding it retains the
 same output and never creates ordinary control interfaces. After transfer it rejects startup
 cancellation: the current controller's stop transaction owns stopping. Loss of the requesting
-client does not terminate the native hold or interrupt an accepted commit. A three-second commit
-deadline cancels advancement and retains the same hold only while its evidence remains valid.
+client does not terminate the native hold or interrupt an accepted commit. Cancellation during
+settling retains the same accepted output within its existing speed/travel/time bounds, reports
+`hold_confirmed=false`, and enters `held_cancelled` only after quiet is observed. It never advances
+to commit. A three-second commit deadline cancels advancement and retains the same hold only while
+its evidence remains valid.
+
+`prepare_recovery` explicitly selects stationary reseeding of an already enabled CAN MIT arm.
+It requires one second of fresh stationary observation without another actuator writer, preserves
+the firmware mode, and sends only the six frozen MIT frames on activation. It neither guesses nor
+claims to inherit a previous firmware target: the production controller computes a new proposal
+from current measurements. Preparation, full transmit confirmation, bounded settling, holding and
+commit are still required. Intent cannot change within an operation; ordinary `prepare` still
+rejects existing CAN control. This path is not automatically selected after a fault or partial send.
+Its intent is included as `controlled_startup.reseed_existing_mit` in control-state telemetry.
 
 The transport regression executable refuses the parent network namespace and requires a private
 `testcan0`. To run the four native suites after building the driver, source the ROS/driver overlay
@@ -131,6 +147,26 @@ and reported its gravity offsets separately. This check used the current arm con
 S-V1.9-1 firmware; it did not activate or commit and does not validate the installed tool model.
 The first attempt exited before opening CAN because `PIPER_CONFIG_DIR` was missing; that failed
 attempt is retained separately. The environment variable is required even with `config_file` set.
+
+A subsequent physical cold-start trial completed the standby/seed/CAN sequence but FAILED the
+original immediate-stationarity gate: joint 1 reported -0.016 rad/s for one motor feedback sample.
+The driver latched uncertain after eight identical six-axis batches, did not retry or commit, and
+left the old public observer running. Its 50 actuator frames were all echoed, with none pending;
+no enable, disable, reset or gripper commands were sent. Reported joint angles did not change,
+which does not negate the motor velocity evidence. A subsequent five-second passive recording
+observed six enabled motors, zero velocities, unchanged reported angles, no actuator writes and
+CAN MIT firmware status without errors. This is not a successful cold-start acceptance.
+
+The settling phase and explicit stationary-reseed path address this observed transition and the
+resulting already-CAN state. Their current software/hardware validation is tracked separately;
+the failed operation itself is not restarted or relabelled successful.
+
+Software validation of settling/reseed: 23 transaction, 21 real-ROS/private-CAN transport,
+35 native-controller and 15 adoption tests pass (94 total). A separate clean external installation
+passes all 44 installed transaction/transport tests. Python regression against that installed native
+module passes 647 with 7 conditional skips. The station's 13 isolated DDS/browser tests also pass.
+These include cancellation while settling, an unchanged angle with excessive integrated motor
+travel, an unquiet settling timeout, immutable intent, and reseed without mode/enable writes.
 
 ## Required behavior
 
@@ -189,7 +225,8 @@ when the request client exits; lifecycle shutdown and controller supervision req
   stability, timing, support torque, collision clearance or readiness for calibration motion.
 
 Remaining work includes real firmware evidence for the seed/mode sequence, cancellation between
-those steps and behavior after partial transmission. A startup fault is latched; recovery from an
-uncertain already-selected CAN mode is not implemented by starting a new no-writer transaction.
+those steps and behavior after partial transmission. A startup fault is latched; it cannot be resumed
+by repeating activation or replaced by an ordinary no-writer startup in already-selected CAN mode.
+The distinct `prepare_recovery` operation requires fresh evidence and a new explicitly frozen seed.
 The implemented failure state is uncertain; a partial batch never establishes a confirmed stop.
 Private virtual CAN simulates firmware and ECHO, and cannot resolve those physical questions.

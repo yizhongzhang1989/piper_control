@@ -120,8 +120,10 @@ public:
   // transmit nothing. prepare queries firmware once; only activate may issue
   // actuator frames. The internal worker retains the frozen hold during commit
   // and interface construction. The supervisor must arrange continuous normal
-  // control before explicitly transferring it. These APIs are not ROS services.
-  void prepare_controlled_startup(const detail::StartupIdentity & identity);
+  // control before explicitly transferring it. An explicit stationary reseed
+  // requires existing CAN MIT, never changes mode and never claims the old
+  // target was inherited. Ordinary startup does not select this as a fallback.
+  void prepare_controlled_startup(const detail::StartupIdentity & identity, bool reseed_existing_mit = false);
   void freeze_controlled_startup(const detail::StartupIdentity & identity, const MitTarget & output);
   void activate_controlled_startup(const detail::StartupIdentity & identity);
   void cancel_controlled_startup(const detail::StartupIdentity & identity);

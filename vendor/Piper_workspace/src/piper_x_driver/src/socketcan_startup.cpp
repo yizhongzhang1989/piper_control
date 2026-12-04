@@ -37,7 +37,7 @@ ControlledStartupStatus SocketCanArm::controlled_startup_status() const {
     startup_transferred_.load(), startup_.action_count(), startup_output_};
 }
 
-void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & identity) {
+void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & identity, bool reseed_existing_mit) {
   std::unique_lock<std::mutex> lock(startup_mu_);
   if (access_ != Access::ControlledStartup || startup_stop_ || startup_attempted_) {
     throw std::runtime_error("Preparation requires a new inactive controlled-startup backend");
@@ -81,7 +81,7 @@ void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & id
     if (startup_stop_) throw std::runtime_error("Startup transport closed during preparation");
     startup_firmware_ = std::move(firmware);
     const auto sample = snapshot();
-    startup_.prepare(identity, startup_firmware_, sample, monotonic_time(), true);
+    startup_.prepare(identity, startup_firmware_, sample, monotonic_time(), true, reseed_existing_mit);
     startup_events_locked();
     if (startup_cancel_pending_) startup_.cancel(identity);
     if (startup_cancel_pending_ && startup_.phase() == Phase::Cancelled) return;

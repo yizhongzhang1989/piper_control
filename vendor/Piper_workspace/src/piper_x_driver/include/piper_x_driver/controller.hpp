@@ -117,7 +117,7 @@ public:
   void start_mit();
   // Compute using the production compensation path without a power, mode,
   // target or gripper write. A subsequent native startup verifies this output.
-  MitTarget prepare_startup_hold();
+  MitTarget prepare_startup_hold(bool reseed_existing_mit = false);
   // Initialize ordinary watchdog state before transport transfer; no send.
   // The node must keep watchdog dispatch blocked until transport transfer.
   void initialize_verified_startup_hold();

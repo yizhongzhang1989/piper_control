@@ -14,6 +14,9 @@ constexpr double feedback_timeout = .05;
 constexpr double acknowledgement_timeout = .03;
 constexpr double max_excursion = .002;
 constexpr double max_speed = .005;
+constexpr double transition_max_speed = .02;
+constexpr double settling_deadline = .5;
+constexpr double quiet_interval = .1;
 
 bool allowed_teaching(const Feedback & sample) {
   return sample.status && (sample.status->teach_status == 0 ||
@@ -23,7 +26,7 @@ bool mit_ready(const Feedback & sample) {
   return sample.status && sample.status->ctrl_mode == 1 && sample.status->mode_feedback == 6 &&
     allowed_teaching(sample);
 }
-void require_sample(const Feedback & sample) {
+void require_sample(const Feedback & sample, double speed_limit = max_speed) {
   if (!sample.position || !sample.status || !sample.has_velocity_torque ||
       !fresh(sample.age, .2) || !fresh(sample.motor_age, feedback_timeout) ||
       sample.age[4] > .025 || sample.status->arm_status != 0 || sample.status->err_code != 0 ||
@@ -32,7 +35,7 @@ void require_sample(const Feedback & sample) {
   }
   for (size_t i = 0; i < 6; ++i) {
     if (!sample.enabled[i] || !std::isfinite((*sample.position)[i]) ||
-        !std::isfinite(sample.velocity[i]) || std::abs(sample.velocity[i]) > max_speed ||
+        !std::isfinite(sample.velocity[i]) || std::abs(sample.velocity[i]) > speed_limit ||
         !std::isfinite(sample.torque[i])) {
       throw std::runtime_error("Startup requires six already-enabled stationary joints");
     }
@@ -64,7 +67,9 @@ bool ControlledStartup::fresh_status(const Feedback & sample, double now) const 
 }
 void ControlledStartup::check(const Feedback & sample, double now) {
   try {
-    require_sample(sample);
+    const bool transitioning = phase_ == Phase::AwaitCan || phase_ == Phase::Settling ||
+      (reseed_existing_mit_ && phase_ == Phase::AwaitSeed);
+    require_sample(sample, transitioning ? transition_max_speed : max_speed);
     if (!std::isfinite(now) || now < last_observed_ || now - last_observed_ > feedback_timeout) {
       throw std::runtime_error("Startup observation clock stalled, changed or skipped its deadline");
     }
@@ -73,6 +78,17 @@ void ControlledStartup::check(const Feedback & sample, double now) {
         throw std::runtime_error("Startup joint displacement exceeds the frozen interval");
       }
     }
+    double observed_speed = 0.;
+    for (double speed : sample.velocity) observed_speed = std::max(observed_speed, std::abs(speed));
+    if (transitioning) {
+      // Joint-angle feedback may have a zero band. Also bound travel estimated
+      // from independent motor velocity, using the larger endpoint speed.
+      transition_travel_ += std::max(previous_max_speed_, observed_speed) * (now - last_observed_);
+      if (transition_travel_ > max_excursion) {
+        throw std::runtime_error("Startup transient velocity integral exceeds its travel interval");
+      }
+    }
+    previous_max_speed_ = observed_speed;
     last_observed_ = now;
   } catch (const std::exception & error) {
     fail(error.what()); throw;
@@ -80,7 +96,8 @@ void ControlledStartup::check(const Feedback & sample, double now) {
 }
 
 void ControlledStartup::prepare(const StartupIdentity & identity, const std::string & firmware,
-                                const Feedback & sample, double now, bool echo_supported) {
+                                const Feedback & sample, double now, bool echo_supported,
+                                bool reseed_existing_mit) {
   if (phase_ != Phase::Inactive) throw std::runtime_error("Use a new transaction; startup is never restarted");
   if (identity.operation.empty() || identity.owner.empty() || identity.configuration.empty() ||
       !std::isfinite(now) || now < 0 || !echo_supported ||
@@ -88,9 +105,13 @@ void ControlledStartup::prepare(const StartupIdentity & identity, const std::str
     throw std::invalid_argument("Explicit startup identity, supported firmware and transmit echo required");
   }
   require_sample(sample);
-  if (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2) {
-    throw std::runtime_error("No-writer startup cannot replace existing CAN or other control");
+  if (reseed_existing_mit ? !mit_ready(sample) :
+      (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2)) {
+    throw std::runtime_error(reseed_existing_mit
+      ? "Explicit stationary reseed requires existing CAN MIT mode"
+      : "No-writer startup cannot replace existing CAN or other control");
   }
+  reseed_existing_mit_ = reseed_existing_mit;
   identity_ = identity;
   for (size_t i = 0; i < 6; ++i) origin_[i] = (*sample.position)[i];
   started_ = last_observed_ = now;
@@ -131,10 +152,14 @@ std::optional<StartupAction> ControlledStartup::activate(const StartupIdentity &
   if (serial_ != 0) return std::nullopt;
   if (phase_ != Phase::Prepared || !frozen_) throw std::runtime_error("Explicit prepared and frozen target required");
   check(sample, now);
-  if (now - prepared_at_ > proposal_lifetime ||
-      (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2)) {
+  if (now - prepared_at_ > proposal_lifetime || (reseed_existing_mit_ ? !mit_ready(sample) :
+      (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2))) {
     fail("Startup proposal expired or firmware control changed");
     throw std::runtime_error(failure_);
+  }
+  if (reseed_existing_mit_) {
+    phase_ = Phase::AwaitSeed;
+    return issue(StartupAction::Kind::Seed, hold_, now);
   }
   phase_ = Phase::AwaitStandby;
   return issue(StartupAction::Kind::Standby, {encode_mode_ctrl(0, 0, 50, 0)}, now);
@@ -187,8 +212,10 @@ std::optional<StartupAction> ControlledStartup::observe(const StartupIdentity & 
   check(sample, now);
   auto reject = [&](const char * reason) -> std::optional<StartupAction> { fail(reason); return std::nullopt; };
   if (phase_ == Phase::Observing || phase_ == Phase::Prepared) {
-    if (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2) return reject("Firmware control changed during preparation");
-    if (phase_ == Phase::Observing && now - started_ >= static_window) {
+    if (reseed_existing_mit_ ? !mit_ready(sample) :
+        (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2)) return reject("Firmware control changed during preparation");
+    const double observation_window = reseed_existing_mit_ ? 1. : static_window;
+    if (phase_ == Phase::Observing && now - started_ >= observation_window) {
       phase_ = Phase::Prepared; prepared_at_ = now;
     }
     if (phase_ == Phase::Prepared && now - prepared_at_ > proposal_lifetime) return reject("Startup proposal expired");
@@ -209,6 +236,14 @@ std::optional<StartupAction> ControlledStartup::observe(const StartupIdentity & 
     return std::nullopt;
   }
   if (phase_ == Phase::AwaitSeed) {
+    if (reseed_existing_mit_) {
+      if (!mit_ready(sample)) return reject("Existing MIT mode changed during explicit reseed");
+      if (confirmed() && fresh_status(sample, now)) {
+        clear_pending(); phase_ = Phase::Settling; settling_since_ = now;
+        return issue(StartupAction::Kind::Retain, hold_, now);
+      }
+      return std::nullopt;
+    }
     if (sample.status->ctrl_mode != 0) return reject("Standby changed before seed confirmation");
     if (confirmed()) {
       clear_pending(); phase_ = Phase::AwaitCan;
@@ -218,12 +253,23 @@ std::optional<StartupAction> ControlledStartup::observe(const StartupIdentity & 
   }
   if (phase_ == Phase::AwaitCan) {
     if (confirmed() && mit_ready(sample) && fresh_status(sample, now)) {
-      clear_pending(); phase_ = Phase::Holding; holding_since_ = now;
+      clear_pending(); phase_ = Phase::Settling; settling_since_ = now;
       return issue(StartupAction::Kind::Retain, hold_, now);
     }
     return std::nullopt;
   }
   if (!mit_ready(sample)) return reject("Owned startup hold lost its firmware mode");
+  if (phase_ == Phase::Settling) {
+    if (now - settling_since_ > settling_deadline) return reject("Startup did not settle within its finite interval");
+    const bool quiet = std::all_of(sample.velocity.begin(), sample.velocity.end(),
+      [](double speed) { return std::abs(speed) <= max_speed; });
+    if (!quiet) quiet_since_.reset();
+    else if (!quiet_since_) quiet_since_ = now;
+    if (quiet_since_ && now - *quiet_since_ >= quiet_interval) {
+      phase_ = cancel_while_settling_ ? Phase::HeldCancelled : Phase::Holding;
+      holding_since_ = now;
+    }
+  }
   if (pending_ && !confirmed()) return std::nullopt;
   clear_pending();
   if (phase_ == Phase::Holding && now - holding_since_ >= static_window) phase_ = Phase::Ready;
@@ -233,6 +279,12 @@ std::optional<StartupAction> ControlledStartup::observe(const StartupIdentity & 
 void ControlledStartup::cancel(const StartupIdentity & identity) {
   require_identity(identity);
   if (phase_ == Phase::Cancelled || phase_ == Phase::Uncertain) return;
+  if (phase_ == Phase::Settling) {
+    // Keep the accepted zero-velocity output within the same finite settling
+    // bounds; do not claim a stationary hold until quiet has been observed.
+    cancel_while_settling_ = true;
+    return;
+  }
   if (controlled_hold_confirmed()) { phase_ = Phase::HeldCancelled; return; }
   fail("Startup cancelled before a controlled hold was confirmed");
 }
