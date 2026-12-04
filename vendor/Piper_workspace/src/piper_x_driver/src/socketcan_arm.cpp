@@ -371,9 +371,18 @@ void SocketCanArm::rx_loop() {
               std::abs((mono_now() - wall_now()) - startup_clock_offset_) > .005 ||
               stamp > fallback_ts + .001) startup_rx_fault_ = true;
           if (actuator_command) {
-            if (startup_events_.size() >= 512) startup_rx_fault_ = true;
-            else startup_events_.push_back({raw, own, stamp + startup_clock_offset_});
+            if (startup_transferred_.load()) {
+              if (!own) startup_control_fault_.store(true);
+            } else if (startup_events_.size() >= 512) startup_rx_fault_ = true;
+            else {
+              const double event_time = own
+                ? (stamp < startup_tx_wall_start_ ? -1. :
+                  startup_tx_mono_start_ + (stamp - startup_tx_wall_start_))
+                : stamp + startup_clock_offset_;
+              startup_events_.push_back({raw, own, event_time});
+            }
           }
+          if (startup_rx_fault_ && startup_transferred_.load()) startup_control_fault_.store(true);
         }
         if (own) {
           if (tx_confirmation_supported_) {
@@ -688,6 +697,9 @@ void SocketCanArm::require_control() const {
   }
   if (access_ == Access::ControlledStartup && !startup_transferred_.load()) {
     throw std::runtime_error("Controlled startup has not transferred its verified hold");
+  }
+  if (access_ == Access::ControlledStartup && startup_control_fault_.load()) {
+    throw std::runtime_error("Controlled CAN ownership or receive evidence lost; explicit recovery required");
   }
 }
 
@@ -1384,12 +1396,13 @@ void SocketCanArm::close() {
     return;
   }
   closed_ = true;
+  if (access_ == Access::ControlledStartup && startup_transferred_.load()) startup_control_fault_.store(true);
   try {
     bool need_drag = false;
     {
       std::lock_guard<std::mutex> tlock(tx_mu_);
       need_drag = !read_only() &&
-                  (access_ != Access::ControlledStartup || startup_transferred_.load()) &&
+                  access_ != Access::ControlledStartup &&
                   (access_ != Access::Prepared || adoption_.load() == Adoption::Committed) &&
                   (current_mode_ != "drag") &&
                   (current_mode_ == "mit" || powered_.load(std::memory_order_relaxed));
@@ -1406,7 +1419,7 @@ void SocketCanArm::disconnect_internal() noexcept {
   {
     std::lock_guard<std::mutex> lock(startup_mu_);
     startup_stop_ = true;
-    if (access_ == Access::ControlledStartup && !startup_transferred_.load() &&
+    if (access_ == Access::ControlledStartup &&
         startup_.phase() != detail::ControlledStartup::Phase::Inactive) {
       startup_.abort("Native startup transport closed; no continuing hold is claimed");
     }

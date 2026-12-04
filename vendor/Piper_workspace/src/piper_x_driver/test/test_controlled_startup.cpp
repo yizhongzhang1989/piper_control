@@ -136,7 +136,7 @@ TEST(ControlledStartup, InvalidPreconditionsCannotProduceCommands) {
   }
 }
 
-TEST(ControlledStartup, TargetCannotBeOffsetOrReplacedAfterFreezing) {
+TEST(ControlledStartup, NominalTargetCannotBeOffsetOrReplacedAfterFreezing) {
   Harness h; h.prepared();
   EXPECT_THROW(h.transaction.freeze(h.identity, h.output, h.sample, h.time), std::runtime_error);
   for (bool offset : {false, true}) {
@@ -147,6 +147,20 @@ TEST(ControlledStartup, TargetCannotBeOffsetOrReplacedAfterFreezing) {
     EXPECT_THROW(other.transaction.freeze(other.identity, other.output, other.sample, other.time), std::invalid_argument);
     EXPECT_EQ(other.transaction.action_count(), 0u);
   }
+}
+
+TEST(ControlledStartup, BoundedGravityOffsetPreservesMeasuredNominalTarget) {
+  Harness h;
+  h.transaction.prepare(h.identity, "S-V1.9-1", h.sample, h.time, true);
+  for (int i = 0; i < 105; ++i) h.tick();
+  h.output.position[1] += .025;
+  h.output.gravity_offset[1] = .025;
+  EXPECT_NO_THROW(h.transaction.freeze(h.identity, h.output, h.sample, h.time));
+  auto standby = h.transaction.activate(h.identity, h.sample, h.time); ASSERT_TRUE(standby);
+  h.confirm(*standby);
+  const auto seed = h.tick(); ASSERT_TRUE(seed);
+  const auto expected = encode_mit_command(h.output);
+  for (size_t i = 0; i < 6; ++i) EXPECT_EQ(seed->frames[i].data, expected[i].data);
 }
 
 TEST(ControlledStartup, PreparedProposalExpiresWithoutAnyActuatorCommand) {

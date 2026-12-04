@@ -25,6 +25,7 @@
 #include "piper_x_interfaces/msg/mit_command.hpp"
 #include "piper_x_interfaces/srv/calibrate_effector.hpp"
 #include "piper_x_interfaces/srv/configure_arm.hpp"
+#include "piper_x_interfaces/srv/controlled_startup.hpp"
 #include "piper_x_interfaces/srv/enable.hpp"
 #include "piper_x_interfaces/srv/set_mode.hpp"
 
@@ -52,7 +53,7 @@ public:
   double rate_hz() const noexcept { return rate_hz_; }
   double telemetry_hz() const noexcept { return telemetry_hz_; }
   bool read_only() const noexcept { return read_only_; }
-  bool interactive_startup() const noexcept { return !read_only_ && !prepared_startup_; }
+  bool interactive_startup() const noexcept { return !read_only_ && !prepared_startup_ && !controlled_startup_; }
   bool is_first_fleet_arm() const noexcept {
     return !fleet_->arms.empty() && arm_config_.id == fleet_->arms.front().id;
   }
@@ -70,6 +71,16 @@ private:
   void create_handoff_interfaces();
   void finish_handoff_interfaces();
   void advance_prepared_commit();
+  bool controlled_uncommitted() const;
+  bool controlled_commands_blocked() const;
+  void require_control_available() const;
+  void create_startup_interface();
+  void advance_controlled_startup();
+  void append_startup_state(std::string & out) const;
+  using StartupSrv = piper_x_interfaces::srv::ControlledStartup;
+  void fill_startup_response(StartupSrv::Response & response) const;
+  void handle_startup(const std::shared_ptr<StartupSrv::Request> request,
+                      std::shared_ptr<StartupSrv::Response> response);
   using EnableSrv = piper_x_interfaces::srv::Enable;
   using SetModeSrv = piper_x_interfaces::srv::SetMode;
   using ConfigureArmSrv = piper_x_interfaces::srv::ConfigureArm;
@@ -129,6 +140,17 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr adopt_srv_, commit_srv_, arm_commit_srv_;
   bool commit_on_writer_exit_{false};
   bool handoff_interfaces_ready_{false};
+  bool controlled_startup_{false};
+  SocketCanArm * startup_socket_{nullptr};
+  std::string startup_instance_, startup_configuration_, startup_owner_token_;
+  detail::StartupIdentity startup_identity_;
+  bool startup_cancel_requested_{false}, startup_commit_requested_{false};
+  bool startup_interfaces_created_{false};
+  double startup_commit_deadline_{0};
+  std::optional<std::shared_future<std::string>> startup_preparation_;
+  std::thread startup_preparation_thread_;
+  rclcpp::Service<StartupSrv>::SharedPtr startup_srv_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr startup_status_pub_;
 
   std::unique_ptr<ArmBackend> arm_;
   std::unique_ptr<Controller> control_;

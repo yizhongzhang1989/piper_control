@@ -104,8 +104,9 @@ void ControlledStartup::freeze(const StartupIdentity & identity, const MitTarget
   check(sample, now);
   require_static_mit_output(output);
   for (size_t i = 0; i < 6; ++i) {
-    if (output.gravity_offset[i] != 0 || std::abs(output.position[i] - (*sample.position)[i]) > .00005) {
-      throw std::invalid_argument("First hold must use current measured joints without position offsets");
+    const double nominal = output.position[i] - output.gravity_offset[i];
+    if (std::abs(nominal - (*sample.position)[i]) > .00005) {
+      throw std::invalid_argument("First nominal hold must match measured joints after bounded gravity compensation");
     }
   }
   const auto frames = encode_mit_command(output);
@@ -118,6 +119,7 @@ StartupAction ControlledStartup::issue(StartupAction::Kind kind, std::vector<Raw
   pending_ = StartupAction{++serial_, kind, std::move(frames), now};
   submitted_ = false;
   echoed_.assign(pending_->frames.size(), false);
+  ignored_echo_.clear();
   issued_at_ = now;
   return *pending_;
 }
@@ -150,7 +152,11 @@ void ControlledStartup::submitted(uint64_t serial, size_t accepted) {
 }
 void ControlledStartup::echo(const RawCanFrame & frame, bool own_socket, double received_at) {
   if (!own_socket) { if (actuator_command(frame.can_id)) competing_command(); return; }
-  if (!std::isfinite(received_at) || received_at < issued_at_) return;
+  if (!std::isfinite(received_at) || received_at < issued_at_) {
+    ignored_echo_ = ", ignored_early_echo_id=" + std::to_string(frame.can_id) +
+      ", early_us=" + std::to_string((issued_at_ - received_at) * 1e6);
+    return;
+  }
   if (received_at > issued_at_ + acknowledgement_timeout) { fail("Startup echo outside its acknowledgement interval"); return; }
   if (!pending_ || !submitted_) return;
   for (size_t i = 0; i < pending_->frames.size(); ++i) {
@@ -188,7 +194,13 @@ std::optional<StartupAction> ControlledStartup::observe(const StartupIdentity & 
     if (phase_ == Phase::Prepared && now - prepared_at_ > proposal_lifetime) return reject("Startup proposal expired");
     return std::nullopt;
   }
-  if (pending_ && now - issued_at_ > acknowledgement_timeout) return reject("Startup acknowledgement timed out; no retry");
+  if (pending_ && now - issued_at_ > acknowledgement_timeout) {
+    const auto reason = "Startup acknowledgement/retention interval exceeded; phase=" +
+      std::to_string(static_cast<int>(phase_)) + ", elapsed_s=" + std::to_string(now - issued_at_) +
+      ", echoes=" + std::to_string(std::count(echoed_.begin(), echoed_.end(), true)) + "/" +
+      std::to_string(echoed_.size()) + ignored_echo_ + "; no retry";
+    return reject(reason.c_str());
+  }
   if (phase_ == Phase::AwaitStandby) {
     if (confirmed() && sample.status->ctrl_mode == 0 && fresh_status(sample, now)) {
       clear_pending(); phase_ = Phase::AwaitSeed;

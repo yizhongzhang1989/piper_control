@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "piper_x_driver/socketcan_arm.hpp"
+#include "piper_x_driver/node.hpp"
 
 namespace piper_x_driver {
 struct SocketCanArmTestPeer {
@@ -34,6 +35,12 @@ struct SocketCanArmTestPeer {
   static void receive_fault(SocketCanArm & arm) {
     std::lock_guard<std::mutex> lock(arm.rx_mu_);
     arm.startup_rx_fault_ = true;
+  }
+  static void bias_epoch_estimate(SocketCanArm & arm) {
+    std::lock_guard<std::mutex> lock(arm.rx_mu_);
+    // Amplify the fixed clock-pair sampling error without crossing the 5 ms
+    // clock-step guard. It must not date a current first echo before issue.
+    arm.startup_clock_offset_ -= .0002;
   }
 };
 namespace {
@@ -55,6 +62,7 @@ protected:
   std::unique_ptr<SocketCanArm> arm_;
   std::thread firmware_thread_;
   std::atomic<bool> stop_{false}, feedback_{true}, acknowledge_mode_{true}, valid_firmware_{true};
+  std::atomic<bool> answer_firmware_{true};
   std::atomic<bool> stream_ok_{true};
   std::mutex recorded_mu_;
   std::vector<can_frame> recorded_;
@@ -96,7 +104,7 @@ protected:
         can_frame frame{};
         while (::recv(firmware_, &frame, sizeof(frame), MSG_DONTWAIT) == sizeof(frame)) {
           { std::lock_guard<std::mutex> lock(recorded_mu_); recorded_.push_back(frame); }
-          if (frame.can_id == 0x4af && frame.can_dlc == 1 && frame.data[0] == 1) {
+          if (frame.can_id == 0x4af && frame.can_dlc == 1 && frame.data[0] == 1 && answer_firmware_.load()) {
             std::array<uint8_t, 88> bytes{};
             std::memcpy(bytes.data(), "H-V1.2-1", 8);
             std::memcpy(bytes.data() + 60, valid_firmware_.load() ? "S-V1.9-1" : "S-V0.0-0", 8);
@@ -164,6 +172,126 @@ protected:
     arm_->close(); EXPECT_EQ(arm_->can_tx_frames(), count);
     EXPECT_FALSE(arm_->controlled_startup_status().hold_confirmed);
   }
+  void exercise_ros(const std::string & scenario) {
+    const auto * domain = std::getenv("ROS_DOMAIN_ID");
+    const auto * localhost = std::getenv("ROS_LOCALHOST_ONLY");
+    ASSERT_NE(domain, nullptr); ASSERT_STREQ(domain, "198");
+    ASSERT_NE(localhost, nullptr); ASSERT_STREQ(localhost, "1");
+    if (!rclcpp::ok()) rclcpp::init(0, nullptr);
+    SocketCanArmTestPeer::echo_fixture(*arm_);
+    auto * raw = arm_.get();
+    const std::string owner = "test-only-owner-token-0000000000000001";
+    rclcpp::NodeOptions options;
+    options.arguments({"--ros-args", "-r", "__ns:=/arm_1"});
+    options.parameter_overrides({rclcpp::Parameter("config_file", default_config_path()),
+      rclcpp::Parameter("arm_id", "arm_1"), rclcpp::Parameter("startup_mode", "controlled"),
+      rclcpp::Parameter("startup_owner_token", owner)});
+    auto driver = std::make_shared<DriverNode>(options, std::move(arm_), true);
+    auto client_node = std::make_shared<rclcpp::Node>("controlled_startup_fixture");
+    using Service = piper_x_interfaces::srv::ControlledStartup;
+    auto client = client_node->create_client<Service>("/arm_1/startup/transaction");
+    std::string public_state, startup_state;
+    auto public_sub = client_node->create_subscription<std_msgs::msg::String>("/arm_1/control_state", 10,
+      [&](std_msgs::msg::String::SharedPtr msg) { public_state = msg->data; });
+    auto startup_sub = client_node->create_subscription<std_msgs::msg::String>("/arm_1/startup/control_state", 10,
+      [&](std_msgs::msg::String::SharedPtr msg) { startup_state = msg->data; });
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(driver); executor.add_node(client_node);
+    ASSERT_TRUE(eventually([&] { executor.spin_some(); return client->service_is_ready() && !startup_state.empty(); }));
+    EXPECT_EQ(raw->can_tx_frames(), 0u);
+    EXPECT_TRUE(public_state.empty());
+    EXPECT_EQ(driver->count_subscribers("command/mit"), 0u);
+    EXPECT_EQ(driver->get_service_names_and_types().count("/arm_1/enable_srv"), 0u);
+    EXPECT_EQ(startup_state.find(owner), std::string::npos);
+    auto base = std::make_shared<Service::Request>(); base->action = "status";
+    auto request = [&](const std::string & action) {
+      auto message = std::make_shared<Service::Request>(*base); message->action = action;
+      auto future = client->async_send_request(message);
+      if (!eventually([&] {
+          executor.spin_some(); return future.wait_for(0s) == std::future_status::ready;
+        }, 1.)) throw std::runtime_error("ROS startup response exceeded one second");
+      return future.get();
+    };
+    const auto initial = request("status"); ASSERT_TRUE(initial->accepted);
+    EXPECT_EQ(initial->phase, "inactive");
+    base->instance_id = initial->instance_id; base->configuration_id = initial->configuration_id;
+    base->operation_id = "ros-startup-operation"; base->owner_token = "wrong";
+    EXPECT_FALSE(request("prepare")->accepted); EXPECT_EQ(raw->can_tx_frames(), 0u);
+    base->owner_token = owner; base->instance_id = "previous-driver-instance";
+    EXPECT_FALSE(request("prepare")->accepted); EXPECT_EQ(raw->can_tx_frames(), 0u);
+    base->instance_id = initial->instance_id;
+    EXPECT_FALSE(driver->set_parameter(rclcpp::Parameter("s_a", .1)).successful);
+    if (scenario == "inactive") {
+      driver->shutdown_driver(); EXPECT_EQ(raw->can_tx_frames(), 0u);
+      return;
+    }
+    if (scenario == "cancel_preparing") answer_firmware_.store(false);
+    const auto started = Clock::now();
+    ASSERT_TRUE(request("prepare")->accepted);
+    EXPECT_LT(std::chrono::duration<double>(Clock::now() - started).count(), .25);
+    ASSERT_TRUE(request("prepare")->accepted); // Lost response: no second query.
+    if (scenario == "cancel_preparing") {
+      const auto cancel_started = Clock::now();
+      ASSERT_TRUE(request("cancel")->accepted);
+      EXPECT_LT(std::chrono::duration<double>(Clock::now() - cancel_started).count(), .25);
+      ASSERT_TRUE(eventually([&] {
+        executor.spin_some(); return raw->controlled_startup_status().phase == Phase::Cancelled;
+      }, 3.));
+      EXPECT_EQ(raw->can_tx_frames(), 1u);
+      driver->shutdown_driver(); EXPECT_EQ(raw->can_tx_frames(), 1u);
+      EXPECT_TRUE(public_state.empty());
+      return;
+    }
+    ASSERT_TRUE(eventually([&] { executor.spin_some(); return raw->controlled_startup_status().phase == Phase::Prepared; }));
+    const auto frozen = request("freeze"); ASSERT_TRUE(frozen->accepted) << frozen->message;
+    EXPECT_TRUE(frozen->output_present);
+    EXPECT_FALSE(frozen->hold_confirmed);
+    EXPECT_EQ(raw->can_tx_frames(), 1u);
+    ASSERT_TRUE(request("activate")->accepted);
+    ASSERT_TRUE(eventually([&] { executor.spin_some(); return raw->controlled_startup_status().phase == Phase::Ready; }))
+      << raw->controlled_startup_status().failure;
+    if (scenario == "cancel_holding") {
+      ASSERT_TRUE(request("cancel")->accepted);
+      EXPECT_EQ(raw->controlled_startup_status().phase, Phase::HeldCancelled);
+      EXPECT_FALSE(request("commit")->accepted);
+      const auto before = raw->can_tx_frames();
+      ASSERT_TRUE(eventually([&] { executor.spin_some(); return raw->can_tx_frames() >= before + 30; }));
+      EXPECT_TRUE(public_state.empty());
+      EXPECT_EQ(driver->count_subscribers("command/mit"), 0u);
+      driver->shutdown_driver();
+      EXPECT_EQ(raw->controlled_startup_status().phase, Phase::Uncertain);
+      return;
+    }
+    ASSERT_TRUE(request("commit")->accepted);
+    client.reset(); // Completion does not depend on the caller remaining alive.
+    ASSERT_TRUE(eventually([&] { executor.spin_some(); return raw->controlled_startup_status().transferred && !public_state.empty(); }, 3.))
+      << raw->controlled_startup_status().failure;
+    EXPECT_EQ(driver->controller().mode, "mit");
+    EXPECT_TRUE(driver->controller().mit_ready);
+    ASSERT_TRUE(driver->controller().mit_target);
+    for (size_t i = 0; i < 6; ++i) {
+      EXPECT_NEAR(driver->controller().mit_target->position[i], frozen->nominal_position[i], 1e-12);
+    }
+    client = client_node->create_client<Service>("/arm_1/startup/transaction");
+    ASSERT_TRUE(eventually([&] { executor.spin_some(); return client->service_is_ready(); }));
+    const auto resolved = request("status");
+    EXPECT_EQ(resolved->phase, "running"); EXPECT_TRUE(resolved->interfaces_ready);
+    EXPECT_EQ(resolved->operation_id, base->operation_id);
+    EXPECT_TRUE(request("activate")->accepted); // Does not resend startup modes.
+    EXPECT_FALSE(request("cancel")->accepted); // Ordinary stop now owns cancellation.
+    EXPECT_FALSE(request("status")->cancel_requested);
+    ASSERT_TRUE(eventually([&] { executor.spin_some(); return !startup_state.empty(); }));
+    EXPECT_EQ(startup_state.find(owner), std::string::npos);
+    size_t mode_count = 0;
+    for (const auto & frame : recorded()) {
+      if (frame.can_id == 0x151) ++mode_count;
+      else EXPECT_TRUE(frame.can_id == 0x4af || (frame.can_id >= 0x15a && frame.can_id <= 0x15f));
+    }
+    EXPECT_EQ(mode_count, 2u);
+    const auto count = raw->can_tx_frames();
+    driver->shutdown_driver();
+    EXPECT_EQ(raw->can_tx_frames(), count);
+  }
   void TearDown() override {
     arm_.reset(); // Never writes drag/reset/disable before explicit transfer.
     stop_.store(true);
@@ -182,6 +310,19 @@ TEST_F(StartupTransport, InactiveAndCloseNeverWriteAndOrdinaryMethodsAreBlocked)
   arm_->close();
   EXPECT_EQ(arm_->can_tx_frames(), 0u);
   EXPECT_TRUE(recorded().empty());
+}
+TEST_F(StartupTransport, RosInactiveHasNoOrdinaryInterfacesOrWrites) { exercise_ros("inactive"); }
+TEST_F(StartupTransport, RosFirmwareWaitKeepsStatusAndCancellationResponsive) { exercise_ros("cancel_preparing"); }
+TEST_F(StartupTransport, RosCancelledHoldNeverExposesOrdinaryControl) { exercise_ros("cancel_holding"); }
+TEST_F(StartupTransport, RosCommitInitializesRealControllerAndSurvivesCallerExit) { exercise_ros("commit"); }
+TEST_F(StartupTransport, CurrentBatchEchoDoesNotDependOnFixedEpochSamplingError) {
+  prepare(); ASSERT_FALSE(HasFatalFailure());
+  SocketCanArmTestPeer::bias_epoch_estimate(*arm_);
+  arm_->activate_controlled_startup(identity_);
+  ASSERT_TRUE(eventually([&] { return arm_->controlled_startup_status().phase == Phase::Ready; }))
+    << arm_->controlled_startup_status().failure;
+  arm_->cancel_controlled_startup(identity_);
+  EXPECT_EQ(arm_->controlled_startup_status().phase, Phase::HeldCancelled);
 }
 TEST_F(StartupTransport, PhysicalEchoCapabilityIsRequiredBeforeFirmwareQuery) {
   EXPECT_THROW(arm_->prepare_controlled_startup(identity_), std::runtime_error);
@@ -303,7 +444,31 @@ TEST_F(StartupTransport, CommitContinuesHoldUntilExactOutputTransfer) {
   EXPECT_NO_THROW(arm_->transfer_controlled_startup(identity_, output_));
   EXPECT_EQ(arm_->can_tx_frames(), transferred_count + 6); // Lost response: no replay.
   EXPECT_THROW(arm_->cancel_controlled_startup(identity_), std::runtime_error);
-  // Ordinary committed lifecycle shutdown is outside assertions above.
+  arm_->close();
+  EXPECT_EQ(arm_->can_tx_frames(), transferred_count + 6); // No implicit drag/disable on shutdown.
+  EXPECT_EQ(arm_->controlled_startup_status().phase, Phase::Uncertain);
+}
+
+TEST_F(StartupTransport, TransferredControllerStillRejectsForeignWriterAndCannotAutoResume) {
+  ready(); ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(eventually([&] {
+    try { arm_->commit_controlled_startup(identity_); return true; }
+    catch (const std::runtime_error &) { return false; }
+  }));
+  ASSERT_TRUE(eventually([&] {
+    try { arm_->transfer_controlled_startup(identity_, output_); return true; }
+    catch (const std::runtime_error &) { return false; }
+  }));
+  ASSERT_TRUE(send(0x477, {}));
+  ASSERT_TRUE(eventually([&] { return arm_->controlled_startup_status().phase == Phase::Uncertain; }));
+  const auto count = arm_->can_tx_frames();
+  EXPECT_THROW(arm_->mit(output_), std::runtime_error);
+  EXPECT_THROW(arm_->mode("mit"), std::runtime_error);
+  EXPECT_THROW(arm_->power(true), std::runtime_error);
+  std::this_thread::sleep_for(40ms);
+  EXPECT_THROW(arm_->retain_mit(), std::runtime_error);
+  arm_->close();
+  EXPECT_EQ(arm_->can_tx_frames(), count);
 }
 }  // namespace
 }  // namespace piper_x_driver

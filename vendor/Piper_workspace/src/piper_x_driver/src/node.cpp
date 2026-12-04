@@ -66,11 +66,17 @@ DriverNode::DriverNode(
   this->declare_parameter<bool>("position_hold_on_timeout", false, hold_descriptor);
   this->declare_parameter<std::string>("startup_mode", "mit", hold_descriptor);
   const auto startup_mode = this->get_parameter("startup_mode").as_string();
-  if (startup_mode != "mit" && startup_mode != "observe" && startup_mode != "prepare") {
-    throw std::invalid_argument("startup_mode must be mit, observe or prepare");
+  if (startup_mode != "mit" && startup_mode != "observe" && startup_mode != "prepare" && startup_mode != "controlled") {
+    throw std::invalid_argument("startup_mode must be mit, observe, prepare or controlled");
   }
   read_only_ = startup_mode == "observe";
   prepared_startup_ = startup_mode == "prepare";
+  controlled_startup_ = startup_mode == "controlled";
+  this->declare_parameter<std::string>("startup_owner_token", "", hold_descriptor);
+  startup_owner_token_ = this->get_parameter("startup_owner_token").as_string();
+  if (controlled_startup_ && (startup_owner_token_.size() < 32 || startup_owner_token_.size() > 128)) {
+    throw std::invalid_argument("Controlled startup requires an explicit 32..128 character owner token");
+  }
   this->declare_parameter<int>("handoff_writer_pidfd", -1, hold_descriptor);
   handoff_writer_pidfd_ = static_cast<int>(this->get_parameter("handoff_writer_pidfd").as_int());
   wrench_estimation_param_ = this->get_parameter("wrench_estimation_enabled").as_bool();
@@ -122,12 +128,19 @@ DriverNode::DriverNode(
   } else {
     arm_ = std::make_unique<SocketCanArm>(arm_config_.can_port,
       read_only_ ? SocketCanArm::Access::Observe :
-        (prepared_startup_ ? SocketCanArm::Access::Prepared : SocketCanArm::Access::Control));
+        (prepared_startup_ ? SocketCanArm::Access::Prepared :
+          (controlled_startup_ ? SocketCanArm::Access::ControlledStartup : SocketCanArm::Access::Control)));
   }
   if (prepared_startup_) {
     prepared_socket_ = dynamic_cast<SocketCanArm *>(arm_.get());
     if (!prepared_socket_ || prepared_socket_->adoption() != SocketCanArm::Adoption::Prepared) {
       throw std::invalid_argument("Prepared startup requires the guarded prepared CAN backend");
+    }
+  }
+  if (controlled_startup_) {
+    startup_socket_ = dynamic_cast<SocketCanArm *>(arm_.get());
+    if (!startup_socket_ || !startup_socket_->is_controlled_startup()) {
+      throw std::invalid_argument("Controlled startup requires its guarded native CAN backend");
     }
   }
 
@@ -161,7 +174,7 @@ DriverNode::DriverNode(
   param_cb_handle_ = this->add_on_set_parameters_callback(
     std::bind(&DriverNode::on_parameters_set, this, std::placeholders::_1));
 
-  create_feedback_publishers(prepared_startup_ ? "handoff/" : "");
+  create_feedback_publishers(prepared_startup_ ? "handoff/" : (controlled_startup_ ? "startup/" : ""));
 
   joint_msg_.name = {"joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "gripper"};
   joint_msg_.position.resize(7, 0.0);
@@ -173,6 +186,18 @@ DriverNode::DriverNode(
 
   last_can_rx_updates_ = arm_->can_rx_updates();
   wrench_estimation_active_ = wrench_estimation_enabled();
+
+  if (controlled_startup_) {
+    control_->mode = "inactive";
+    startup_status_pub_ = control_pub_;
+    create_startup_interface();
+    if (create_default_timer) {
+      main_timer_ = this->create_wall_timer(std::chrono::duration<double>(1.0 / telemetry_hz_),
+                                           std::bind(&DriverNode::publish_step, this));
+    }
+    RCLCPP_INFO(get_logger(), "Inactive controlled startup; explicit owned transaction required, no CAN commands sent");
+    return;
+  }
 
   if (read_only_) {
     control_->mode = "observe";
@@ -394,8 +419,9 @@ void DriverNode::shutdown_driver() noexcept {
   if (calibration_thread_.joinable()) {
     calibration_thread_.join();
   }
+  if (startup_preparation_thread_.joinable()) startup_preparation_thread_.join();
   try {
-    if (!read_only_ && !prepared_uncommitted() && control_ && control_->shutdown_to_drag() && rclcpp::ok()) {
+    if (!read_only_ && !controlled_startup_ && !prepared_uncommitted() && control_ && control_->shutdown_to_drag() && rclcpp::ok()) {
       publish_control_state();
     }
   } catch (const std::exception & error) {
@@ -407,6 +433,7 @@ void DriverNode::shutdown_driver() noexcept {
   try {
     if (arm_) {
       arm_->close();
+      if (controlled_startup_ && rclcpp::ok()) publish_control_state();
     }
   } catch (...) {
   }
@@ -421,7 +448,7 @@ void DriverNode::trigger_teaching_retry() {
 }
 
 bool DriverNode::wrench_estimation_enabled() const {
-  return !read_only_ && !prepared_uncommitted() && wrench_estimation_param_;
+  return !read_only_ && !prepared_uncommitted() && !controlled_commands_blocked() && wrench_estimation_param_;
 }
 
 bool DriverNode::wrench_estimate_available() const {
@@ -445,9 +472,9 @@ rcl_interfaces::msg::SetParametersResult DriverNode::on_parameters_set(
 {
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
-  if (prepared_uncommitted()) {
+  if (prepared_uncommitted() || controlled_commands_blocked()) {
     result.successful = false;
-    result.reason = "Runtime parameters cannot change during prepared MIT adoption";
+    result.reason = "Runtime parameters cannot change during uncommitted or faulted startup";
     return result;
   }
   ControllerReconfigureArgs updates;
@@ -540,12 +567,14 @@ void DriverNode::set_error(const std::string & message) {
 }
 
 void DriverNode::on_teaching(const std_msgs::msg::Bool::SharedPtr msg) {
+  if (controlled_commands_blocked()) return;
   teaching_active_ = msg->data;
   teaching_received_ = steady_now();
 }
 
 void DriverNode::on_joints_cmd(const piper_x_interfaces::msg::JointCommand::SharedPtr msg) {
   try {
+    require_control_available();
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -558,6 +587,7 @@ void DriverNode::on_joints_cmd(const piper_x_interfaces::msg::JointCommand::Shar
 
 void DriverNode::on_cartesian_cmd(const piper_x_interfaces::msg::CartesianCommand::SharedPtr msg) {
   try {
+    require_control_available();
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -570,6 +600,7 @@ void DriverNode::on_cartesian_cmd(const piper_x_interfaces::msg::CartesianComman
 
 void DriverNode::on_mit_cmd(const piper_x_interfaces::msg::MitCommand::SharedPtr msg) {
   try {
+    require_control_available();
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -590,6 +621,7 @@ void DriverNode::on_cartesian_mit_cmd(
   const piper_x_interfaces::msg::CartesianMitCommand::SharedPtr msg)
 {
   try {
+    require_control_available();
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -607,6 +639,7 @@ void DriverNode::on_cartesian_mit_cmd(
 
 void DriverNode::on_gripper_cmd(const piper_x_interfaces::msg::GripperCommand::SharedPtr msg) {
   try {
+    require_control_available();
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -675,7 +708,7 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   const double ctrl_now = control_->clock();
   const bool w_avail = wrench_estimate_available();
   const auto phase = prepared_socket_ ? prepared_socket_->adoption() : SocketCanArm::Adoption::None;
-  const bool passive = read_only_ || phase == SocketCanArm::Adoption::Prepared || phase == SocketCanArm::Adoption::Failed;
+  const bool passive = read_only_ || controlled_commands_blocked() || phase == SocketCanArm::Adoption::Prepared || phase == SocketCanArm::Adoption::Failed;
   const auto block_reason = read_only_
     ? std::optional<std::string>("Read-only observer cannot calibrate")
     : calibration_block_reason(sample != nullptr ? std::optional<Feedback>(*sample) : std::nullopt);
@@ -692,6 +725,7 @@ void DriverNode::publish_control_state(const Feedback * sample) {
     if (passive) out += "null"; else append_json_vec6(out, value);
   };
   out += public_config_prefix_;
+  if (controlled_startup_) append_startup_state(out);
   out += "\"read_only\": "; out += read_only_ ? "true, " : "false, ";
   out += "\"prepared_startup\": "; out += prepared_startup_ ? "true, " : "false, ";
   out += "\"commit_on_writer_exit\": "; out += commit_on_writer_exit_ ? "true, " : "false, ";
@@ -786,7 +820,12 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   out += ", \"status_pub_hz\": "; out += json_number(status_pub_rate_.hz(now));
   out += ", \"control_pub_hz\": "; out += json_number(control_pub_rate_.hz(now));
   out += "}}";
-  control_pub_->publish(control_msg_);
+  // Public readiness must not appear while ordinary commands are still blocked.
+  // Keep the original startup status publisher alive throughout the transaction.
+  if (!controlled_uncommitted()) control_pub_->publish(control_msg_);
+  if (startup_status_pub_ && (controlled_uncommitted() || startup_status_pub_ != control_pub_)) {
+    startup_status_pub_->publish(control_msg_);
+  }
 }
 
 void DriverNode::handle_enable(
@@ -794,6 +833,12 @@ void DriverNode::handle_enable(
   const std::shared_ptr<EnableSrv::Request> request)
 {
   EnableSrv::Response immediate;
+  if (controlled_commands_blocked()) {
+    immediate.enable_response = false;
+    immediate.message = "Controlled startup is uncommitted or faulted";
+    enable_srv_->send_response(*request_header, immediate);
+    return;
+  }
   if (request->enable_request && calibration_active_) {
     immediate.enable_response = false;
     immediate.message = "Effector calibration in progress; enabling rejected";
@@ -923,6 +968,12 @@ void DriverNode::handle_calibrate_effector(
   const std::shared_ptr<CalibrateEffectorSrv::Request> request)
 {
   CalibrateEffectorSrv::Response immediate;
+  if (controlled_commands_blocked()) {
+    immediate.success = false;
+    immediate.message = "Controlled startup is uncommitted or faulted";
+    calibrate_srv_->send_response(*request_header, immediate);
+    return;
+  }
   if (!request->confirm_closed) {
     immediate.success = false;
     immediate.message = "Explicit confirmation of the physically closed, unloaded zero required";
@@ -1042,6 +1093,7 @@ void DriverNode::handle_set_mode(
   std::shared_ptr<SetModeSrv::Response> response)
 {
   try {
+    require_control_available();
     if (calibration_active_) {
       throw std::invalid_argument("Wait for effector calibration to finish before changing modes");
     }
@@ -1074,6 +1126,7 @@ void DriverNode::handle_configure(
   std::shared_ptr<ConfigureArmSrv::Response> response)
 {
   try {
+    require_control_available();
     if (calibration_active_) {
       throw std::invalid_argument("Wait for effector calibration to finish before configuring");
     }
@@ -1200,7 +1253,8 @@ void DriverNode::fast_control_step() {
   loop_rate_.mark(now);
   try {
     advance_prepared_commit();
-    const Feedback sample = read_only_ ? arm_->snapshot() : control_->watchdog(false);
+    advance_controlled_startup();
+    const Feedback sample = read_only_ || controlled_uncommitted() ? arm_->snapshot() : control_->watchdog(false);
     record_can_rx(&sample, now);
   } catch (const std::exception & error) {
     set_error(error.what());
@@ -1218,7 +1272,8 @@ void DriverNode::publish_step() {
   Feedback sample;
   try {
     advance_prepared_commit();
-    sample = read_only_ ? arm_->snapshot() : control_->watchdog(estimate);
+    advance_controlled_startup();
+    sample = read_only_ || controlled_uncommitted() ? arm_->snapshot() : control_->watchdog(estimate);
     if (estimate && control_->mode == "mit" && control_->mit_ready) {
       wrench_estimate_ready_ = true;
     }

@@ -115,6 +115,13 @@ public:
   void clear_power_state();
   bool shutdown_to_drag();
   void start_mit();
+  // Compute using the production compensation path without a power, mode,
+  // target or gripper write. A subsequent native startup verifies this output.
+  MitTarget prepare_startup_hold();
+  // Initialize ordinary watchdog state before transport transfer; no send.
+  // The node must keep watchdog dispatch blocked until transport transfer.
+  void initialize_verified_startup_hold();
+  bool startup_faulted() const noexcept { return startup_control_fault_; }
   void set_mode(const std::string & next_mode, bool preload_mit = false);
   Feedback require_mode(const std::string & m1, const std::string & m2 = "");
 
@@ -214,10 +221,14 @@ private:
     const std::optional<Vec6> & applied_gravity,
     const std::optional<Vec6> & raw_friction,
     const std::optional<Vec6> & applied_friction);
-  void send_mit(const MitTarget & command, const Feedback & sample, bool compute_wrench = true);
+  MitTarget send_mit(const MitTarget & command, const Feedback & sample,
+                     bool compute_wrench = true, bool transmit = true);
   void apply_gripper(double width_cmd, double effort_cmd, const Feedback & sample, bool explicit_cmd);
 
   ArmBackend & arm_;
+  std::optional<MitTarget> startup_nominal_, startup_output_;
+  bool startup_initialized_{false}, startup_first_send_{false}, strict_startup_ownership_{false};
+  bool startup_control_fault_{false};
   std::function<double()> clock_;
   std::array<double, 6> target_hold_time_{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   std::optional<Vec6> previous_target_;

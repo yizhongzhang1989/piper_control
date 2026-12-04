@@ -85,6 +85,7 @@ public:
     fb.pose = Vec6{{0.2, 0.0, 0.2, 0.0, 0.0, 0.0}};
     fb.has_velocity_torque = true;
     fb.velocity = velocity_;
+    fb.motor_age = motor_ages_;
     return fb;
   }
 
@@ -183,6 +184,7 @@ public:
   std::array<double, 7> pos_{};
   Vec6 pose_{{0.2, 0.0, 0.2, 0.0, 0.0, 0.0}};
   Vec6 velocity_{};
+  Vec6 motor_ages_{{-1., -1., -1., -1., -1., -1.}};
   std::array<double, 11> ages_{};
   bool fail_joint_entry_{false};
   std::array<bool, 7> enabled_{{false, false, false, false, false, false, false}};
@@ -194,6 +196,70 @@ public:
   uint64_t updates_{1};
   std::vector<std::string> calls;
 };
+
+TEST(PiperXDriverCppTest, StartupComputationMatchesProductionCompensationWithoutAnyWrite) {
+  MockArm passive, ordinary;
+  passive.enabled_.fill(true); ordinary.enabled_.fill(true);
+  passive.motor_ages_.fill(0.); ordinary.motor_ages_.fill(0.);
+  passive.status_ = ordinary.status_ = ArmStatusFields{2, 0, 6, 2, 0, 0, 0};
+  double now = 1.;
+  const Vec6 kp{{17., 16., 15., 4., 3., 3.}}, kd{{6., 6., 3., .6, .4, .1}};
+  Controller preview(passive, [&] { return now; }, std::nullopt, 1., std::nullopt,
+    0., std::nullopt, .05, .02, 5., 0., .08, 3., 0., kp, kd);
+  Controller standard(ordinary, [&] { return now; }, std::nullopt, 1., std::nullopt,
+    0., std::nullopt, .05, .02, 5., 0., .08, 3., 0., kp, kd);
+  standard.position_hold_on_timeout = true;
+  standard.start_mit();
+  const auto candidate = preview.prepare_startup_hold();
+  EXPECT_TRUE(passive.calls.empty());
+  EXPECT_FALSE(preview.mit_target);
+  ASSERT_TRUE(ordinary.mit_out_);
+  EXPECT_TRUE(detail::same_mit_frames(encode_mit_command(candidate), encode_mit_command(*ordinary.mit_out_)));
+  EXPECT_GT(std::abs(candidate.gravity_offset[1]), .001);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_NEAR(candidate.position[i] - candidate.gravity_offset[i], passive.pos_[i], 1e-12);
+  }
+  ControllerReconfigureArgs update; update.gravity_scale = 0.;
+  EXPECT_THROW(preview.reconfigure(update), std::runtime_error);
+  EXPECT_THROW(preview.prepare_startup_hold(), std::runtime_error);
+  EXPECT_THROW(preview.initialize_verified_startup_hold(), std::runtime_error);
+  EXPECT_TRUE(passive.calls.empty());
+  passive.status_.ctrl_mode = 1; passive.status_.mode_feedback = 6;
+  passive.mit_out_ = candidate; // Native transaction already verified this output.
+  preview.initialize_verified_startup_hold();
+  EXPECT_TRUE(passive.calls.empty());
+  now += .005;
+  preview.watchdog(false);
+  ASSERT_EQ(passive.calls, std::vector<std::string>{"retain_mit"});
+  now += .005;
+  preview.watchdog(false);
+  ASSERT_EQ(passive.calls, (std::vector<std::string>{"retain_mit", "mit"}));
+  EXPECT_TRUE(detail::same_mit_frames(encode_mit_command(candidate), encode_mit_command(*passive.mit_out_)));
+  for (size_t i = 0; i < 6; ++i) EXPECT_EQ(preview.mit_target->position[i], passive.pos_[i]);
+  passive.calls.clear(); passive.status_.ctrl_mode = 2;
+  EXPECT_THROW(preview.watchdog(false), std::runtime_error);
+  EXPECT_TRUE(preview.startup_faulted());
+  passive.status_.ctrl_mode = 1;
+  EXPECT_THROW(preview.watchdog(false), std::runtime_error);
+  EXPECT_TRUE(passive.calls.empty()); // No automatic regain, mode switch or retry.
+}
+
+TEST(PiperXDriverCppTest, StartupCalculationRejectsBadMeasurementsWithoutActuation) {
+  for (const std::string fault : {"stale", "moving", "teaching", "disabled"}) {
+    MockArm arm; double now = 1.;
+    arm.enabled_.fill(true); arm.motor_ages_.fill(0.);
+    arm.status_ = ArmStatusFields{2, 0, 6, 2, 0, 0, 0};
+    if (fault == "stale") arm.motor_ages_[0] = .2;
+    if (fault == "moving") arm.velocity_[1] = .1;
+    if (fault == "teaching") arm.status_.teach_status = 4;
+    if (fault == "disabled") arm.enabled_[2] = false;
+    Controller control(arm, [&] { return now; }, std::nullopt, 1., std::nullopt,
+      0., std::nullopt, .05, .02, 5., 0., .08, 3., 0.,
+      Vec6{{17., 16., 15., 4., 3., 3.}}, Vec6{{6., 6., 3., .6, .4, .1}});
+    EXPECT_THROW(control.prepare_startup_hold(), std::exception) << fault;
+    EXPECT_TRUE(arm.calls.empty()) << fault;
+  }
+}
 
 TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
   MockArm arm;

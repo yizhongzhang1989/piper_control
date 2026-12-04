@@ -22,6 +22,19 @@ import uuid
 import yaml
 
 
+def _startup_handoff_problem(control):
+    if 'controlled_startup' not in control:
+        return None  # Existing native drivers have no startup transaction.
+    startup = control['controlled_startup']
+    if (not isinstance(startup, dict) or startup.get('phase') != 'running'
+            or startup.get('transferred') is not True or startup.get('interfaces_ready') is not True
+            or startup.get('cancel_requested') is not False or startup.get('failure') != ''
+            or any(not isinstance(startup.get(key), str) or not startup[key]
+                   for key in ('instance_id', 'configuration_id', 'operation_id'))):
+        return 'controlled startup handoff is incomplete or faulted'
+    return None
+
+
 class HardwareBackend:
     name = "hardware"
 
@@ -160,6 +173,9 @@ class HardwareBackend:
                 return None, "waiting for driver control mode"
             if mode == "observe" or control.get("read_only", False) is not False:
                 return None, "read-only driver cannot supply a control handoff"
+            startup_problem = _startup_handoff_problem(control)
+            if startup_problem:
+                return None, startup_problem
             if not state["enabled"]:
                 # All six motors are explicitly disabled, rather than merely
                 # missing enable-valid feedback. A previous MIT target is stale.
@@ -386,6 +402,13 @@ class HardwareBackend:
             connected = self._positions is not None and age < 0.2 and status_age < 0.2
             command_ready = bool(connected and enabled and self._ready_since is not None
                                  and now - self._ready_since >= .1)
+            if 'controlled_startup' in self._control:
+                problem = _startup_handoff_problem(self._control)
+                if problem or now-self._control_received >= .2:
+                    command_ready = False
+                    errors.append(problem or 'controlled startup state is stale')
+                elif not self._control.get('mit_ready'):
+                    command_ready = False
             grip_ages = list(status.feedback_age) if status is not None else []
             gripper_fresh = len(grip_ages) > 3 and 0 <= grip_ages[3] and grip_ages[3]+status_age < .2
             grip = dict(getattr(self, '_gripper_feedback', None) or {})

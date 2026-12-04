@@ -18,24 +18,27 @@ bool terminal(Phase phase) {
 }
 }
 
-void SocketCanArm::require_startup_locked(const detail::StartupIdentity & identity) const {
+void SocketCanArm::require_startup_locked(const detail::StartupIdentity & identity, bool allow_preparing) const {
   if (access_ != Access::ControlledStartup || startup_stop_) {
     throw std::runtime_error("Explicit live controlled-startup backend required");
   }
   if (!(identity == startup_identity_)) {
     throw std::invalid_argument("Startup identity does not own this transaction");
   }
+  if (startup_preparing_ && !allow_preparing) throw std::runtime_error("Firmware preparation is pending");
 }
 
 ControlledStartupStatus SocketCanArm::controlled_startup_status() const {
   std::lock_guard<std::mutex> lock(startup_mu_);
-  return {startup_.phase(), startup_identity_, startup_firmware_, startup_.failure(),
-    !startup_transferred_.load() && startup_.controlled_hold_confirmed(),
+  const bool fault = startup_control_fault_.load();
+  return {fault ? Phase::Uncertain : startup_.phase(), startup_identity_, startup_firmware_,
+    fault ? "Controlled CAN ownership or receive evidence lost, or transport closed" : startup_.failure(),
+    !fault && !startup_transferred_.load() && startup_.controlled_hold_confirmed(),
     startup_transferred_.load(), startup_.action_count(), startup_output_};
 }
 
 void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & identity) {
-  std::lock_guard<std::mutex> lock(startup_mu_);
+  std::unique_lock<std::mutex> lock(startup_mu_);
   if (access_ != Access::ControlledStartup || startup_stop_ || startup_attempted_) {
     throw std::runtime_error("Preparation requires a new inactive controlled-startup backend");
   }
@@ -43,8 +46,10 @@ void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & id
     throw std::invalid_argument("Explicit startup operation, owner and configuration required");
   }
   startup_attempted_ = true;
+  startup_preparing_ = true;
   startup_identity_ = identity;
   try {
+    std::string firmware;
     {
       std::unique_lock<std::mutex> receive(rx_mu_);
       if (!tx_confirmation_supported_) throw std::runtime_error("Startup requires driver-level transmit echo");
@@ -59,6 +64,9 @@ void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & id
       // Leader/Follower, enable, teaching, reset, mode or effector commands.
       detail::send_can_batch(sock_, &request, 1, true,
         [this](const RawCanFrame *, size_t count) { tx_frames_.fetch_add(count); });
+      // Status and cancellation must remain responsive during this read-only
+      // firmware wait. No other startup action is allowed while preparing.
+      lock.unlock();
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       if (!rx_cv_.wait_until(receive, deadline, [this] {
             return fw_buf_.size() == 88 || startup_rx_fault_ || stop_rx_.load();
@@ -66,13 +74,21 @@ void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & id
           fw_buf_[0] != 'H' || fw_buf_[1] != '-' || fw_buf_[2] != 'V') {
         throw std::runtime_error("Complete fresh firmware identity was not received");
       }
-      startup_firmware_ = std::string(fw_buf_.begin() + 60, fw_buf_.begin() + 68);
+      firmware = std::string(fw_buf_.begin() + 60, fw_buf_.begin() + 68);
     }
+    lock.lock(); // RX is released first: preserve startup -> RX lock order.
+    startup_preparing_ = false;
+    if (startup_stop_) throw std::runtime_error("Startup transport closed during preparation");
+    startup_firmware_ = std::move(firmware);
     const auto sample = snapshot();
     startup_.prepare(identity, startup_firmware_, sample, monotonic_time(), true);
     startup_events_locked();
+    if (startup_cancel_pending_) startup_.cancel(identity);
+    if (startup_cancel_pending_ && startup_.phase() == Phase::Cancelled) return;
     if (terminal(startup_.phase())) throw std::runtime_error(startup_.failure());
   } catch (const std::exception & error) {
+    if (!lock.owns_lock()) lock.lock();
+    startup_preparing_ = false;
     startup_.abort(error.what());
     throw;
   }
@@ -103,6 +119,16 @@ void SocketCanArm::startup_send_locked(const detail::StartupAction & action) {
   }
   startup_events_.clear();
   if (terminal(startup_.phase())) throw std::runtime_error(startup_.failure());
+  // Sample wall time BEFORE monotonic time, immediately before this batch.
+  // A fixed epoch subtraction can put a fast first echo nanoseconds before
+  // issue because of clock sampling/rounding. The ordered pair instead maps
+  // echoes conservatively late, while raw wall time still rejects old frames.
+  startup_tx_wall_start_ = realtime();
+  startup_tx_mono_start_ = monotonic_time();
+  if (startup_tx_mono_start_ < action.issued_at || startup_tx_mono_start_ - action.issued_at > .005) {
+    startup_.abort("Startup action missed its transmit deadline; no send or retry");
+    throw std::runtime_error(startup_.failure());
+  }
   // RX cannot enqueue the own-socket echo before the exact partial/full
   // acceptance result has been registered. No other sender is allowed yet.
   try {
@@ -162,7 +188,8 @@ void SocketCanArm::activate_controlled_startup(const detail::StartupIdentity & i
 
 void SocketCanArm::cancel_controlled_startup(const detail::StartupIdentity & identity) {
   std::lock_guard<std::mutex> lock(startup_mu_);
-  require_startup_locked(identity);
+  require_startup_locked(identity, true);
+  if (startup_preparing_) { startup_cancel_pending_ = true; return; }
   if (startup_transferred_.load()) throw std::runtime_error("Control transferred; use the current controller stop");
   startup_events_locked();
   if (terminal(startup_.phase())) return;
@@ -203,7 +230,8 @@ void SocketCanArm::transfer_controlled_startup(const detail::StartupIdentity & i
   cached_mit_mode_ = 0xAD;
   current_mode_ = "mit";
   powered_.store(true);
-  startup_watch_ = false;
+  // Keep checking foreign commands and RX integrity after ordinary control
+  // starts; own echoes then go directly to the normal TX confirmation tracker.
   startup_transferred_.store(true);
 }
 

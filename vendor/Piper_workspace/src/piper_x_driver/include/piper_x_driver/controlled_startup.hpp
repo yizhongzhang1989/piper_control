@@ -12,7 +12,7 @@ namespace piper_x_driver::detail {
 // Deterministic transaction core only. It opens no sockets, calls no services,
 // and cannot certify the provenance of evidence supplied by its native adapter.
 // That adapter must enforce exclusive ownership, kernel receive/echo identity,
-// monotonic time and the exact configuration digest before every call.
+// monotonic time and the immutable configuration revision before every call.
 struct StartupIdentity {
   std::string operation;
   std::string owner;
@@ -74,6 +74,7 @@ private:
   Phase phase_{Phase::Inactive};
   StartupIdentity identity_;
   std::string failure_;
+  std::string ignored_echo_;
   Vec6 origin_{};
   double started_{0}, last_observed_{0}, prepared_at_{0}, holding_since_{0}, issued_at_{0};
   uint64_t serial_{0};

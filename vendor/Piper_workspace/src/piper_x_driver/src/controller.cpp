@@ -234,6 +234,9 @@ void Controller::clear_power_state() {
 }
 
 void Controller::reconfigure(const ControllerReconfigureArgs & args) {
+  if ((startup_nominal_ && !startup_initialized_) || startup_control_fault_) {
+    throw std::runtime_error("Startup configuration is frozen or requires explicit recovery");
+  }
   const auto validate = [](
     const std::optional<double> & value, const char * name, double upper, bool positive = false)
   {
@@ -348,6 +351,60 @@ void Controller::start_mit() {
   arm_.mode("mit");
   mode = "mit";
   hold_reason.clear();
+}
+
+MitTarget Controller::prepare_startup_hold() {
+  if ((mode != "standby" && mode != "inactive") || startup_nominal_ || mit_target || cartesian_mit_target) {
+    throw std::runtime_error("Startup computation requires a new inactive controller");
+  }
+  const auto sample = healthy();
+  if (!sample.has_velocity_torque || !fresh(sample.age, .2) || !fresh(sample.motor_age, .05) ||
+      sample.age[4] > .025 || sample.status->arm_status != 0 ||
+      (sample.status->teach_status != 0 && sample.status->teach_status != 2 && sample.status->teach_status != 6) ||
+      (sample.status->ctrl_mode != 0 && sample.status->ctrl_mode != 2)) {
+    throw std::runtime_error("Startup computation requires fresh no-writer feedback");
+  }
+  for (size_t i = 0; i < 6; ++i) {
+    if (!std::isfinite(sample.velocity[i]) || std::abs(sample.velocity[i]) > .005) {
+      throw std::runtime_error("Startup computation requires stationary motor feedback");
+    }
+  }
+  auto nominal = gravity_command(sample);
+  gravity_scale_applied = gravity_scale;
+  friction_scale_applied = friction_scale;
+  adaptive_stiffness_scale_applied = (offset_ramp_s > 0) ? 0. : adaptive_stiffness_scale_val;
+  gravity_updated = clock_();
+  reset_dynamics_state(false);
+  const auto output = send_mit(nominal, sample, false, false);
+  detail::require_static_mit_output(output);
+  startup_nominal_ = nominal;
+  startup_output_ = output;
+  strict_startup_ownership_ = true;
+  return output;
+}
+
+void Controller::initialize_verified_startup_hold() {
+  if (!startup_nominal_ || !startup_output_ || startup_initialized_) {
+    throw std::runtime_error("Startup initialization requires one computed candidate");
+  }
+  const auto sample = healthy();
+  detail::require_static_mit_feedback(sample);
+  for (size_t i = 0; i < 6; ++i) {
+    if (std::abs((*sample.position)[i] - startup_nominal_->position[i]) > .002) {
+      throw std::runtime_error("Startup moved outside its verified hold interval");
+    }
+  }
+  mit_target = *startup_nominal_;
+  cartesian_mit_target.reset();
+  mit_received = clock_();
+  mit_started = *mit_received;
+  gravity_updated = *mit_received;
+  position_hold_on_timeout = true;
+  mode = "mit";
+  mit_ready = true;
+  startup_initialized_ = startup_first_send_ = true;
+  hold_reason.clear();
+  comp_rate.clear(); mit_tx_rate.clear(); cmd_tx_rate.clear();
 }
 
 void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
@@ -977,8 +1034,8 @@ void Controller::update_wrench_estimate(
     external_torque, q_meas, gravity_model.has_value() ? &(*gravity_model) : nullptr);
 }
 
-void Controller::send_mit(
-  const MitTarget & command, const Feedback & sample, bool compute_wrench)
+MitTarget Controller::send_mit(
+  const MitTarget & command, const Feedback & sample, bool compute_wrench, bool transmit)
 {
   std::optional<double> eff_mass;
   std::optional<Vec3> eff_com;
@@ -1090,10 +1147,12 @@ void Controller::send_mit(
     out.position[i] = q + offset;
     out.torque[i] = command.torque[i] + residual + f;
   }
-  arm_.mit(out);
-  comp_rate.mark(now);
-  mit_tx_rate.mark(now);
-  cmd_tx_rate.mark(now);
+  if (transmit) {
+    arm_.mit(out);
+    comp_rate.mark(now);
+    mit_tx_rate.mark(now);
+    cmd_tx_rate.mark(now);
+  }
   last_mit_command_ = command;
   gravity = g_vec;
   friction = f_vec;
@@ -1123,6 +1182,7 @@ void Controller::send_mit(
       raw_gravity, g_vec, raw_friction, f_vec);
   }
 
+  if (!transmit) return out;
   const bool external_grip_active =
     gripper_received_.has_value() && (0.0 <= now - *gripper_received_) &&
     (now - *gripper_received_ <= 0.2);
@@ -1135,6 +1195,7 @@ void Controller::send_mit(
       gripper_assist_active_ = false;
     }
   }
+  return out;
 }
 
 void Controller::apply_gripper(
@@ -1174,6 +1235,7 @@ void Controller::gripper(double width, double effort) {
 }
 
 Feedback Controller::watchdog(bool compute_wrench) {
+  if (startup_control_fault_) throw std::runtime_error("Controlled startup fault latched; explicit recovery required");
   if (mode == "joint_stream") {
     try {
       const Feedback sample = healthy();
@@ -1217,6 +1279,17 @@ Feedback Controller::watchdog(bool compute_wrench) {
       const bool was_ready = mit_ready;
       const bool ready = mit_feedback_ready(*sample);
       mit_ready = ready;
+      if (strict_startup_ownership_ &&
+          (!ready || !sample->has_velocity_torque || !fresh(sample->motor_age, .05) ||
+           !fresh(sample->age, .2) || sample->age[4] > .025)) {
+        throw std::runtime_error("Controlled startup lost fresh MIT ownership; no automatic mode reclaim");
+      }
+      if (startup_first_send_) {
+        arm_.retain_mit();
+        startup_first_send_ = false;
+        mit_tx_rate.mark(now); cmd_tx_rate.mark(now);
+        return *sample;
+      }
       MitTarget command;
       const bool fresh_rx = mit_received.has_value() && (now - *mit_received <= 0.2);
       if (fresh_rx && cartesian_mit_target.has_value()) {
@@ -1262,6 +1335,10 @@ Feedback Controller::watchdog(bool compute_wrench) {
     } catch (const std::exception & error) {
       mit_ready = false;
       hold_reason = error.what();
+      if (strict_startup_ownership_) {
+        startup_control_fault_ = true;
+        throw std::runtime_error(std::string(error.what()) + "; controlled output unconfirmed; no mode or retry sent");
+      }
       try {
         arm_.retain_mit();
         const double now_ret = clock_();

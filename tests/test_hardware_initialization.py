@@ -215,3 +215,34 @@ def test_read_only_feedback_cannot_initialize_command_ownership(startup, problem
     assert not startup.commands and not startup.services and not startup.guardians
     assert startup.instances[-1].initial_target is None
     assert startup.instances[-1]._closed
+
+
+@pytest.mark.parametrize('state', [None, {}, {'phase': 'prepared'}, {'phase': 'uncertain'},
+    {'phase': 'running', 'transferred': True, 'interfaces_ready': False},
+    {'phase': 'running', 'transferred': 'true', 'interfaces_ready': True}])
+@pytest.mark.parametrize('disabled', [False, True])
+def test_uncommitted_startup_never_reaches_configure_enable_or_publisher(startup, state, disabled):
+    startup.Backend.native_gains = {'controlled_startup': state}
+    startup.Backend.disabled = disabled
+    with pytest.raises(TimeoutError, match='controlled startup handoff'):
+        startup.Backend(startup.workspace, timeout=.3, launch_driver=True, friction_scale=0.)
+    assert not startup.commands and not startup.services and not startup.guardians
+    assert not startup.instances[-1].read()['command_ready']
+
+
+def test_committed_startup_retains_target_and_later_native_failure_blocks_readiness(startup):
+    transaction = dict(phase='running', transferred=True, interfaces_ready=True, cancel_requested=False,
+                       failure='', instance_id='driver-instance', configuration_id='config-revision',
+                       operation_id='startup-operation')
+    startup.Backend.native_gains = {'controlled_startup': transaction}
+    backend = startup.Backend(startup.workspace, timeout=.3, friction_scale=0.)
+    try:
+        assert backend.initial_target == startup.nominal
+        assert backend.read()['command_ready']
+        transaction.update(phase='uncertain', failure='foreign CAN writer')
+        backend.tick()
+        state = backend.read()
+        assert not state['command_ready']
+        assert 'controlled startup handoff' in state['errors'][0]
+    finally:
+        backend.close()

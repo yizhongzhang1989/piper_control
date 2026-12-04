@@ -101,6 +101,7 @@ public:
   }
   uint64_t can_tx_frames() const override { return tx_frames_.load(std::memory_order_relaxed); }
   bool read_only() const noexcept { return access_ == Access::Observe; }
+  bool is_controlled_startup() const noexcept { return access_ == Access::ControlledStartup; }
   Adoption adoption() const noexcept { return adoption_.load(); }
   detail::MitHoldObservation observed_mit() const;
   MitStagingStatus staging_status();
@@ -162,7 +163,7 @@ private:
   void set_motion_mode_code(const std::string & motion_mode);
   void write_mode_impl(const std::string & name);
   void disconnect_internal() noexcept;
-  void require_startup_locked(const detail::StartupIdentity & identity) const;
+  void require_startup_locked(const detail::StartupIdentity & identity, bool allow_preparing = false) const;
   void startup_loop();
   void startup_events_locked();
   void startup_send_locked(const detail::StartupAction & action);
@@ -174,15 +175,18 @@ private:
   std::thread startup_thread_;
   bool startup_stop_{false};
   bool startup_attempted_{false};
+  bool startup_preparing_{false}, startup_cancel_pending_{false};
   detail::ControlledStartup startup_;
   detail::StartupIdentity startup_identity_;
   std::string startup_firmware_;
   std::optional<MitTarget> startup_output_;
   std::atomic<bool> startup_transferred_{false};
+  std::atomic<bool> startup_control_fault_{false};
   struct StartupRxEvent { RawCanFrame frame; bool own; double monotonic_stamp; };
   std::deque<StartupRxEvent> startup_events_;  // rx_mu_
   bool startup_watch_{false}, startup_rx_fault_{false};  // rx_mu_
-  double startup_clock_offset_{0};  // rx_mu_, fixed realtime-to-monotonic mapping
+  double startup_clock_offset_{0};  // rx_mu_, fixed epoch estimate for clock-step detection
+  double startup_tx_wall_start_{0}, startup_tx_mono_start_{0};  // rx_mu_, current batch anchor
   double startup_firmware_after_{0};  // rx_mu_, kernel realtime timestamp
   uint32_t rx_dropped_{0};  // rx_mu_, kernel cumulative receive overflows
 

@@ -1,20 +1,20 @@
 # Explicit controlled startup
 
-Status: deterministic transaction core and opt-in native SocketCAN transport implemented.
-ROS lifecycle services, production-controller initialization and hardware validation remain
-unfinished. This is not a hardware startup procedure. Existing `observe` and `prepare` retain
-their contracts; ordinary `mit` startup is not this lifecycle.
+Status: deterministic transaction core, opt-in native SocketCAN transport, ROS lifecycle service
+and production-controller handover implemented. Active hardware validation remains unfinished.
+Existing `observe` and `prepare` retain their contracts; ordinary `mit` startup is not this lifecycle.
 
 ## Native implementation
 
 `SocketCanArm::Access::ControlledStartup` constructs a passive backend. Explicit preparation
 reserves a transaction identity (operation, supervisor and configuration), queries firmware once,
 and observes enabled stationary feedback for 0.5 seconds. The proposal expires after one second.
-The caller then freezes the computed first output and explicitly activates it. The current first
-output requires measured joint positions, zero target velocity and no gravity position offset;
-this intentionally does not yet initialize the ordinary controller's gravity-offset formulation.
-Model/gain provenance must be supplied by the future controller integration, not inferred from
-arbitrary strings passed to the C++ API.
+The caller then freezes the computed first output and explicitly activates it. The first nominal
+position must equal measured joints and target velocity must be zero. `Controller::prepare_startup_hold`
+uses the existing production gravity/friction calculation without transmitting, including bounded
+gravity position offsets. Handover preserves the nominal target and first encoded output; it does
+not replace the nominal target with the compensated actuator position. Model validity still needs
+physical verification for the installed tool; a computed proposal does not establish that validity.
 
 The transaction sends standby, waits for its own kernel echo and a newer standby status, sends
 all six fixed MIT seed frames, waits for all six echoes, selects CAN MIT, then waits for its echo
@@ -35,13 +35,46 @@ Native `Control` and `ControlledStartup` instances reserve the CAN interface usi
 abstract socket, scoped to the network namespace. Other native observers remain passive and can
 coexist. This reservation only excludes participating writers: command monitoring independently
 rejects foreign actuator frames. RX processing uses kernel timestamps, own-socket echo identity,
-receive overflow checks and a bounded event queue. Sending and acceptance registration share the
+receive overflow checks and a bounded event queue. Each transmitted batch samples wall time before
+monotonic time: raw kernel wall timestamps reject earlier frames, and the ordered pair maps current
+echoes conservatively late for deadline checks. The fixed epoch estimate only checks clock steps;
+its rounding error cannot turn a current first echo into an earlier frame. Sending and acceptance registration share the
 RX mutex so an early echo cannot confirm an unrecorded send. Lock order is startup → TX → RX;
 the receive thread never acquires the startup lock. Missing timestamps, queue loss, clock jumps,
 partial transmission, stale/moving feedback and competing writers latch failure without retries.
 
-The native APIs are deliberately absent from ROS services and Python bindings until controller
-initialization, configuration ownership, cancellation and shutdown have end-to-end coverage.
+After transfer, foreign actuator commands, invalid receive evidence, stale motor feedback or lost
+MIT mode latch a fault. The controlled path cannot automatically reclaim mode or resume after
+feedback returns. Close never sends drag, reset or disable, including after transfer; stopping the
+process does not establish a continuing hold. Legacy startup behavior is unchanged.
+
+## Explicit ROS lifecycle
+
+Select `startup_mode:=controlled` and an immutable `startup_owner_token` of 32–128 characters.
+Construction publishes `startup/control_state` and exposes `startup/transaction` using
+`piper_x_interfaces/srv/ControlledStartup`; it sends no CAN frames and creates no ordinary command
+interfaces. The owner token is not included in status. It is cooperative ownership within the ROS
+deployment, not an authentication boundary against participants with ROS parameter access.
+
+Read `status`, then send `prepare`, `freeze`, `activate`, and `commit` with the reported instance
+and configuration IDs, the configured owner token and one operation ID. The configuration ID is an
+immutable in-memory revision, not a file digest. Runtime model/parameter changes are rejected until
+transfer. Firmware preparation runs asynchronously, so status and cancellation remain responsive.
+Repeated requests resolve the existing operation and do not replay firmware queries or mode writes.
+An accepted response means the request was accepted; poll the phase for its actual outcome.
+
+Commit requires `ready` and retirement of the previous public `control_state` publisher. Native
+holding continues while the production controller and ordinary ROS interfaces are initialized.
+The first normal watchdog tick retains the exact frozen bytes; subsequent ticks use the existing
+controller calculation. Public control state is withheld until transfer. `running` identifies the
+completed handover, not robot movement. The Python hardware backend rejects pending, faulted or
+stale lifecycle state before configuration, enable or target publication.
+
+`cancel` before activation sends no actuator commands. After confirmed holding it retains the
+same output and never creates ordinary control interfaces. After transfer it rejects startup
+cancellation: the current controller's stop transaction owns stopping. Loss of the requesting
+client does not terminate the native hold or interrupt an accepted commit. A three-second commit
+deadline cancels advancement and retains the same hold only while its evidence remains valid.
 
 The transport regression executable refuses the parent network namespace and requires a private
 `testcan0`. To run the four native suites after building the driver, source the ROS/driver overlay
@@ -65,13 +98,24 @@ Run the timing-sensitive suites after compilation has finished. A missed deadlin
 failure; tests never widen the activation limits to accommodate machine load. The virtual ECHO
 override exists only in the isolated test executable, never as an installed runtime option.
 
-Current validation: 16 transaction tests, 13 transport tests, 32 native driver tests and 15 existing
-adoption tests pass in the private namespace. An external clean build/install, with the declared
-`piper_description` dependency, also passes the 16 core and 13 transport tests linked against the
-installed library. One transport run concurrent with compilation hit its acknowledgement deadline
-and correctly latched failure; the failure is retained, and limits were not relaxed.
-The Python regression suite, run from this repository with the external native installation,
-passes 634 tests with 7 conditional skips; skipped cases are not claimed as validated.
+The transport suite includes actual ROS clients and `DriverNode` in the private network namespace:
+passive startup, cancellation during a withheld firmware response, cancellation of a confirmed
+hold, and commit after the caller exits. Firmware and physical ECHO are explicit test fixtures.
+The production controller tests compare prepared output against the existing startup calculation,
+verify exact initial retention, and verify a latched mode-loss fault. Timing failures are retained
+as failures; acknowledgement limits are not relaxed to make tests pass.
+
+The initial regression passed 17 core, 18 ROS/transport, 34 controller and 15 existing adoption
+tests, but repeated and installed tests exposed intermittent five-of-six echo timeouts. Additional
+diagnostics identified a received first-axis echo mapped 0.032 microseconds before its issue time
+by fixed epoch conversion. The per-batch clock pair corrects that causality error without widening
+the 5 ms send, 30 ms acknowledgement or feedback limits. A regression injects 200 microseconds of
+fixed-epoch sampling error. Timeout evidence includes phase, elapsed time, echo count and any
+ignored earlier echo. Virtual CAN still does not establish physical timing fitness.
+
+After the clock correction, all 85 native tests pass (17 core, 19 ROS/transport, 34 controller,
+15 adoption). A source-matched external installation passes all 36 installed core/transport tests.
+The Python regression passes 647 tests with 7 conditional skips; those skips are not passes.
 
 A separate physical passive check used the installed backend: construction, five seconds of
 observation (986 samples / 982 receive updates), and close transmitted zero frames. An independent
@@ -79,6 +123,14 @@ CAN listener over a covering 15-second interval received 3000 status frames, no 
 query frames, and no reported receive overflow. Firmware remained at ctrl_mode=2, mode_feedback=6,
 teach_status=2. This check never called prepare, activate or commit and does not validate active
 holding, stop behavior or a geometric/calibration result.
+
+The installed ROS lifecycle also completed physical preparation, freeze and pre-activation cancel:
+one firmware query, 269 independently observed status frames, zero actuator frames and no receive
+overflow, followed by clean exit. The frozen production output retained measured nominal joints
+and reported its gravity offsets separately. This check used the current arm configuration and
+S-V1.9-1 firmware; it did not activate or commit and does not validate the installed tool model.
+The first attempt exited before opening CAN because `PIPER_CONFIG_DIR` was missing; that failed
+attempt is retained separately. The environment variable is required even with `config_file` set.
 
 ## Required behavior
 
@@ -98,7 +150,7 @@ Disabled activation is a separate explicit operation and cannot silently run as 
 | --- | --- | --- |
 | Inactive | Receive feedback only; no ordinary command subscribers | Immutable lifecycle declaration, zero actuator transmissions |
 | Preparing | One explicit firmware identity query; no actuator commands | Supported complete identity response; fresh joint/motor/status feedback; all six enable flags; no errors, active teaching or replay; stationary observation window; no competing actuator writer |
-| Prepared | Freeze input/configuration digests and limited initial target proposal | Current measured joints, velocity/position limits, model and gains; finite expiry; a proposal is not a transmitted or accepted target |
+| Prepared | Freeze immutable configuration revision and limited initial target proposal | Current measured joints, velocity/position limits, model and gains; finite expiry; a proposal is not a transmitted or accepted target |
 | Selecting control | Explicit activation transaction; ordered standby/CAN transition only | Actual firmware acknowledgements; continuously checked feedback, writer exclusion and displacement bounds; no automatic enable, reset or gripper command |
 | Holding candidate | Seed a stationary bounded MIT target from current verified measurements; retain its identity | All six own-socket transmit confirmations, firmware MIT acknowledgement, bounded independent motor velocity and displacement observations |
 | Committed | Explicit commit after the hold verification interval | Public interfaces created while the already verified hold continues without an interface-creation gap |
@@ -136,8 +188,8 @@ when the request client exits; lifecycle shutdown and controller supervision req
   the actual workspace, motors, firmware and cameras. Software tests do not establish hardware
   stability, timing, support torque, collision clearance or readiness for calibration motion.
 
-Remaining work includes the ROS transaction endpoint and production-controller handover, plus real
-firmware evidence for the seed/mode sequence, cancellation between those steps and behavior after
-partial transmission. The implemented failure state is uncertain; a partial batch never establishes
-a confirmed stop. Private virtual CAN simulates firmware and ECHO, and cannot resolve those physical
-questions.
+Remaining work includes real firmware evidence for the seed/mode sequence, cancellation between
+those steps and behavior after partial transmission. A startup fault is latched; recovery from an
+uncertain already-selected CAN mode is not implemented by starting a new no-writer transaction.
+The implemented failure state is uncertain; a partial batch never establishes a confirmed stop.
+Private virtual CAN simulates firmware and ECHO, and cannot resolve those physical questions.
