@@ -87,6 +87,34 @@ def test_disabled_attenuation_preserves_legacy_freshness_and_force_limits():
     assert max(map(abs, ff.evaluate(MOTOR, [.002]*6, raw.read(), Receiver.value, raw.kp, raw.kd))) <= .001
 
 
+def test_zero_reference_keeps_legacy_hold_and_velocity_uses_its_own_timestamps(tmp_path):
+    ff = make_feedforward({'friction_velocity_margin': [0., 0., .005, 0., 0., 0.]})
+    raw, receiver = Raw(), Receiver()
+    b = TrackingBackend(raw, {}, receiver=receiver, feedforward=ff, state_path=tmp_path/'coordinates.json')
+    try:
+        receiver.value = replace(Receiver.value, age=.08, motor_age=(.08,)*6)
+        held = b._actuator[:]
+        b.command(b._nominal)
+        assert b._actuator == held
+        assert raw.sent[-1][1] == raw.sent[-1][2] == (0.,)*6
+        # A nonselected moving axis does not consume velocity attenuation data.
+        ff.evaluate(MOTOR, [.002, 0., 0., 0., 0., 0.], raw.read(), receiver.value, raw.kp, raw.kd)
+        desired = [0., 0., .002, 0., 0., 0.]
+        with pytest.raises(RuntimeError, match='30 ms'):
+            b.command(b._nominal, desired)
+        receiver.value = replace(receiver.value, motor_age=(.005,)*6)
+        b.command(b._nominal, desired)
+        assert raw.sent[-1][1] == tuple(desired)
+        # Independently fresh velocity never excuses stale positions.
+        receiver.value = replace(receiver.value, age=.101)
+        before = len(raw.sent)
+        with pytest.raises(RuntimeError, match='[Ff]resh'):
+            b.command(b._nominal)
+        assert len(raw.sent) == before
+    finally:
+        b.close()
+
+
 @pytest.mark.parametrize('direction', [-1., 1.])
 def test_simulation_uses_measured_velocity_and_preserves_physical_model(direction):
     config = Path('vendor/Piper_workspace/config/arms/arm_2.yaml')

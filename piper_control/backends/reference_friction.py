@@ -39,6 +39,20 @@ def attenuate_reference_friction(torques, desired, measured, margins):
     return [torque*gain for torque, gain in zip(torques, gains)], gains
 
 
+def validate_velocity_feedback(sample, desired, margins):
+    """Keep legacy position freshness; tighten velocity age only when used.
+
+    A zero reference produces no friction effort and must keep the original
+    hold path. Hardware provides per-motor kernel timestamps. Legacy samples
+    without separate timestamps use their conservative aggregate age.
+    """
+    sample.validate()
+    if any(margin and abs(velocity) > 1e-6 for margin, velocity in zip(margins, desired)):
+        ages = sample.motor_age or (sample.age,)
+        if any(age > .03 for age in ages):
+            raise RuntimeError('Fresh motor velocity feedback within 30 ms is required')
+
+
 def reference_friction(model, positions, desired, epsilons, **common):
     """Override only the stiction velocity scale, never the physical velocity.
 

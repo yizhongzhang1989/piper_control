@@ -19,7 +19,7 @@ from .motor_feedback import CoordinateMapper, MotorFeedbackReceiver, MotorPhaseE
 from .position_integral import PositionIntegral
 from .settling_brake import SettlingBrake
 from .reference_friction import (attenuate_reference_friction, reference_friction,
-                                 velocity_epsilons, velocity_margins)
+                                 validate_velocity_feedback, velocity_epsilons, velocity_margins)
 
 
 class ReferenceFeedforward:
@@ -83,7 +83,7 @@ class ReferenceFeedforward:
 
     def evaluate(self, target, velocity, state, sample, kp, kd, dt=.005, reference=None):
         target, velocity, kp, kd = map(_six, (target, velocity, kp, kd))
-        sample.validate(timeout=.03 if any(self.friction_velocity_margin) else .1)
+        validate_velocity_feedback(sample, velocity, self.friction_velocity_margin)
         phase = self.phase.update(sample, dt) if self.phase else None
         desired = [v if abs(v) > 1e-6 else 0. for v in velocity]
         gravity = _six(state["extra"]["driver"]["gravity_torque"])
@@ -608,7 +608,7 @@ class TrackingBackend:
             self.raw.command(self._actuator, [0.]*6, torque=[0.]*6)
             return
         sample = self.receiver.sample()
-        sample.validate(timeout=.03 if any(getattr(self.feedforward, 'friction_velocity_margin', ())) else .1)
+        validate_velocity_feedback(sample, dq, getattr(self.feedforward, 'friction_velocity_margin', ()))
         if self._reconstruction:
             sample = self._reconstruction.correct(sample, self.mapper.offset)
         state = self.raw.read()
