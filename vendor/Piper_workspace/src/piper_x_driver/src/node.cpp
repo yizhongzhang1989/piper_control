@@ -64,6 +64,15 @@ DriverNode::DriverNode(
   rcl_interfaces::msg::ParameterDescriptor hold_descriptor;
   hold_descriptor.read_only = true;
   this->declare_parameter<bool>("position_hold_on_timeout", false, hold_descriptor);
+  this->declare_parameter<std::string>("startup_mode", "mit", hold_descriptor);
+  const auto startup_mode = this->get_parameter("startup_mode").as_string();
+  if (startup_mode != "mit" && startup_mode != "observe" && startup_mode != "prepare") {
+    throw std::invalid_argument("startup_mode must be mit, observe or prepare");
+  }
+  read_only_ = startup_mode == "observe";
+  prepared_startup_ = startup_mode == "prepare";
+  this->declare_parameter<int>("handoff_writer_pidfd", -1, hold_descriptor);
+  handoff_writer_pidfd_ = static_cast<int>(this->get_parameter("handoff_writer_pidfd").as_int());
   wrench_estimation_param_ = this->get_parameter("wrench_estimation_enabled").as_bool();
 
   rate_hz_ = bounded(this->get_parameter("rate_hz").as_double(), "rate_hz", 10.0, 1000.0);
@@ -111,7 +120,15 @@ DriverNode::DriverNode(
   if (custom_arm) {
     arm_ = std::move(custom_arm);
   } else {
-    arm_ = std::make_unique<SocketCanArm>(arm_config_.can_port);
+    arm_ = std::make_unique<SocketCanArm>(arm_config_.can_port,
+      read_only_ ? SocketCanArm::Access::Observe :
+        (prepared_startup_ ? SocketCanArm::Access::Prepared : SocketCanArm::Access::Control));
+  }
+  if (prepared_startup_) {
+    prepared_socket_ = dynamic_cast<SocketCanArm *>(arm_.get());
+    if (!prepared_socket_ || prepared_socket_->adoption() != SocketCanArm::Adoption::Prepared) {
+      throw std::invalid_argument("Prepared startup requires the guarded prepared CAN backend");
+    }
   }
 
   std::optional<ArmGravityModel> gm;
@@ -144,11 +161,7 @@ DriverNode::DriverNode(
   param_cb_handle_ = this->add_on_set_parameters_callback(
     std::bind(&DriverNode::on_parameters_set, this, std::placeholders::_1));
 
-  joints_pub_ = this->create_publisher<sensor_msgs::msg::JointState>("joint_states_feedback", 10);
-  status_pub_ = this->create_publisher<piper_x_interfaces::msg::ArmStatus>("arm_status", 10);
-  pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("end_pose_stamped", 10);
-  wrench_pub_ = this->create_publisher<geometry_msgs::msg::WrenchStamped>("end_wrench_stamped", 10);
-  control_pub_ = this->create_publisher<std_msgs::msg::String>("control_state", 10);
+  create_feedback_publishers(prepared_startup_ ? "handoff/" : "");
 
   joint_msg_.name = {"joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "gripper"};
   joint_msg_.position.resize(7, 0.0);
@@ -161,6 +174,151 @@ DriverNode::DriverNode(
   last_can_rx_updates_ = arm_->can_rx_updates();
   wrench_estimation_active_ = wrench_estimation_enabled();
 
+  if (read_only_) {
+    control_->mode = "observe";
+    // No command subscriptions, mutation services or teaching client exist in
+    // this mode. SocketCanArm independently forbids every CAN write/close action.
+    if (create_default_timer) {
+      main_timer_ = this->create_wall_timer(
+        std::chrono::duration<double>(1.0 / telemetry_hz_),
+        std::bind(&DriverNode::publish_step, this));
+    }
+    RCLCPP_INFO(this->get_logger(), "Read-only CAN observation; no enable, mode or target commands");
+    return;
+  }
+
+  if (prepared_startup_) {
+    // Controller history warms from live MIT commands and measured feedback.
+    // SocketCanArm stages the computed output without transmitting it. No
+    // ordinary actuator service/subscription exists until explicit commit.
+    control_->mode = "mit";
+    control_->mit_ready = true;
+    control_->position_hold_on_timeout = true;
+    const auto qos = rclcpp::QoS(rclcpp::KeepLast(5)).best_effort();
+    mit_sub_ = this->create_subscription<piper_x_interfaces::msg::MitCommand>(
+      "command/mit", qos, std::bind(&DriverNode::on_mit_cmd, this, std::placeholders::_1));
+    create_handoff_interfaces();
+    if (create_default_timer) {
+      main_timer_ = this->create_wall_timer(std::chrono::duration<double>(1.0 / telemetry_hz_),
+                                           std::bind(&DriverNode::publish_step, this));
+    }
+    RCLCPP_INFO(get_logger(), "Prepared MIT computation only; no CAN commands before explicit adoption");
+    return;
+  }
+
+  create_control_interfaces();
+
+  try {
+    control_->start_mit();
+  } catch (const std::exception & error) {
+    set_error(error.what());
+  }
+  if (create_default_timer) {
+    main_timer_ = this->create_wall_timer(
+      std::chrono::duration<double>(1.0 / telemetry_hz_),
+      std::bind(&DriverNode::publish_step, this));
+  }
+  RCLCPP_INFO(
+    this->get_logger(),
+    "REAL HARDWARE: started in MIT mode with gravity compensation (inner=%g Hz, telemetry=%g Hz)",
+    rate_hz_, telemetry_hz_);
+}
+
+bool DriverNode::prepared_uncommitted() const {
+  return prepared_startup_ && (!handoff_interfaces_ready_ ||
+    prepared_socket_->adoption() != SocketCanArm::Adoption::Committed);
+}
+
+void DriverNode::finish_handoff_interfaces() {
+  if (!handoff_interfaces_ready_) {
+    // DDS entity creation can block well beyond the control period. The single
+    // executor cannot dispatch new commands here; keep the same confirmed MIT
+    // bytes on this socket until all interfaces are constructed, then join the
+    // temporary worker before returning to ordinary control computation.
+    detail::with_periodic_static_hold([this] {
+      if (prepared_socket_->adoption()!=SocketCanArm::Adoption::Committed) {
+        throw std::runtime_error("Interface activation requires committed MIT ownership");
+      }
+      detail::require_static_mit_feedback(arm_->snapshot());
+      arm_->retain_mit();
+    }, [this] {
+      create_feedback_publishers("");
+      create_control_interfaces();
+    });
+    handoff_interfaces_ready_ = true;
+    last_control_state_pub_ = 0.;
+  }
+  commit_on_writer_exit_ = false;
+}
+
+void DriverNode::advance_prepared_commit() {
+  if (commit_on_writer_exit_ && prepared_socket_->complete_armed_mit_commit()) {
+    finish_handoff_interfaces();
+  }
+}
+
+void DriverNode::create_feedback_publishers(const std::string & prefix) {
+  joints_pub_ = this->create_publisher<sensor_msgs::msg::JointState>(prefix+"joint_states_feedback", 10);
+  status_pub_ = this->create_publisher<piper_x_interfaces::msg::ArmStatus>(prefix+"arm_status", 10);
+  pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>(prefix+"end_pose_stamped", 10);
+  wrench_pub_ = this->create_publisher<geometry_msgs::msg::WrenchStamped>(prefix+"end_wrench_stamped", 10);
+  control_pub_ = this->create_publisher<std_msgs::msg::String>(prefix+"control_state", 10);
+}
+
+void DriverNode::create_handoff_interfaces() {
+  adopt_srv_ = this->create_service<std_srvs::srv::Trigger>("handoff/adopt",
+    [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+           std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+      try {
+        if (this->count_publishers("command/mit") != 1 || !control_->mit_received ||
+            control_->clock()-*control_->mit_received > .025 || !last_error_.empty()) {
+          throw std::runtime_error("Adoption requires one fresh static MIT producer and no preparation error");
+        }
+        const auto staged = prepared_socket_->staging_status();
+        if (!staged.ready || !staged.computed_output) throw std::runtime_error("MIT preparation is not ready");
+        prepared_socket_->adopt_static_mit(*staged.computed_output, handoff_writer_pidfd_);
+        // Prior staged calculations are not physical transmit rate samples.
+        control_->mit_tx_rate.clear();
+        control_->cmd_tx_rate.clear();
+        response->success = true;
+        response->message = "Identical static MIT hold adopted; ordinary control awaits explicit commit";
+      } catch (const std::exception & error) {
+        response->success = false; response->message = error.what();
+      }
+    });
+  arm_commit_srv_ = this->create_service<std_srvs::srv::Trigger>("handoff/arm_commit",
+    [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+           std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+      try {
+        if (this->count_publishers("command/mit") != 1 || !control_->mit_received ||
+            control_->clock()-*control_->mit_received > .025 || !last_error_.empty()) {
+          throw std::runtime_error("Commit authorization requires one fresh MIT producer and no error");
+        }
+        prepared_socket_->arm_mit_commit_on_exit();
+        commit_on_writer_exit_ = true;
+        response->success = true;
+        response->message = "Commit armed; public interfaces will activate only after original writer exit";
+      } catch (const std::exception & error) {
+        response->success = false; response->message = error.what();
+      }
+    });
+  commit_srv_ = this->create_service<std_srvs::srv::Trigger>("handoff/commit",
+    [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+           std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+      try {
+        if (prepared_socket_->adoption() != SocketCanArm::Adoption::Committed) {
+          prepared_socket_->commit_mit_adoption();
+        }
+        finish_handoff_interfaces();
+        response->success = true;
+        response->message = "Original writer exited; adopted controller now owns public interfaces";
+      } catch (const std::exception & error) {
+        response->success = false; response->message = error.what();
+      }
+    });
+}
+
+void DriverNode::create_control_interfaces() {
   enable_srv_ = this->create_service<EnableSrv>(
     "enable_srv",
     [this](
@@ -196,9 +354,11 @@ DriverNode::DriverNode(
   cartesian_sub_ = this->create_subscription<piper_x_interfaces::msg::CartesianCommand>(
     "command/cartesian", 10,
     std::bind(&DriverNode::on_cartesian_cmd, this, std::placeholders::_1));
-  mit_sub_ = this->create_subscription<piper_x_interfaces::msg::MitCommand>(
-    "command/mit", realtime_qos,
-    std::bind(&DriverNode::on_mit_cmd, this, std::placeholders::_1));
+  if (!mit_sub_) {
+    mit_sub_ = this->create_subscription<piper_x_interfaces::msg::MitCommand>(
+      "command/mit", realtime_qos,
+      std::bind(&DriverNode::on_mit_cmd, this, std::placeholders::_1));
+  }
   cartesian_mit_sub_ = this->create_subscription<piper_x_interfaces::msg::CartesianMitCommand>(
     "command/cartesian_mit", realtime_qos,
     std::bind(&DriverNode::on_cartesian_mit_cmd, this, std::placeholders::_1));
@@ -210,20 +370,6 @@ DriverNode::DriverNode(
     std::bind(&DriverNode::on_teaching, this, std::placeholders::_1));
   teaching_start_client_ = this->create_client<std_srvs::srv::Trigger>("/bilateral_teaching/start");
 
-  try {
-    control_->start_mit();
-  } catch (const std::exception & error) {
-    set_error(error.what());
-  }
-  if (create_default_timer) {
-    main_timer_ = this->create_wall_timer(
-      std::chrono::duration<double>(1.0 / telemetry_hz_),
-      std::bind(&DriverNode::publish_step, this));
-  }
-  RCLCPP_INFO(
-    this->get_logger(),
-    "REAL HARDWARE: started in MIT mode with gravity compensation (inner=%g Hz, telemetry=%g Hz)",
-    rate_hz_, telemetry_hz_);
 }
 
 DriverNode::~DriverNode() {
@@ -249,7 +395,7 @@ void DriverNode::shutdown_driver() noexcept {
     calibration_thread_.join();
   }
   try {
-    if (control_ && control_->shutdown_to_drag() && rclcpp::ok()) {
+    if (!read_only_ && !prepared_uncommitted() && control_ && control_->shutdown_to_drag() && rclcpp::ok()) {
       publish_control_state();
     }
   } catch (const std::exception & error) {
@@ -275,7 +421,7 @@ void DriverNode::trigger_teaching_retry() {
 }
 
 bool DriverNode::wrench_estimation_enabled() const {
-  return wrench_estimation_param_;
+  return !read_only_ && !prepared_uncommitted() && wrench_estimation_param_;
 }
 
 bool DriverNode::wrench_estimate_available() const {
@@ -299,6 +445,11 @@ rcl_interfaces::msg::SetParametersResult DriverNode::on_parameters_set(
 {
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
+  if (prepared_uncommitted()) {
+    result.successful = false;
+    result.reason = "Runtime parameters cannot change during prepared MIT adoption";
+    return result;
+  }
   ControllerReconfigureArgs updates;
   bool any = false;
   std::optional<bool> next_wrench_param;
@@ -523,8 +674,11 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   last_control_state_pub_ = now;
   const double ctrl_now = control_->clock();
   const bool w_avail = wrench_estimate_available();
-  const auto block_reason = calibration_block_reason(
-    sample != nullptr ? std::optional<Feedback>(*sample) : std::nullopt);
+  const auto phase = prepared_socket_ ? prepared_socket_->adoption() : SocketCanArm::Adoption::None;
+  const bool passive = read_only_ || phase == SocketCanArm::Adoption::Prepared || phase == SocketCanArm::Adoption::Failed;
+  const auto block_reason = read_only_
+    ? std::optional<std::string>("Read-only observer cannot calibrate")
+    : calibration_block_reason(sample != nullptr ? std::optional<Feedback>(*sample) : std::nullopt);
   const bool mit_fresh =
     control_->mode == "mit" && control_->mit_received.has_value() &&
     (ctrl_now - *control_->mit_received <= 0.2);
@@ -534,7 +688,27 @@ void DriverNode::publish_control_state(const Feedback * sample) {
 
   std::string & out = control_msg_.data;
   out.clear();
+  const auto append_applied = [&](const Vec6 & value) {
+    if (passive) out += "null"; else append_json_vec6(out, value);
+  };
   out += public_config_prefix_;
+  out += "\"read_only\": "; out += read_only_ ? "true, " : "false, ";
+  out += "\"prepared_startup\": "; out += prepared_startup_ ? "true, " : "false, ";
+  out += "\"commit_on_writer_exit\": "; out += commit_on_writer_exit_ ? "true, " : "false, ";
+  out += "\"handoff_interfaces_ready\": "; out += handoff_interfaces_ready_ ? "true, " : "false, ";
+  const char * phase_name = phase == SocketCanArm::Adoption::Prepared ? "prepared" :
+    phase == SocketCanArm::Adoption::Holding ? "holding" :
+    phase == SocketCanArm::Adoption::Committed ? "committed" :
+    phase == SocketCanArm::Adoption::Failed ? "failed" : "none";
+  out += "\"adoption_phase\": \""; out += phase_name; out += "\", ";
+  if (prepared_socket_) {
+    const auto stage = prepared_socket_->staging_status();
+    out += "\"staging\": {\"ready\": "; out += stage.ready ? "true" : "false";
+    out += ", \"computed_steps\": "; out += std::to_string(stage.steps);
+    out += ", \"elapsed_s\": "; out += json_number(stage.elapsed_s);
+    out += ", \"matching_s\": "; out += json_number(stage.matching_s); out += "}, ";
+  }
+  out += "\"can_tx_frames\": "; out += std::to_string(arm_->can_tx_frames()); out += ", ";
   out += "\"mode\": \""; out += json_escape(control_->mode); out += "\", ";
   out += "\"mit_ready\": "; out += ((control_->mode == "mit" && control_->mit_ready) ? "true" : "false"); out += ", ";
   out += "\"position_hold_on_timeout\": "; out += (control_->position_hold_on_timeout ? "true" : "false"); out += ", ";
@@ -542,16 +716,43 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   out += "\"cartesian_mit_active\": "; out += (cart_mit_live ? "true" : "false"); out += ", ";
   out += "\"mit_target\": ";
   if (mit_target_live) append_json_vec6(out, control_->mit_target->position); else out += "null";
+  out += ", \"mit_target_revision\": "; out += std::to_string(control_->mit_revision);
+  out += ", \"mit_target_velocity\": ";
+  if (mit_target_live) append_json_vec6(out, control_->mit_target->velocity); else out += "null";
+  out += ", \"mit_target_torque\": ";
+  if (mit_target_live) append_json_vec6(out, control_->mit_target->torque); else out += "null";
+  // Logical gains retained by the watchdog, before adaptive stiffness and CAN
+  // quantization. Reconnecting clients must not infer these from applied gains.
+  out += ", \"mit_target_kp\": ";
+  if (mit_target_live) append_json_vec6(out, control_->mit_target->kp); else out += "null";
+  out += ", \"mit_target_kd\": ";
+  if (mit_target_live) append_json_vec6(out, control_->mit_target->kd); else out += "null";
+  out += ", \"joint_stream_target\": ";
+  if (control_->joint_stream_target.has_value()) {
+    append_json_vec6(out, *control_->joint_stream_target);
+  } else { out += "null"; }
+  out += ", \"joint_stream_ready\": ";
+  out += (control_->joint_stream_ready ? "true" : "false");
+  out += ", \"joint_stream_latched\": ";
+  out += (control_->joint_stream_latched ? "true" : "false");
+  out += ", \"joint_stream_max_lead_rad\": ";
+  out += json_number(Controller::JOINT_STREAM_MAX_LEAD);
+  const auto confirmation = arm_->tx_confirmation_status();
+  out += ", \"can_tx_confirmation\": {\"supported\": ";
+  out += confirmation.supported ? "true" : "false";
+  out += ", \"failed\": "; out += confirmation.failed ? "true" : "false";
+  out += ", \"pending\": "; out += std::to_string(confirmation.pending);
+  out += ", \"confirmed\": "; out += std::to_string(confirmation.confirmed); out += "}";
   out += ", \"joint_lower\": "; append_json_vec6(out, SLIDER_LOWER);
   out += ", \"joint_upper\": "; append_json_vec6(out, SLIDER_UPPER);
-  out += ", \"gravity_torque\": "; append_json_vec6(out, control_->gravity);
-  out += ", \"friction_torque\": "; append_json_vec6(out, control_->friction);
-  out += ", \"gripper_friction\": "; out += json_number(control_->gripper_friction);
+  out += ", \"gravity_torque\": "; append_applied(control_->gravity);
+  out += ", \"friction_torque\": "; append_applied(control_->friction);
+  out += ", \"gripper_friction\": "; out += passive ? "null" : json_number(control_->gripper_friction);
   out += ", \"gripper_velocity\": "; out += json_number(sample ? sample->gripper_velocity : 0.0);
   out += ", \"gripper_force\": "; out += json_number(sample ? sample->gripper_force : 0.0);
-  out += ", \"output_torque\": "; append_json_vec6(out, control_->output_torque);
-  out += ", \"applied_kp\": "; append_json_vec6(out, control_->applied_kp);
-  out += ", \"applied_kd\": "; append_json_vec6(out, control_->applied_kd);
+  out += ", \"output_torque\": "; append_applied(control_->output_torque);
+  out += ", \"applied_kp\": "; append_applied(control_->applied_kp);
+  out += ", \"applied_kd\": "; append_applied(control_->applied_kd);
   out += ", \"wrench_estimation_enabled\": "; out += (wrench_estimation_enabled() ? "true" : "false");
   out += ", \"wrench_estimate_available\": "; out += (w_avail ? "true" : "false");
   out += ", \"inertia_torque\": "; if (w_avail) append_json_vec6(out, control_->inertia_torque); else out += "null";
@@ -559,9 +760,9 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   out += ", \"end_wrench\": "; if (w_avail) append_json_vec6(out, control_->end_wrench); else out += "null";
   out += ", \"end_force\": "; if (w_avail) append_json_vec3(out, control_->end_force()); else out += "null";
   out += ", \"end_torque\": "; if (w_avail) append_json_vec3(out, control_->end_torque()); else out += "null";
-  const std::string sa_str = json_number(control_->adaptive_stiffness_scale_applied);
-  out += ", \"gravity_scale_applied\": "; out += json_number(control_->gravity_scale_applied);
-  out += ", \"friction_scale_applied\": "; out += json_number(control_->friction_scale_applied);
+  const std::string sa_str = passive ? "null" : json_number(control_->adaptive_stiffness_scale_applied);
+  out += ", \"gravity_scale_applied\": "; out += passive ? "null" : json_number(control_->gravity_scale_applied);
+  out += ", \"friction_scale_applied\": "; out += passive ? "null" : json_number(control_->friction_scale_applied);
   out += ", \"s_a_applied\": "; out += sa_str;
   out += ", \"adaptive_stiffness_scale_applied\": "; out += sa_str;
   out += ", \"holding\": "; out += (!control_->hold_reason.empty() ? "true" : "false");
@@ -575,8 +776,8 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   out += ", \"can_rx_hz\": "; out += json_number(can_rx_rate_.hz(now));
   out += ", \"loop_hz\": "; out += json_number(loop_rate_.hz(now));
   out += ", \"comp_hz\": "; out += json_number(control_->comp_rate.hz(ctrl_now));
-  out += ", \"cmd_tx_hz\": "; out += json_number(control_->cmd_tx_rate.hz(ctrl_now));
-  out += ", \"mit_tx_hz\": "; out += json_number(control_->mit_tx_rate.hz(ctrl_now));
+  out += ", \"cmd_tx_hz\": "; out += json_number(passive ? 0. : control_->cmd_tx_rate.hz(ctrl_now));
+  out += ", \"mit_tx_hz\": "; out += json_number(passive ? 0. : control_->mit_tx_rate.hz(ctrl_now));
   out += ", \"grip_tx_hz\": "; out += json_number(control_->grip_tx_rate.hz(ctrl_now));
   out += ", \"ros_cmd_hz\": "; out += json_number(control_->ros_cmd_rate.hz(ctrl_now));
   out += ", \"joints_pub_hz\": "; out += json_number(joints_pub_rate_.hz(now));
@@ -998,7 +1199,8 @@ void DriverNode::fast_control_step() {
   const double now = steady_now();
   loop_rate_.mark(now);
   try {
-    const Feedback sample = control_->watchdog(false);
+    advance_prepared_commit();
+    const Feedback sample = read_only_ ? arm_->snapshot() : control_->watchdog(false);
     record_can_rx(&sample, now);
   } catch (const std::exception & error) {
     set_error(error.what());
@@ -1015,7 +1217,8 @@ void DriverNode::publish_step() {
   }
   Feedback sample;
   try {
-    sample = control_->watchdog(estimate);
+    advance_prepared_commit();
+    sample = read_only_ ? arm_->snapshot() : control_->watchdog(estimate);
     if (estimate && control_->mode == "mit" && control_->mit_ready) {
       wrench_estimate_ready_ = true;
     }

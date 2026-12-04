@@ -50,3 +50,26 @@ def test_named_trajectory_preserves_order_and_checks_interpolation_extrema():
             {"positions": at_limit.tolist(), "velocities": [0.2, 0, 0, 0, 0, 0], "time_from_start": 0},
             {"positions": at_limit.tolist(), "velocities": [0, 0, 0, 0, 0, 0], "time_from_start": 1},
         ])
+
+
+def test_slow_path_retimes_identical_geometry_without_redundant_ik_sampling():
+    model = RobotModel()
+    planner = Planner(model, np.pi)
+    start = np.array([.3, .9, -1.2, .2, -.5, .4])
+    begin = model.forward(start)
+    end = begin.copy()
+    end[:3, 3] += [.023, 0, 0]
+    fast = planner.cartesian(start, pose_from_matrix(end), duration=2)
+    slow = planner.cartesian(start, pose_from_matrix(end), duration=200)
+    # A slow precision approach must not multiply expensive IK/validation work
+    # or starve feedback handling simply because the same path takes longer.
+    assert len(slow.times) <= 2 * len(fast.times)
+    for phase in np.linspace(0, 1, 257):
+        qf, vf = fast.sample(phase * fast.duration)
+        qs, vs = slow.sample(phase * slow.duration)
+        assert np.allclose(qf, qs, atol=1e-10)
+        assert np.allclose(vf, vs * 100, atol=1e-10)
+        actual = model.forward(qs)
+        blend = 10*phase**3-15*phase**4+6*phase**5
+        expected = begin[:3, 3] + [blend*.023, 0, 0]
+        assert np.linalg.norm(actual[:3, 3] - expected) < 2e-6

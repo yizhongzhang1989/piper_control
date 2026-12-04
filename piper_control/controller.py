@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 import numpy as np
+from robot_application_toolkit.control_lease import ControlLease
 from .planning import Planner, vector
 from .model import matrix_from_pose, pose_from_matrix
 
@@ -43,6 +44,7 @@ class RobotController:
         self._tcp_goal = None
         self.planner = Planner(model, max_velocity)
         self._lock = threading.RLock()
+        self.control_lease = ControlLease(lock=self._lock)
         self._closed = threading.Event()
         self._thread = None
         initial_target = getattr(backend, "initial_target", None)
@@ -51,6 +53,7 @@ class RobotController:
         self._start = 0.
         self._settled_since = self._settled_last = None
         self._goal_position_reached = False
+        self._goal_velocity_reached = False
         self._stream_time = None
         self._stream_goal = None
         self._twist = None
@@ -59,6 +62,7 @@ class RobotController:
         self._motion = None
         self._history = {}
         self._error = None
+        self._velocity_guard_event = None
         self._epoch = 0
         self._cycle_times = deque(maxlen=max(2, int(rate_hz*2)))
         self._reference_frame = np.eye(4)
@@ -67,8 +71,36 @@ class RobotController:
         self._operation = None
         self._calibration = None
         self._tracking(False)
+        self._holding_damping = None
+        self._holding_probe = None
+        if callable(getattr(backend, 'command_hold_probe', None)):
+            from .holding_probe import HoldingProbe
+            self._holding_probe = HoldingProbe(self)
+        if callable(getattr(backend, 'holding_damping_path', None)):
+            from .holding_damping import HoldingDamping
+            self._holding_damping = HoldingDamping(self)
+        self._damping_recovery_unavailable = bool(self._holding_damping is None and
+                                                 getattr(backend,'_pending_damping_recovery',False))
 
-    def _require_idle(self, action):
+    def _firmware_phase(self):
+        session = getattr(self.backend, 'firmware_session', None)
+        return session()['phase'] if callable(session) else 'mit'
+
+    def _require_mit(self):
+        if self._holding_probe is not None:self._holding_probe.require_clear()
+        if self._damping_recovery_unavailable:
+            raise RuntimeError('Restart with the tracking profile to recover the pending damping experiment')
+        session = getattr(self.backend, 'firmware_session', None)
+        pending = callable(session) and session().get('request_unresolved', False)
+        if self._firmware_phase() != 'mit' or pending:
+            raise RuntimeError('Return explicitly to MIT before ordinary motion or configuration')
+
+    def _require_idle(self, action, *, allow_firmware=False, allow_damping=False):
+        if self._holding_probe is not None:self._holding_probe.require_clear()
+        if self._holding_damping is not None and not allow_damping:
+            self._holding_damping.require_clear()
+        if not allow_firmware:
+            self._require_mit()
         if self._freedrive:
             raise RuntimeError('Exit freedrive before '+action)
         if self._operation is not None:
@@ -85,11 +117,16 @@ class RobotController:
 
     def configure_settings(self, changes, revision=None):
         with self._lock:
+            self.control_lease.require()
+            if self._holding_damping is not None:self._holding_damping.require_clear()
+            self._require_mit()
             self.settings()
             return self._settings.apply(changes, revision)
 
     def save_settings(self, name):
         with self._lock:
+            if self._holding_probe is not None:self._holding_probe.require_clear()
+            if self._holding_damping is not None:self._holding_damping.require_clear()
             self.settings()
             return self._settings.save(name)
 
@@ -100,21 +137,77 @@ class RobotController:
 
     def restore_settings(self, name, revision=None, content_hash=None):
         with self._lock:
+            self.control_lease.require()
+            if self._holding_damping is not None:self._holding_damping.require_clear()
+            self._require_mit()
             self.settings()
             return self._settings.restore(name, revision, content_hash)
 
-    def _tracking(self, active):
+    def _tracking(self, active, *, damping_active=None):
         # Once the endpoint is within position tolerance, freeze corrections
         # while checking its speed dwell. A still-unreached goal may converge.
         update = getattr(self.backend, 'set_tracking_active', None)
         if update is not None:
             update(active)
+        damping = getattr(self.backend, 'set_settling_damping_active', None)
+        if callable(damping):
+            damping(active if damping_active is None else damping_active)
+
+    def _velocity_guard_status(self):
+        read = getattr(self.backend, 'velocity_guard_status', None)
+        return read() if callable(read) else dict(available=False, armed=False, event=None)
+
+    def _require_velocity_guard_disabled(self):
+        if self._velocity_guard_status()['armed']:
+            raise RuntimeError('Clear the velocity guard before entering a different control mode or calibration')
+
+    def _configure_velocity_guard(self, limit):
+        # Called under the controller lock by the runtime settings transaction.
+        self.control_lease.require()
+        self._require_idle('configuring the velocity guard')
+        self.backend.configure_velocity_guard(limit)
+        self._velocity_guard_event = None
+        if self._error and self._error.startswith('Motor velocity guard: '):
+            self._error = None
+            self._mode = 'idle' if self.backend.read().get('enabled') else 'disabled'
+
+    def _check_velocity_guard(self):
+        guard = self._velocity_guard_status()
+        event = guard['event'] if guard['armed'] else None
+        if event is None:
+            return
+        reason = 'Motor velocity guard: '+event['reason']
+        if event != self._velocity_guard_event:
+            if self._holding_probe is not None:self._holding_probe.stop(reason)
+            if self._holding_damping is not None and self._holding_damping.locked:
+                self._holding_damping.stop(reason)
+            # Keep the last published nominal/actuator target. Do not sample the
+            # next trajectory point or update the coordinate/integral observer.
+            if self._plan is not None:
+                self._record('aborted', reason)
+                self._motion['velocity_guard'] = copy.deepcopy(event)
+                self._history[self._motion['id']] = copy.deepcopy(self._motion)
+                self._plan = None
+            self._cancel()
+            self._tracking(False)
+            self._velocity_guard_event = copy.deepcopy(event)
+        self._mode, self._error = 'fault', reason
 
     def _tracking_requested(self, now):
         return ((self._plan is not None and
                  (now-self._start < self._plan.duration or not self._goal_position_reached)) or
                 (self._stream_time is not None and now-self._stream_time <= self.stream_timeout) or
                 (self._operation is not None and self._operation.phase in ('approach','sweep','return')))
+
+    def _settling_damping_requested(self, now):
+        # Freeze position correction on arrival, but keep the optional damping
+        # until the unchanged velocity criterion (including its window) passes.
+        return (self._tracking_requested(now) or
+                (self._plan is not None and not self._goal_velocity_reached))
+
+    def _settling_damping_returned(self):
+        ready = getattr(self.backend, 'settling_damping_returned', None)
+        return bool(ready()) if callable(ready) else True
 
     def start(self):
         if self._thread is None:
@@ -139,12 +232,42 @@ class RobotController:
         self._tcp_goal = None
         self._settled_since = self._settled_last = None
         self._goal_position_reached = False
+        self._goal_velocity_reached = False
         self._goal_velocity_samples.clear()
         self._stream_time = None
         self._stream_goal = self._twist = None
         self._epoch += 1
 
+    def acquire_control(self, owner, ttl_s=3.0):
+        with self._lock:
+            if self.control_lease.take_expiration():
+                self.stop()
+            self._require_idle('acquiring exclusive control', allow_firmware=True, allow_damping=True)
+            lease = self.control_lease.acquire(owner, ttl_s)
+            self._epoch += 1
+            return lease
+
+    def renew_control(self, ttl_s=3.0):
+        with self._lock:
+            return self.control_lease.renew(ttl_s)
+
+    def release_control(self):
+        with self._lock:
+            self.control_lease.require()
+            self.stop()
+            result = self.control_lease.release()
+            self._epoch += 1
+            return result
+
     def _ready(self):
+        self.control_lease.require()
+        if self._holding_damping is not None:self._holding_damping.require_clear()
+        self._require_mit()
+        guard = self._velocity_guard_status()
+        if guard['armed'] and guard['event'] is not None:
+            raise RuntimeError('Motor velocity guard: '+guard['event']['reason'])
+        if guard['armed'] and not guard['ready']:
+            raise RuntimeError('Wait for a new frame from every motor after arming the velocity guard')
         if self._freedrive:
             raise RuntimeError('Exit freedrive before sending motion')
         if self._operation is not None:
@@ -171,20 +294,86 @@ class RobotController:
                           tcp_pose=self.model.pose(q) if q is not None and np.all(np.isfinite(q)) else None,
                           motion=copy.deepcopy(self._motion),
                           target_positions=None if self._q is None else self._q.tolist(),
+                          target_tcp_pose=(self.model.pose(self._q)
+                                           if self._q is not None and np.all(np.isfinite(self._q)) else None),
                           control_rate_hz=((len(self._cycle_times)-1)/max(.001, self._cycle_times[-1]-self._cycle_times[0])
                                            if len(self._cycle_times) > 1 else 0.))
             result["errors"] = list(data.get("errors", [])) + ([self._error] if self._error else [])
+            result['control_lease'] = self.control_lease.snapshot()
             result['frames'] = self.frames()
+            result['motor_velocity_guard'] = self._velocity_guard_status()
             result['tcp_pose_reference'] = (pose_from_matrix(np.linalg.inv(self._reference_frame) @ self.model.forward(q))
                                             if result['tcp_pose'] is not None else None)
             result['freedrive'] = dict(active=self._freedrive, available=callable(getattr(self.backend, 'command_freedrive', None)),
                                        confirmed=bool(self._freedrive and data.get('freedrive_confirmed', False)))
             result['operation'] = self._calibration.snapshot() if self._calibration else None
+            result['holding_damping'] = self._holding_damping.snapshot() if self._holding_damping else None
+            result['holding_probe'] = self._holding_probe.snapshot() if self._holding_probe else None
+            if self._damping_recovery_unavailable:
+                result['holding_damping'] = dict(available=False,active=False,requires_restore=True,
+                                                status='tracking_profile_required')
             return result
+
+    def holding_probe(self, joint, direction, baseline_s=10., pulse_s=10., recovery_s=10., *, native_identity):
+        with self._lock:
+            self._require_idle('starting a transient hold probe')
+            self._ready()
+            if self._holding_probe is None:
+                raise RuntimeError('This backend has no transient hold probe')
+            if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                raise RuntimeError('Probe requires 1.5 seconds of exclusive lease remaining')
+            self._tracking(False)
+            result=self._holding_probe.start(joint,direction,baseline_s,pulse_s,recovery_s,native_identity)
+            self._velocity_guard_event=None
+            self._mode,self._error='hold_probe',None
+            return result
+
+    def holding_damping(self, target_kd=None, duration_s=4., *, restore=False, disabled_reset=False, native_identity=None, target_kp=None, stiffness_reduction=False):
+        with self._lock:
+            self.control_lease.require()
+            if not (restore and self._holding_damping is not None and self._holding_damping.varying_stiffness):
+                self._require_velocity_guard_disabled()
+            lease = self.control_lease.snapshot()
+            if not lease['active'] or lease['remaining_s'] < 1.5:
+                raise RuntimeError('Damping trial requires an exclusive lease with 1.5 seconds remaining')
+            self._require_idle('starting holding damping transition', allow_damping=True)
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no holding damping experiment')
+            self._tracking(False)
+            if restore:
+                if stiffness_reduction:raise ValueError('Restore uses the saved stiffness sequence')
+                if native_identity is not None:raise ValueError('Restore uses the saved native identity')
+                if target_kp is not None:raise ValueError('Restore uses the saved original stiffness')
+                result = self._holding_damping.restore(duration_s,disabled_reset)
+            else:
+                if disabled_reset:raise ValueError('disabled_reset is only valid for explicit restore')
+                result = self._holding_damping.start(target_kd,duration_s,native_identity,
+                                                     target_kp=target_kp,stiffness_reduction=stiffness_reduction)
+            self._error = None
+            self._mode = ('gain_hold' if self._holding_damping.locked else
+                          ('idle' if self.backend.read()['enabled'] else 'disabled'))
+            return result
+
+    def holding_stiffness(self, target_kp, duration_s=4., native_identity=None):
+        with self._lock:
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no holding stiffness experiment')
+            return self.holding_damping(list(self.backend.raw.kd),duration_s,
+                                        native_identity=native_identity,target_kp=target_kp)
+
+    def holding_stiffness_reduction(self, target_kp, duration_s=4., native_identity=None):
+        with self._lock:
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no holding stiffness experiment')
+            return self.holding_damping(list(self.backend.raw.kd),duration_s,
+                                        native_identity=native_identity,target_kp=target_kp,
+                                        stiffness_reduction=True)
 
     def start_calibration(self, **config):
         from .calibration import CalibrationJob
         with self._lock:
+            self.control_lease.require()
+            self._require_velocity_guard_disabled()
             self._require_idle('starting calibration')
             if config.get('kind')!='gripper_zero':
                 self._ready()
@@ -205,6 +394,8 @@ class RobotController:
 
     def apply_calibration(self, job_id):
         with self._lock:
+            self.control_lease.require()
+            if self._holding_damping is not None:self._holding_damping.require_clear()
             if self._calibration is None or self._calibration.id!=job_id:raise KeyError(job_id)
             return self._calibration.apply()
 
@@ -228,6 +419,7 @@ class RobotController:
         if tool_matrix is not None and np.linalg.norm(tool_matrix[:3, 3]) > 1:
             raise ValueError('Tool offset must be within 1 m of its mounting frame')
         with self._lock:
+            self.control_lease.require()
             self._require_idle('changing tool or reference frames')
             if tool_matrix is not None:
                 self.model.tool_transform = tool_matrix
@@ -274,11 +466,20 @@ class RobotController:
                     tcp_position_tolerance=self.tcp_position_tolerance,
                     units={"position":"m", "joint":"rad", "orientation":"quaternion_xyzw",
                            "time":"s", "effort":"Nm"},
-                    capabilities=["servo_joints", "servo_pose", "servo_twist", "trajectory", "movej", "movel", "movec"])
+                    capabilities=["servo_joints", "servo_pose", "servo_twist", "trajectory", "movej", "movel", "movec",
+                                  "commanded_tcp_state"])
         if callable(getattr(self.backend, 'command_freedrive', None)):
             data['capabilities'].append('freedrive')
+        available = getattr(self.backend, 'firmware_available', None)
+        if callable(available) and available():
+            data['capabilities'].append('experimental_firmware_joints')
+        if self._holding_damping is not None and getattr(self.backend,'velocity_guard_available',False):
+            data['capabilities'].append('experimental_holding_stiffness')
+            data['capabilities'].append('experimental_holding_stiffness_reduction')
+        if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):
+            data['capabilities'].append('experimental_holding_probe')
         data['frames'] = self.frames()
-        data['capabilities'] += ['tool_configuration', 'reference_frame']
+        data['capabilities'] += ['tool_configuration', 'reference_frame', 'control_lease']
         gripper = self.backend.read().get('gripper', {})
         data['gripper'] = {k: gripper.get(k) for k in ('available', 'max_width', 'max_effort', 'effort_unit')}
         if gripper.get('available'):
@@ -312,10 +513,12 @@ class RobotController:
         if type(enabled) is not bool:
             raise ValueError('freedrive enabled must be boolean')
         with self._lock:
+            self.control_lease.require()
             if not enabled:
                 return self.stop() if self._freedrive else self.state()
             if self._freedrive:
                 return self.state()
+            self._require_velocity_guard_disabled()
             self._require_idle('entering freedrive')
             self._ready()
             command = getattr(self.backend, 'command_freedrive', None)
@@ -330,6 +533,9 @@ class RobotController:
 
     def enable(self):
         with self._lock:
+            self.control_lease.require()
+            if self._holding_damping is not None:self._holding_damping.require_clear()
+            self._require_mit()
             if self._operation is not None:
                 raise RuntimeError('An exclusive calibration operation is active')
             data = self.backend.read()
@@ -347,6 +553,9 @@ class RobotController:
 
     def disable(self):
         with self._lock:
+            self.control_lease.require()
+            if self._holding_probe is not None:self._holding_probe.stop('disabled')
+            if self._holding_damping is not None:self._holding_damping.stop('disabled')
             if self._operation is not None:
                 if self._operation.kind=='gripper_zero':
                     raise RuntimeError('Gripper zero write is in progress; motors are already disabled')
@@ -362,6 +571,19 @@ class RobotController:
 
     def stop(self):
         with self._lock:
+            self.control_lease.external_stop()
+            if self._holding_probe is not None:self._holding_probe.stop()
+            if self._holding_damping is not None:self._holding_damping.stop()
+            if self._firmware_phase() != 'mit':
+                self._cancel()
+                self._tracking(False)
+                try:
+                    self._q = np.asarray(self.backend.switch_firmware_mode('hold'), dtype=float)
+                    self._mode, self._error = 'idle', None
+                except Exception as exc:
+                    self._mode, self._error = 'fault', str(exc)
+                    raise
+                return self.state()
             if self._freedrive:
                 self._q = np.asarray(self.backend.exit_freedrive(), dtype=float)
                 self._freedrive = False
@@ -372,10 +594,55 @@ class RobotController:
             self._cancel()
             self._tracking(False)
             data = self.backend.read()
+            if self._holding_probe is not None and self._holding_probe.locked:
+                self._mode='hold_probe_withdrawing'
+                return self.state()
             if data.get("positions") is not None:
                 self._q = self._command_start(data)
             self._mode = "idle" if data.get("enabled") else "disabled"
         return self.state()
+
+    def firmware_mode(self, mode):
+        if mode not in ('joint_stream', 'hold', 'mit'):
+            raise ValueError('Experimental mode must be joint_stream, hold or mit')
+        with self._lock:
+            self.control_lease.require()
+            self._require_velocity_guard_disabled()
+            lease = self.control_lease.snapshot()
+            if not lease['active'] or (mode != 'hold' and lease['remaining_s'] < 1.5):
+                raise RuntimeError('Firmware handoff requires an exclusive lease with at least 1.5 seconds remaining')
+            self._require_idle('switching firmware mode', allow_firmware=True)
+            switch = getattr(self.backend, 'switch_firmware_mode', None)
+            if not callable(switch):
+                raise RuntimeError('This backend has no experimental firmware joint mode')
+            self._cancel()
+            self._tracking(False)
+            try:
+                self._q = np.asarray(switch(mode), dtype=float)
+                # A scheduling delay must not let an expired owner retain an
+                # active experiment after the synchronous service completes.
+                try:
+                    self.control_lease.require()
+                except RuntimeError:
+                    self.stop()
+                    raise
+                self._mode, self._error = 'idle', None
+            except Exception as exc:
+                self._mode, self._error = 'fault', str(exc)
+                raise
+            return self.state()
+
+    def firmware_joints(self, positions, speed_percent=1):
+        with self._lock:
+            self.control_lease.require()
+            if not self.control_lease.snapshot()['active']:
+                raise RuntimeError('An exclusive control lease is required for firmware experiments')
+            if self._firmware_phase() != 'joint_stream':
+                raise RuntimeError('Enter the firmware joint experiment before sending targets')
+            self._q = np.asarray(self.backend.firmware_target(positions, speed_percent), dtype=float)
+            self._epoch += 1
+            return dict(accepted=True, target=self._q.tolist(),
+                        acknowledgement='published; inspect native target and measured feedback')
 
     def _command_start(self, data):
         # A following error must not become a position step at a command boundary.
@@ -480,10 +747,52 @@ class RobotController:
 
     def _tick(self, now, dt):
         with self._lock:
+            if self.control_lease.take_expiration():
+                self.stop()
             self._cycle_times.append(now)
-            self._tracking(self._tracking_requested(now))
+            self._check_velocity_guard()
+            if self._firmware_phase() != 'mit':
+                self._tracking(False)
+                self._q = np.asarray(self.backend.firmware_tick(), dtype=float)
+                phase = self._firmware_phase()
+                self._mode = 'firmware_joint' if phase == 'joint_stream' else ('idle' if phase == 'held' else 'fault')
+                return
+            self._tracking(self._tracking_requested(now),
+                           damping_active=self._settling_damping_requested(now))
             self.backend.step(dt)
             data = self.backend.read()
+            if self._holding_probe is not None and self._holding_probe.locked:
+                self._tracking(False)
+                # The scheduler's timestamp can precede an HTTP start that held
+                # this lock. Evaluate the probe with time sampled after acquiring
+                # ownership, not the timestamp from before that wait.
+                self._holding_probe.tick(self._holding_probe.clock())
+                probe=self._holding_probe.snapshot()
+                self._error=probe['error']
+                self._mode=('disabled' if probe.get('disabled_confirmed') else
+                            'fault' if self._error else 'hold_probe' if self._holding_probe.locked else 'idle')
+                return
+            if self._holding_damping is not None and self._holding_damping.locked:
+                self._tracking(False)
+                if data.get('connected') and not data.get('enabled'):
+                    self._holding_damping.stop('disabled during trial')
+                    self._mode = 'disabled'
+                    return
+                try:
+                    published = self._holding_damping.tick(now)
+                    if (not data.get('connected') or not data.get('command_ready')
+                            or not data.get('enabled') or data.get('errors')):
+                        raise RuntimeError('Damping hold feedback unavailable; native watchdog retains output')
+                    if not published:self.backend.command_holding_damping()
+                    guard = self._velocity_guard_status()
+                    if guard['armed'] and guard['event'] is not None:
+                        self._mode,self._error = 'fault','Motor velocity guard: '+guard['event']['reason']
+                    else:
+                        self._mode = 'gain_hold' if self._holding_damping.locked else 'idle'
+                except Exception as exc:
+                    self._holding_damping.stop(str(exc))
+                    self._mode,self._error = 'fault',str(exc)
+                return
             fresh = data.get("connected") and data.get("feedback_age", 0) <= self.feedback_timeout
             if not fresh or data.get("errors"):
                 if self._operation is not None and self._operation.kind!='gripper_zero':
@@ -570,7 +879,10 @@ class RobotController:
                         self._motion['tcp_position_error'] = tcp_error
                     speed = self._settling_speed(data.get("velocities", []), now)
                     self._motion['settling_speed'] = speed if math.isfinite(speed) else None
-                    within = self._goal_position_reached and speed <= self.goal_velocity_tolerance
+                    self._goal_velocity_reached = speed <= self.goal_velocity_tolerance
+                    damping_returned = self._settling_damping_returned()
+                    self._motion['settling_damping_returned'] = damping_returned
+                    within = self._goal_position_reached and self._goal_velocity_reached and damping_returned
                     if within:
                         if (self._settled_since is None or
                                 now-self._settled_last > self.feedback_timeout):
@@ -591,6 +903,8 @@ class RobotController:
                             reason = f"TCP position error {tcp_error:.6f} m exceeds tolerance"
                         elif not math.isfinite(speed):
                             reason = "goal velocity feedback unavailable, invalid or incomplete"
+                        elif not damping_returned and self._goal_velocity_reached:
+                            reason = "goal settling damping has not returned to its original hold output"
                         else:
                             reason = (f"goal did not settle below {self.goal_velocity_tolerance:.4f} rad/s "
                                       f"for {self.goal_settle_time:.3f} s; last speed {speed:.4f} rad/s")
@@ -619,7 +933,8 @@ class RobotController:
                     scale = max(1., float(np.max(np.abs(delta)/(self.planner.velocity*dt))))
                     dq = delta/(scale*dt)
                     self._q = self._q+dq*dt
-            self._tracking(self._tracking_requested(now))
+            self._tracking(self._tracking_requested(now),
+                           damping_active=self._settling_damping_requested(now))
             self.backend.command(self._q.tolist(), dq.tolist())
 
     def _run(self):
@@ -631,6 +946,8 @@ class RobotController:
                 self._tick(now, min(max(now-previous, .00001), period*4))
             except Exception as exc:
                 with self._lock:
+                    if self._holding_probe is not None:self._holding_probe.stop(str(exc))
+                    if self._holding_damping is not None:self._holding_damping.stop(str(exc))
                     if self._operation is not None and self._operation.kind!='gripper_zero':
                         self._operation.cancel(str(exc))
                     self._tracking(False)
@@ -651,6 +968,9 @@ class RobotController:
         if self._closed.is_set():
             return
         with self._lock:
+            if self._holding_probe is not None:self._holding_probe.stop('API closing')
+            if self._holding_probe is not None:self._holding_probe.prepare_close()
+            if self._holding_damping is not None:self._holding_damping.stop('API closing')
             if self._freedrive:
                 self.stop()
             operation=self._operation

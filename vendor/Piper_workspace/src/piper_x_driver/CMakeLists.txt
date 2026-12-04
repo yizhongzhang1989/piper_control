@@ -51,6 +51,8 @@ add_library(piper_x_driver_core STATIC
   src/can_protocol.cpp
   src/socketcan_arm.cpp
   src/controller.cpp
+  src/mit_shadow.cpp
+  src/mit_handoff.cpp
   src/node.cpp
 )
 target_compile_features(piper_x_driver_core PUBLIC cxx_std_17)
@@ -128,6 +130,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_cpp_driver test/test_cpp_driver.cpp
     ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../config/examples)
   target_link_libraries(test_cpp_driver piper_x_driver_core)
+  ament_add_gtest(test_mit_adoption test/test_mit_adoption.cpp
+    ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../config/examples)
+  target_link_libraries(test_mit_adoption piper_x_driver_core)
 endif()
 
 ament_export_include_directories(include)

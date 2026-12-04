@@ -45,7 +45,7 @@ int main(int argc, char ** argv) {
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
 
-  if (node->is_first_fleet_arm()) {
+  if (node->interactive_startup() && node->is_first_fleet_arm()) {
     tty_fd = ::open("/dev/tty", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   }
 

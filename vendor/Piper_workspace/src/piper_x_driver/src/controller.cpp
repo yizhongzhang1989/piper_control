@@ -20,7 +20,33 @@ double raised(double value, double power) noexcept {
 
 bool is_valid_mode(const std::string & m) {
   return m == "standby" || m == "joint" || m == "point" || m == "linear" ||
-         m == "mit" || m == "drag" || m == "hold";
+         m == "mit" || m == "drag" || m == "hold" ||
+         m == "joint_stream" || m == "joint_stream_hold";
+}
+
+bool joint_feedback_ready(const Feedback & sample) {
+  return sample.status.has_value() && fresh(sample.age, 0.2) &&
+    sample.status->ctrl_mode == 1 && sample.status->mode_feedback == 1 &&
+    sample.status->teach_status != 1;
+}
+
+void require_joint_stream_measurement(const Feedback & sample, bool stationary) {
+  if (!fresh(sample.age, 0.2) || !sample.position.has_value() || !sample.has_velocity_torque) {
+    throw std::invalid_argument("Joint stream requires complete measured feedback within 0.2 seconds");
+  }
+  for (size_t i = 0; i < 6; ++i) {
+    const double q = (*sample.position)[i];
+    if (!std::isfinite(q) || q < SLIDER_LOWER[i] || q > SLIDER_UPPER[i] ||
+        !std::isfinite(sample.velocity[i])) {
+      throw std::invalid_argument("Joint stream requires finite in-range measured joints and velocities");
+    }
+    if (std::abs(q) < 0.006) {
+      throw std::invalid_argument("Joint stream cannot use firmware zero-band feedback");
+    }
+    if (stationary && std::abs(sample.velocity[i]) > 0.01) {
+      throw std::invalid_argument("Joint stream handoff requires stationary measured joints");
+    }
+  }
 }
 
 void check_finite_6(const Vec6 & v, const std::string & name) {
@@ -193,6 +219,11 @@ void Controller::clear_power_state() {
   mit_target.reset();
   cartesian_mit_target.reset();
   mit_received.reset();
+  joint_stream_target.reset();
+  joint_stream_received.reset();
+  joint_stream_ready = false;
+  joint_stream_ever_ready = false;
+  joint_stream_latched = true;
   gripper_received_.reset();
   reset_dynamics_state(true);
   hold_reason.clear();
@@ -323,6 +354,74 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
   if (!is_valid_mode(next_mode)) {
     throw std::invalid_argument("Unknown mode " + next_mode);
   }
+  if (next_mode == "joint_stream_hold") {
+    if (mode != "joint_stream") {
+      throw std::invalid_argument("No joint stream to hold");
+    }
+    joint_stream_latched = true;
+    hold_reason = "Joint stream explicitly held at last bounded target; explicit re-entry required";
+    return;
+  }
+  if (next_mode == "joint_stream") {
+    const Feedback sample = healthy();
+    require_joint_stream_measurement(sample, true);
+    if (!((mode == "mit" && mit_feedback_ready(sample)) ||
+          (mode == "joint_stream" && joint_feedback_ready(sample)))) {
+      throw std::invalid_argument("Joint stream entry requires confirmed MIT or joint stream control");
+    }
+    if (mode == "mit" &&
+        (!position_hold_on_timeout || !mit_target.has_value() || cartesian_mit_target.has_value() ||
+         std::any_of(mit_target->velocity.begin(), mit_target->velocity.end(), [](double v) { return v != 0; }) ||
+         std::any_of(mit_target->torque.begin(), mit_target->torque.end(), [](double v) { return v != 0; }) ||
+         std::any_of(mit_target->kp.begin(), mit_target->kp.end(), [](double v) { return v <= 0; }))) {
+      throw std::invalid_argument("Joint stream entry requires a persistent stationary MIT position hold");
+    }
+    Vec6 seed{};
+    for (size_t i = 0; i < 6; ++i) {
+      seed[i] = (*sample.position)[i];
+    }
+    // Transport failures are not followed by a mode change or a retry. The
+    // observable state remains latched until the caller explicitly recovers.
+    joint_stream_target = seed;
+    joint_stream_received.reset();
+    joint_stream_started = clock_();
+    joint_stream_mit_revision_at_entry = mit_revision;
+    joint_stream_ready = false;
+    joint_stream_ever_ready = false;
+    joint_stream_latched = true;
+    mode = "joint_stream";
+    hold_reason = "Joint stream handoff not yet acknowledged";
+    arm_.enter_joint_hold(seed, 1);
+    reset_dynamics_state(true);
+    joint_stream_latched = false;
+    return;
+  }
+  if (mode == "joint_stream") {
+    if (!joint_stream_latched) {
+      throw std::invalid_argument("Explicitly hold joint stream before leaving its mode");
+    }
+    if (next_mode == "mit" &&
+        (!mit_received.has_value() || !mit_target.has_value() ||
+         cartesian_mit_target.has_value() || mit_revision <= joint_stream_mit_revision_at_entry ||
+         clock_() - *mit_received > JOINT_STREAM_TIMEOUT)) {
+      throw std::invalid_argument("Fresh explicitly prepared MIT target required after joint stream");
+    }
+    if (next_mode == "mit" &&
+        (std::any_of(mit_target->velocity.begin(), mit_target->velocity.end(), [](double v) { return v != 0; }) ||
+         std::any_of(mit_target->torque.begin(), mit_target->torque.end(), [](double v) { return v != 0; }))) {
+      throw std::invalid_argument("Joint stream exit requires a stationary MIT hold target");
+    }
+    if (next_mode == "mit") {
+      const Feedback sample = healthy();
+      require_joint_stream_measurement(sample, true);
+      // Only a failed entry may still belong to the original MIT producer.
+      // Once joint mode has been observed, never reclaim a later foreign mode.
+      if (!joint_feedback_ready(sample) &&
+          !(!joint_stream_ever_ready && mit_feedback_ready(sample))) {
+        throw std::invalid_argument("Joint stream exit cannot override unconfirmed or foreign control");
+      }
+    }
+  }
   if (next_mode != "drag") {
     arm_.leave_drag();
   }
@@ -360,6 +459,8 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
   }
   arm_.mode(next_mode);
   mode = next_mode;
+  joint_stream_ready = false;
+  joint_stream_latched = true;
   hold_reason.clear();
   if (next_mode == "mit") {
     mit_started = clock_();
@@ -387,6 +488,59 @@ Feedback Controller::require_mode(const std::string & m1, const std::string & m2
 }
 
 void Controller::joints(const Vec6 & position, uint8_t speed_percent) {
+  if (mode == "joint_stream") {
+    // Queued commands after a latch must not erase the triggering failure.
+    // Check this outside the new-command catch path so its reason is not
+    // replaced (or recursively wrapped) by "already held" on every packet.
+    if (joint_stream_latched) {
+      throw std::invalid_argument(hold_reason.empty()
+        ? "Joint stream held; explicit re-entry required" : hold_reason);
+    }
+    try {
+      check_finite_6(position, "position");
+      if (!joint_stream_target.has_value()) {
+        throw std::invalid_argument("Joint stream held; explicit re-entry required");
+      }
+      if (joint_stream_received.has_value() &&
+          clock_() - *joint_stream_received > JOINT_STREAM_TIMEOUT) {
+        joint_stream_latched = true;
+        throw std::invalid_argument("Joint stream timed out; explicit re-entry required");
+      }
+      if (!joint_stream_received.has_value() && clock_() - joint_stream_started > 1.0) {
+        throw std::invalid_argument("Joint stream entry expired before first command");
+      }
+      const Feedback sample = healthy();
+      require_joint_stream_measurement(sample, false);
+      if (!joint_feedback_ready(sample)) {
+        throw std::invalid_argument("Firmware has not acknowledged joint position control");
+      }
+      if (speed_percent < 1 || speed_percent > 5) {
+        throw std::invalid_argument("Joint stream speed_percent must be in 1..5");
+      }
+      for (size_t i = 0; i < 6; ++i) {
+        if (position[i] < SLIDER_LOWER[i] || position[i] > SLIDER_UPPER[i] ||
+            std::abs(position[i] - (*sample.position)[i]) > JOINT_STREAM_MAX_LEAD) {
+          throw std::invalid_argument("Joint stream target exceeds position or measured lead bound");
+        }
+        if (std::abs(position[i]) < 0.006) {
+          throw std::invalid_argument("Joint stream target enters firmware zero-band feedback region");
+        }
+      }
+      arm_.joints(position, speed_percent);
+      joint_stream_target = position;
+      joint_stream_received = clock_();
+      joint_stream_ready = true;
+      joint_stream_ever_ready = true;
+      hold_reason.clear();
+      ros_cmd_rate.mark(clock_());
+      cmd_tx_rate.mark(clock_());
+      return;
+    } catch (const std::exception & error) {
+      joint_stream_latched = true;
+      hold_reason = std::string("Joint stream command rejected; explicit recovery required: ") + error.what();
+      throw;
+    }
+  }
   check_finite_6(position, "position");
   if (mode == "mit") {
     MitTarget cmd;
@@ -494,6 +648,7 @@ void Controller::mit(const MitTarget & raw_cmd) {
   cartesian_mit_target.reset();
   const double now = clock_();
   mit_received = now;
+  ++mit_revision;
   ros_cmd_rate.mark(now);
 }
 
@@ -1019,6 +1174,41 @@ void Controller::gripper(double width, double effort) {
 }
 
 Feedback Controller::watchdog(bool compute_wrench) {
+  if (mode == "joint_stream") {
+    try {
+      const Feedback sample = healthy();
+      require_joint_stream_measurement(sample, false);
+      const bool ready = joint_feedback_ready(sample);
+      const bool left = joint_stream_ready && !ready;
+      joint_stream_ready = ready;
+      joint_stream_ever_ready = joint_stream_ever_ready || ready;
+      if (!joint_stream_ever_ready && mit_feedback_ready(sample)) {
+        // A failed/unacknowledged entry may have left firmware in MIT. Keep
+        // its exact previous output, never force a mode or overwrite a later
+        // foreign takeover after position control was already acknowledged.
+        arm_.retain_mit();
+      }
+      if (left || (!ready && clock_() - joint_stream_started > JOINT_STREAM_TIMEOUT)) {
+        joint_stream_latched = true;
+        hold_reason = "Firmware did not acknowledge or left joint stream control";
+      } else if (!joint_stream_latched &&
+          ((joint_stream_received.has_value() &&
+            clock_() - *joint_stream_received > JOINT_STREAM_TIMEOUT) ||
+           (!joint_stream_received.has_value() && clock_() - joint_stream_started > 1.0))) {
+        joint_stream_latched = true;
+        hold_reason = "Joint stream timed out at last bounded target; explicit re-entry required";
+      }
+      // Firmware position control retains the already-issued bounded target.
+      // Never replace it with a possibly delayed/zero-banded measured position,
+      // automatically resume a stream, or force a mode after foreign takeover.
+      return sample;
+    } catch (const std::exception & error) {
+      joint_stream_ready = false;
+      joint_stream_latched = true;
+      hold_reason = std::string("Joint stream feedback fault; target retained: ") + error.what();
+      throw;
+    }
+  }
   if (mode == "mit") {
     std::optional<Feedback> sample;
     try {

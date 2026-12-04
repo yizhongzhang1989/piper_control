@@ -2,13 +2,26 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <linux/can.h>
+#include <linux/can/raw.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -19,6 +32,9 @@
 #include "piper_x_driver/configuration.hpp"
 #include "piper_x_driver/controller.hpp"
 #include "piper_x_driver/node.hpp"
+#include "piper_x_driver/mit_shadow.hpp"
+#include "piper_x_driver/mit_handoff.hpp"
+#include "piper_x_driver/socketcan_arm.hpp"
 #include "piper_x_interfaces/msg/cartesian_command.hpp"
 #include "piper_x_interfaces/msg/joint_command.hpp"
 #include "piper_x_interfaces/msg/mit_command.hpp"
@@ -29,6 +45,13 @@
 
 namespace piper_x_driver {
 namespace {
+
+struct DatagramPair {
+  int fd[2]{-1, -1};
+  ~DatagramPair() {
+    for (int socket : fd) if (socket >= 0) ::close(socket);
+  }
+};
 
 class MockArm final : public ArmBackend {
 public:
@@ -48,8 +71,10 @@ public:
     fb.status = status_;
     fb.enabled = enabled_;
     fb.age.fill(0.0);
+    fb.age = ages_;
     fb.pose = Vec6{{0.2, 0.0, 0.2, 0.0, 0.0, 0.0}};
     fb.has_velocity_torque = true;
+    fb.velocity = velocity_;
     return fb;
   }
 
@@ -106,6 +131,13 @@ public:
     for (size_t i = 0; i < 6; ++i) pos_[i] = p[i];
   }
 
+  void enter_joint_hold(const Vec6 & p, uint8_t speed) override {
+    calls.emplace_back("joint_hold_entry");
+    if (fail_joint_entry_) throw std::runtime_error("injected transport failure");
+    joints(p, speed);
+    mode_ = "joint";
+  }
+
   void cartesian(const Vec6 & p, uint8_t /*speed*/, const std::string & m) override {
     calls.emplace_back("cartesian:" + m);
     status_.ctrl_mode = 1;
@@ -140,6 +172,9 @@ public:
   std::string ch_;
   std::array<double, 7> pos_{};
   Vec6 pose_{{0.2, 0.0, 0.2, 0.0, 0.0, 0.0}};
+  Vec6 velocity_{};
+  std::array<double, 11> ages_{};
+  bool fail_joint_entry_{false};
   std::array<bool, 7> enabled_{{false, false, false, false, false, false, false}};
   ArmStatusFields status_{};
   bool powered_{false};
@@ -194,6 +229,399 @@ TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
   EXPECT_EQ(arm.mit_out_->velocity, command.velocity);
 }
 
+TEST(PiperXDriverCppTest, JointStreamTimeoutRetainsTargetAndRequiresExplicitRecovery) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  double now = 0.0;
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  ctrl.position_hold_on_timeout = true;
+  ctrl.start_mit();
+  ASSERT_TRUE(ctrl.mit_target.has_value());
+  const auto original = ctrl.mit_target->position;
+  arm.pos_[0] += .003;  // A measured holding error must not seed an old target.
+  arm.calls.clear();
+  ctrl.set_mode("joint_stream");
+  EXPECT_DOUBLE_EQ((*ctrl.joint_stream_target)[0], arm.pos_[0]);
+  EXPECT_NE(*ctrl.joint_stream_target, original);
+  EXPECT_EQ(arm.calls.front(), "joint_hold_entry");
+  EXPECT_EQ(std::count(arm.calls.begin(), arm.calls.end(), "power_on"), 0);
+  ctrl.watchdog(false);
+  ASSERT_TRUE(ctrl.joint_stream_ready);
+  auto target = *ctrl.joint_stream_target;
+  target[1] += .002;
+  ctrl.joints(target, 2);
+  arm.pos_[1] -= .001;  // Feedback drift does not move the held target.
+  arm.calls.clear();
+  now += .201;
+  ctrl.watchdog(false);
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+  EXPECT_EQ(*ctrl.joint_stream_target, target);
+  EXPECT_TRUE(arm.calls.empty());
+  EXPECT_THROW(ctrl.joints(target, 2), std::invalid_argument);
+  ctrl.set_mode("joint_stream");
+  EXPECT_FALSE(ctrl.joint_stream_latched);
+  EXPECT_DOUBLE_EQ((*ctrl.joint_stream_target)[1], arm.pos_[1]);
+  ctrl.set_mode("joint_stream_hold");
+  EXPECT_THROW(ctrl.joints(*ctrl.joint_stream_target, 1), std::invalid_argument);
+  EXPECT_THROW(ctrl.set_mode("mit", true), std::invalid_argument);
+  MitTarget restore = *ctrl.mit_target;
+  ctrl.mit(restore);  // Explicit fresh target, not an automatic mode fallback.
+  EXPECT_NO_THROW(ctrl.set_mode("mit", true));
+  EXPECT_EQ(ctrl.mode, "mit");
+}
+
+TEST(PiperXDriverCppTest, JointStreamRejectsUnsafeCommandsAndForeignControlWithoutWriting) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  double now = 0.0;
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  ctrl.position_hold_on_timeout = true;
+  ctrl.start_mit();
+  arm.velocity_[0] = .02;
+  arm.calls.clear();
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  arm.velocity_[0] = 0;
+  arm.pos_[4] = 0;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  arm.pos_[4] = .2;
+  auto moving = *ctrl.mit_target;
+  moving.velocity[0] = .1;  // Stationary feedback alone does not mean a held command.
+  ctrl.mit(moving);
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  moving.velocity[0] = 0;
+  moving.kp[0] = 0;
+  ctrl.mit(moving);
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  moving.kp[0] = kp[0];
+  ctrl.mit(moving);
+  ctrl.set_mode("joint_stream");
+  auto bad = *ctrl.joint_stream_target;
+  bad[1] += .006;
+  arm.calls.clear();
+  EXPECT_THROW(ctrl.joints(bad, 1), std::invalid_argument);
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+  EXPECT_TRUE(arm.calls.empty());
+  // An old MIT target with the same clock value is still an old command.
+  EXPECT_THROW(ctrl.set_mode("mit", true), std::invalid_argument);
+  ctrl.set_mode("joint_stream");
+  EXPECT_THROW(ctrl.joints(*ctrl.joint_stream_target, 6), std::invalid_argument);
+  ctrl.set_mode("joint_stream");
+  now += 1.01;  // A missed watchdog tick must not allow a late first command.
+  EXPECT_THROW(ctrl.joints(*ctrl.joint_stream_target, 1), std::invalid_argument);
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+  ctrl.set_mode("joint_stream");
+  ctrl.watchdog(false);
+  arm.status_.ctrl_mode = 2;
+  arm.status_.teach_status = 1;
+  arm.calls.clear();
+  ctrl.watchdog(false);
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+  EXPECT_FALSE(ctrl.joint_stream_ready);
+  EXPECT_TRUE(arm.calls.empty());  // Never force MIT or joint after takeover.
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, JointStreamQueuedCommandsPreserveFirstFailureAndHeldTarget) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  double now = 0.0;
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  ctrl.position_hold_on_timeout = true;
+  ctrl.start_mit();
+  ctrl.set_mode("joint_stream");
+  const auto held = *ctrl.joint_stream_target;
+  arm.pos_[3] += .006;  // Real trial: entry transient exceeded measured lead.
+  arm.calls.clear();
+  EXPECT_THROW(ctrl.joints(held, 1), std::invalid_argument);
+  const auto cause = ctrl.hold_reason;
+  ASSERT_NE(cause.find("measured lead bound"), std::string::npos);
+  for (int i = 0; i < 3; ++i) {
+    try {
+      ctrl.joints(held, 1);
+      FAIL() << "Latched stream accepted a queued target";
+    } catch (const std::invalid_argument & error) {
+      EXPECT_EQ(error.what(), cause);
+    }
+    EXPECT_EQ(ctrl.hold_reason, cause);
+    EXPECT_EQ(*ctrl.joint_stream_target, held);
+  }
+  EXPECT_TRUE(arm.calls.empty());
+  ctrl.set_mode("joint_stream_hold");
+  const auto explicit_reason = ctrl.hold_reason;
+  EXPECT_NE(explicit_reason.find("explicitly held"), std::string::npos);
+  EXPECT_THROW(ctrl.joints(held, 1), std::invalid_argument);
+  EXPECT_EQ(ctrl.hold_reason, explicit_reason);
+}
+
+TEST(PiperXDriverCppTest, JointStreamFailedEntryRetainsMitAndFeedbackLossLatches) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  double now = 0.0;
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  ctrl.position_hold_on_timeout = true;
+  ctrl.start_mit();
+  const auto held = arm.mit_out_->position;
+  arm.fail_joint_entry_ = true;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::runtime_error);
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+  arm.calls.clear();
+  now += .3;
+  ctrl.watchdog(false);
+  EXPECT_EQ(arm.calls, std::vector<std::string>{"retain_mit"});
+  EXPECT_EQ(arm.mit_out_->position, held);
+  arm.ages_.fill(.3);
+  EXPECT_THROW(ctrl.watchdog(false), std::invalid_argument);
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+}
+
+TEST(PiperXDriverCppTest, JointStreamInvalidFeedbackAndZeroBandCannotAdvanceTheTarget) {
+  for (int fault = 0; fault < 5; ++fault) {
+    SCOPED_TRACE(fault);
+    MockArm arm;
+    arm.pos_ = {{.007, .5, -.5, .2, .2, .2, .02}};
+    double now = 0.0;
+    const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+    Controller ctrl(arm, [&] { return now; }, std::nullopt, 1, std::nullopt,
+                    0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+    ctrl.position_hold_on_timeout = true;
+    ctrl.start_mit();
+    ctrl.set_mode("joint_stream");
+    const auto held = *ctrl.joint_stream_target;
+    auto next = held;
+    if (fault == 0) arm.pos_[0] = std::numeric_limits<double>::quiet_NaN();
+    if (fault == 1) arm.velocity_[0] = std::numeric_limits<double>::quiet_NaN();
+    if (fault == 2) arm.pos_[0] = 0.0;
+    if (fault == 3) arm.ages_[0] = .201;
+    if (fault == 4) next[0] = .004;  // Within lead bound, but inside censored region.
+    arm.calls.clear();
+    if (fault != 4) EXPECT_THROW(ctrl.watchdog(false), std::invalid_argument);
+    EXPECT_THROW(ctrl.joints(next, 1), std::invalid_argument);
+    EXPECT_TRUE(ctrl.joint_stream_latched);
+    EXPECT_EQ(*ctrl.joint_stream_target, held);
+    EXPECT_TRUE(arm.calls.empty());
+  }
+}
+
+TEST(PiperXDriverCppTest, JointStreamMitReturnRequiresFreshStationaryOwnedFeedback) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  double now = 0.0;
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  ctrl.position_hold_on_timeout = true;
+  ctrl.start_mit();
+  ctrl.set_mode("joint_stream");
+  ctrl.watchdog(false);
+  ctrl.set_mode("joint_stream_hold");
+  ctrl.mit(*ctrl.mit_target);
+  arm.calls.clear();
+  arm.velocity_[0] = .02;
+  EXPECT_THROW(ctrl.set_mode("mit", true), std::invalid_argument);
+  arm.velocity_[0] = 0;
+  arm.ages_[0] = .201;
+  EXPECT_THROW(ctrl.set_mode("mit", true), std::invalid_argument);
+  arm.ages_[0] = 0;
+  arm.status_.mode_feedback = 6;  // A later MIT producer, not failed-entry recovery.
+  EXPECT_THROW(ctrl.set_mode("mit", true), std::invalid_argument);
+  arm.status_.mode_feedback = 1;
+  arm.status_.ctrl_mode = 2;
+  EXPECT_THROW(ctrl.set_mode("mit", true), std::invalid_argument);
+  EXPECT_EQ(ctrl.mode, "joint_stream");
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+  EXPECT_TRUE(arm.calls.empty());
+  arm.status_.ctrl_mode = 1;
+  EXPECT_NO_THROW(ctrl.set_mode("mit", true));
+  EXPECT_EQ(ctrl.mode, "mit");
+}
+
+TEST(PiperXDriverCppTest, JointHoldEntryPreloadsEveryJointBeforePositionMode) {
+  const Vec6 target{{.23, .51, -.65, .12, -.18, .4}};
+  const auto encoded = encode_joint_ctrl(target);
+  std::array<std::array<uint8_t, 8>, 3> stored{};  // Arbitrary old firmware target.
+  unsigned seen = 0;
+  bool position_mode = false;
+  for (const auto & frame : encode_joint_hold_entry_batch(target, 1, 0xAD)) {
+    if (frame.can_id >= 0x155 && frame.can_id <= 0x157) {
+      const auto pair = frame.can_id - 0x155;
+      stored[pair] = frame.data;
+      seen |= 1u << pair;
+    } else if (frame.can_id == 0x151 && frame.data[1] == 1) {
+      position_mode = true;
+      EXPECT_EQ(seen, 7u);  // No stale pair may become active at the mode edge.
+      for (size_t pair = 0; pair < 3; ++pair) EXPECT_EQ(stored[pair], encoded[pair].data);
+      EXPECT_EQ(frame.data[2], 1u);
+      EXPECT_EQ(frame.data[3], 0u);
+    } else {
+      EXPECT_EQ(frame.can_id, 0x151u);  // No enable/disable/gripper side effects.
+    }
+  }
+  EXPECT_TRUE(position_mode);
+}
+
+TEST(PiperXDriverCppTest, StrictCanTransportDeliversCompleteDatagramsWithoutHardware) {
+  DatagramPair pair;
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair.fd), 0);
+  const auto frames = encode_joint_hold_entry_batch(Vec6{{.1, .5, -.5, .2, .2, .2}}, 1, 0xAD);
+  ASSERT_TRUE(detail::send_can_batch(pair.fd[0], frames.data(), frames.size(), true));
+  for (const auto & expected : frames) {
+    struct can_frame received{};
+    ASSERT_EQ(::recv(pair.fd[1], &received, sizeof(received), MSG_DONTWAIT), sizeof(received));
+    EXPECT_EQ(received.can_id, expected.can_id);
+    EXPECT_EQ(received.can_dlc, expected.dlc);
+    EXPECT_TRUE(std::equal(expected.data.begin(), expected.data.end(), received.data));
+  }
+  auto invalid = frames;
+  invalid[0].dlc = 9;
+  EXPECT_THROW(detail::send_can_batch(pair.fd[0], invalid.data(), invalid.size(), true), std::invalid_argument);
+  struct can_frame none{};
+  EXPECT_EQ(::recv(pair.fd[1], &none, sizeof(none), MSG_DONTWAIT), -1);
+}
+
+TEST(PiperXDriverCppTest, StrictCanTransportRejectsFullAndPartialQueueBeforeModeBatch) {
+  DatagramPair pair;
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair.fd), 0);
+  int bytes = 4096;
+  ASSERT_EQ(::setsockopt(pair.fd[0], SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)), 0);
+  struct can_frame filler{};
+  filler.can_id = 0x700;
+  size_t queued = 0;
+  while (::send(pair.fd[0], &filler, sizeof(filler), MSG_DONTWAIT) >= 0) {
+    ASSERT_LT(++queued, 1000u);
+  }
+  ASSERT_GT(queued, 0u);
+  ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+  const auto frames = encode_joint_hold_entry_batch(Vec6{{.1, .5, -.5, .2, .2, .2}}, 1, 0xAD);
+  EXPECT_FALSE(detail::send_can_batch(pair.fd[0], frames.data(), 3, false));
+  EXPECT_THROW(detail::send_can_batch(pair.fd[0], frames.data(), 3, true), std::runtime_error);
+  // Free one datagram, forcing an accepted prefix followed by EAGAIN.
+  ASSERT_EQ(::recv(pair.fd[1], &filler, sizeof(filler), MSG_DONTWAIT), sizeof(filler));
+  detail::CanTxConfirmation confirmation;
+  const auto record_queued = [&](const RawCanFrame * accepted, size_t count) { confirmation.accepted(accepted, count); };
+  EXPECT_THROW({
+    detail::send_can_batch(pair.fd[0], frames.data(), 3, true, record_queued);
+    detail::send_can_batch(pair.fd[0], frames.data() + 3, frames.size() - 3, true);
+  }, std::runtime_error);
+  size_t preloaded = 0;
+  struct can_frame received{};
+  while (::recv(pair.fd[1], &received, sizeof(received), MSG_DONTWAIT) >= 0) {
+    EXPECT_NE(received.can_id, 0x151u);  // Mode batch was never enqueued.
+    if (received.can_id >= 0x155 && received.can_id <= 0x157) ++preloaded;
+  }
+  EXPECT_GT(preloaded, 0u);
+  EXPECT_LT(preloaded, 3u);
+  EXPECT_EQ(confirmation.pending(), preloaded);  // Unsent suffix never awaits an echo.
+}
+
+TEST(PiperXDriverCppTest, CanTxConfirmationRequiresEveryOwnEchoIncludingDuplicates) {
+  detail::CanTxConfirmation confirmation;
+  const auto frames = encode_joint_ctrl(Vec6{{.1, .5, -.5, .2, .2, .2}});
+  confirmation.accepted(frames.data(), frames.size());
+  confirmation.accepted(frames.data(), 1);
+  EXPECT_FALSE(confirmation.observe(frames[0], false));  // Identical foreign traffic.
+  EXPECT_EQ(confirmation.pending(), 4u);
+  EXPECT_TRUE(confirmation.observe(frames[2], true));  // Echoes may arrive out of order.
+  EXPECT_TRUE(confirmation.observe(frames[0], true));
+  EXPECT_TRUE(confirmation.observe(frames[1], true));
+  EXPECT_FALSE(confirmation.complete());
+  EXPECT_TRUE(confirmation.observe(frames[0], true));
+  EXPECT_TRUE(confirmation.complete());
+  EXPECT_EQ(confirmation.confirmed(), 4u);
+  RawCanFrame untracked;
+  untracked.can_id = 0x15A;
+  EXPECT_TRUE(confirmation.observe(untracked, true));  // Still not sensor feedback.
+  EXPECT_TRUE(confirmation.complete());
+}
+
+TEST(PiperXDriverCppTest, CanTxConfirmationMissingUnexpectedAndOverflowRemainUnconfirmed) {
+  const auto frames = encode_joint_ctrl(Vec6{{.1, .5, -.5, .2, .2, .2}});
+  detail::CanTxConfirmation confirmation;
+  confirmation.accepted(frames.data(), frames.size());
+  confirmation.observe(frames[0], true);
+  confirmation.observe(frames[1], true);
+  EXPECT_FALSE(confirmation.complete());  // Dropped last echo cannot be guessed.
+  auto wrong = frames[2];
+  wrong.data[0] ^= 1;
+  confirmation.observe(wrong, true);
+  EXPECT_TRUE(confirmation.failed());
+  confirmation.observe(frames[2], true);
+  EXPECT_FALSE(confirmation.complete());  // Unexpected echo fault is latched.
+  detail::CanTxConfirmation overflow;
+  for (int i = 0; i < 513; ++i) overflow.accepted(frames.data(), 1);
+  EXPECT_TRUE(overflow.failed());
+  EXPECT_EQ(overflow.pending(), 512u);
+}
+
+TEST(PiperXDriverCppTest, CanTxEchoKernelFlagsInIsolatedVirtualNetwork) {
+  if (!std::getenv("PIPER_TEST_VCAN")) {
+    GTEST_SKIP() << "Requires an explicit isolated network namespace with testcan0";
+  }
+  const char * parent_namespace = std::getenv("PIPER_TEST_PARENT_NETNS");
+  ASSERT_NE(parent_namespace, nullptr);
+  ASSERT_NE(std::filesystem::read_symlink("/proc/self/ns/net").string(), std::string(parent_namespace));
+  ASSERT_EQ(::if_nametoindex("can1"), 0u);
+  const auto index = ::if_nametoindex("testcan0");
+  ASSERT_NE(index, 0u);
+  // vcan has kernel loopback, not a physical driver's round-trip echo. The
+  // production gate must not advertise this as hardware transmission proof.
+  ASSERT_FALSE(detail::interface_supports_tx_echo("testcan0"));
+  DatagramPair pair;
+  for (int & fd : pair.fd) {
+    fd = ::socket(PF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW);
+    ASSERT_GE(fd, 0);
+    sockaddr_can address{};
+    address.can_family = AF_CAN;
+    address.can_ifindex = static_cast<int>(index);
+    ASSERT_EQ(::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+  }
+  int own = 1;
+  ASSERT_EQ(::setsockopt(pair.fd[0], SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &own, sizeof(own)), 0);
+  const auto frames = encode_joint_ctrl(Vec6{{.1, .5, -.5, .2, .2, .2}});
+  detail::CanTxConfirmation confirmation;
+  auto receive = [&]() {
+    pollfd ready{pair.fd[0], POLLIN, 0};
+    if (::poll(&ready, 1, 1000) != 1) throw std::runtime_error("Missing virtual CAN test frame");
+    can_frame frame{};
+    iovec data{&frame, sizeof(frame)};
+    msghdr message{};
+    message.msg_iov = &data;
+    message.msg_iovlen = 1;
+    if (::recvmsg(pair.fd[0], &message, 0) != sizeof(frame)) throw std::runtime_error("Incomplete virtual CAN frame");
+    RawCanFrame received;
+    received.can_id = frame.can_id;
+    received.dlc = frame.can_dlc;
+    std::copy_n(frame.data, 8, received.data.begin());
+    return std::make_pair(received, message.msg_flags);
+  };
+  // Same bytes from another local socket have DONTROUTE, but not CONFIRM.
+  ASSERT_TRUE(detail::send_can_batch(pair.fd[1], frames.data(), 1, true));
+  auto foreign = receive();
+  EXPECT_TRUE(foreign.second & MSG_DONTROUTE);
+  EXPECT_FALSE(foreign.second & MSG_CONFIRM);
+  EXPECT_FALSE(confirmation.observe(foreign.first, foreign.second & MSG_CONFIRM));
+  ASSERT_TRUE(detail::send_can_batch(pair.fd[0], frames.data(), frames.size(), true,
+    [&](const RawCanFrame * sent, size_t count) { confirmation.accepted(sent, count); }));
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto echo = receive();
+    ASSERT_TRUE(echo.second & MSG_CONFIRM);
+    EXPECT_TRUE(confirmation.observe(echo.first, true));
+  }
+  EXPECT_TRUE(confirmation.complete());
+  EXPECT_EQ(confirmation.confirmed(), 3u);
+}
+
 TEST(PiperXDriverCppTest, FleetConfigAndDynamicsLoadCleanly) {
   FleetConfig fleet(default_config_path());
   ASSERT_EQ(fleet.arms.size(), 4u);
@@ -212,6 +640,435 @@ TEST(PiperXDriverCppTest, FleetConfigAndDynamicsLoadCleanly) {
   for (double val : g) {
     EXPECT_TRUE(std::isfinite(val));
   }
+}
+
+TEST(PiperXDriverCppTest, MitShadowWarmsAdaptiveStateWithoutPowerModeOrCan) {
+  MitShadow shadow(default_config_path(), "arm_1", {{"gravity_scale", 0}, {"friction_scale", 0},
+    {"s_a", 2}, {"offset_ramp_s", 2}});
+  Feedback sample;
+  sample.position = std::array<double, 7>{{.1, .5, -.5, .2, .2, .2, .02}};
+  sample.status = ArmStatusFields{1, 0, 6, 2, 0, 0, 0};
+  sample.enabled.fill(true);
+  sample.age.fill(.005);
+  sample.has_velocity_torque = true;
+  MitTarget command;
+  std::copy_n(sample.position->begin(), 6, command.position.begin());
+  command.kp.fill(30);
+  command.kd.fill(2);
+  auto initial = shadow.step(sample, command, .005);
+  EXPECT_NEAR(initial.adaptive_scale, .005, 1e-12);
+  EXPECT_NEAR(initial.output.kp[0], 30.15, 1e-12);
+  MitShadowResult settled = initial;
+  for (int i = 1; i < 500; ++i) settled = shadow.step(sample, command, .005);
+  EXPECT_EQ(settled.computed_outputs, 500u);
+  EXPECT_NEAR(settled.adaptive_scale, 2.0, 1e-12);
+  EXPECT_NEAR(settled.output.kp[0], 90.0, 1e-12);
+  EXPECT_NEAR(settled.output.kd[0], 2.0 * std::sqrt(3.0), 1e-12);
+  EXPECT_EQ(settled.output.position, command.position);
+  EXPECT_EQ(settled.output.gravity_offset, Vec6{});
+  EXPECT_EQ(settled.output.torque, Vec6{});
+}
+
+TEST(PiperXDriverCppTest, MitShadowRejectsBadFeedbackAndCommandsBeforeAdvancingReplay) {
+  MitShadow shadow(default_config_path(), "arm_1", {{"gravity_scale", 0}, {"friction_scale", 0}});
+  Feedback sample;
+  sample.position = std::array<double, 7>{{.1, .5, -.5, .2, .2, .2, .02}};
+  sample.status = ArmStatusFields{1, 0, 6, 2, 0, 0, 0};
+  sample.enabled.fill(true);
+  sample.age.fill(.005);
+  sample.has_velocity_torque = true;
+  MitTarget command;
+  std::copy_n(sample.position->begin(), 6, command.position.begin());
+  command.kp.fill(30);
+  command.kd.fill(2);
+  for (const auto invalid_dt : {0., -.1, .051, std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_THROW(shadow.step(sample, command, invalid_dt), std::invalid_argument);
+  }
+  auto invalid = sample;
+  invalid.age[10] = .201;
+  EXPECT_THROW(shadow.step(invalid, command, .005), std::invalid_argument);
+  invalid = sample;
+  invalid.status->mode_feedback = 1;
+  EXPECT_THROW(shadow.step(invalid, command, .005), std::invalid_argument);
+  invalid = sample;
+  invalid.velocity[0] = std::numeric_limits<double>::infinity();
+  EXPECT_THROW(shadow.step(invalid, command, .005), std::invalid_argument);
+  auto invalid_command = command;
+  invalid_command.gravity_offset[0] = .01;
+  EXPECT_THROW(shadow.step(sample, invalid_command, .005), std::invalid_argument);
+  const auto valid = shadow.step(sample, command, .005);
+  EXPECT_EQ(valid.computed_outputs, 1u);
+  EXPECT_NEAR(valid.elapsed, .005, 1e-12);
+  EXPECT_THROW(MitShadow(default_config_path(), "arm_1", {{"gravity_scale", 1.01}}), std::invalid_argument);
+  EXPECT_THROW(MitShadow(default_config_path(), "arm_1", {{"unknown_setting", 0}}), std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, StaticMitHistoryRequiresUnchangedLocalCompleteRecentAndQuietOutput) {
+  detail::MitHoldHistory history;
+  MitTarget command;
+  command.position = {{.1,.5,-.5,.2,.2,.2}};
+  command.kp.fill(30.);
+  command.kd.fill(2.);
+  const auto frames = encode_mit_command(command);
+  double stamp = 10.;
+  for (int tick = 0; tick < 125; ++tick) {
+    stamp = 10.+tick*.005;
+    for (const auto & frame : frames) history.observe(frame, stamp, true);
+  }
+  EXPECT_NO_THROW(history.require_match(frames, stamp+.001, false));
+  EXPECT_THROW(history.require_match(frames, stamp+.001, true), std::runtime_error);
+  EXPECT_NO_THROW(history.require_match(frames, stamp+.007, true));
+  EXPECT_THROW(history.require_match(frames, stamp+.031, true), std::runtime_error);
+  EXPECT_THROW(history.require_match(frames, stamp-.001, false), std::runtime_error);
+  EXPECT_THROW(history.require_match(frames, std::numeric_limits<double>::quiet_NaN(), true), std::invalid_argument);
+  auto wrong = frames;
+  wrong[5].data[0] ^= 1;
+  EXPECT_THROW(history.require_match(wrong, stamp+.007, true), std::runtime_error);
+  history.observe(wrong[5], stamp+.005, true);
+  EXPECT_THROW(history.require_match(wrong, stamp+.012, true), std::runtime_error);
+  EXPECT_EQ(history.snapshot(stamp+.012).count[5], 1u);
+}
+
+TEST(PiperXDriverCppTest, StaticMitHistoryRejectsMissingRemoteMalformedAndInterruptedSequences) {
+  const auto frames = encode_mit_command(MitTarget{});
+  for (const std::string bad : {"missing", "remote", "invalid", "gap", "backwards"}) {
+    detail::MitHoldHistory history;
+    for (int tick = 0; tick < 125; ++tick) {
+      for (size_t i = 0; i < 6; ++i) {
+        if (bad == "missing" && i == 2) continue;
+        history.observe(frames[i], 10.+tick*.005, !(bad == "remote" && i == 2));
+      }
+    }
+    const double last = 10.+124*.005;
+    double now = last+.007;
+    if (bad == "invalid") {
+      auto malformed = frames[2]; malformed.dlc = 7;
+      history.observe(malformed, last+.001, true);
+    }
+    if (bad == "gap") { history.observe(frames[2], last+.020, true); now = last+.027; }
+    if (bad == "backwards") history.observe(frames[2], last-.005, true);
+    EXPECT_THROW(history.require_match(frames, now, true), std::runtime_error) << bad;
+  }
+}
+
+TEST(PiperXDriverCppTest, StaticMitFeedbackRejectsMotionStaleAndForeignMode) {
+  Feedback sample;
+  sample.position = std::array<double,7>{{.1,.5,-.5,.2,.2,.2,.02}};
+  sample.status = ArmStatusFields{1,0,6,2,0,0,0};
+  sample.enabled.fill(true);
+  sample.age.fill(.005);
+  sample.motor_age.fill(.005);
+  sample.has_velocity_torque = true;
+  EXPECT_NO_THROW(detail::require_static_mit_feedback(sample));
+  auto bad = sample; bad.velocity[1] = .006;
+  EXPECT_THROW(detail::require_static_mit_feedback(bad), std::runtime_error);
+  bad = sample; bad.age[8] = .201;
+  EXPECT_THROW(detail::require_static_mit_feedback(bad), std::runtime_error);
+  bad = sample; bad.age[4] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(detail::require_static_mit_feedback(bad), std::runtime_error);
+  bad = sample; bad.status->mode_feedback = 1;
+  EXPECT_THROW(detail::require_static_mit_feedback(bad), std::runtime_error);
+  bad = sample; bad.enabled[5] = false;
+  EXPECT_THROW(detail::require_static_mit_feedback(bad), std::runtime_error);
+  bad = sample; bad.status->err_code = 1;
+  EXPECT_THROW(detail::require_static_mit_feedback(bad), std::runtime_error);
+  bad = sample; bad.motor_age[5] = .051;
+  EXPECT_THROW(detail::require_static_mit_feedback(bad), std::runtime_error);
+}
+
+TEST(PiperXDriverCppTest, MitConfirmationTracksSixOwnEchoesOnlyWhenExplicitlyEnabled) {
+  const auto frames = encode_mit_command(MitTarget{});
+  detail::CanTxConfirmation ordinary, adoption(true);
+  ordinary.accepted(frames.data(), frames.size());
+  adoption.accepted(frames.data(), frames.size());
+  EXPECT_TRUE(ordinary.complete());
+  EXPECT_EQ(adoption.pending(), 6u);
+  for (const auto & frame : frames) EXPECT_FALSE(adoption.observe(frame, false));
+  EXPECT_EQ(adoption.pending(), 6u);
+  for (size_t i = 0; i < 5; ++i) adoption.observe(frames[i], true);
+  EXPECT_FALSE(adoption.complete());
+  adoption.observe(frames[5], true);
+  EXPECT_TRUE(adoption.complete());
+  EXPECT_EQ(adoption.confirmed(), 6u);
+  adoption.observe(frames[5], true);
+  EXPECT_TRUE(adoption.failed());
+}
+
+TEST(PiperXDriverCppTest, StoppedWriterUsesPidfdAndRejectsLiveOrUnrelatedDescriptors) {
+  struct Child {
+    pid_t pid{-1};
+    int fd{-1};
+    ~Child() {
+      if (pid > 0) { ::kill(pid, SIGKILL); ::waitpid(pid, nullptr, 0); }
+      if (fd >= 0) ::close(fd);
+    }
+  } child;
+  child.pid = ::fork();
+  if (child.pid == 0) { for (;;) ::pause(); }
+  ASSERT_GE(child.pid, 0);
+  child.fd = static_cast<int>(::syscall(SYS_pidfd_open, child.pid, 0));
+  ASSERT_GE(child.fd, 0);
+  EXPECT_THROW(detail::StoppedWriter{child.fd}, std::runtime_error);
+  EXPECT_THROW(detail::StoppedWriter{-1}, std::runtime_error);
+  ASSERT_EQ(::kill(child.pid, SIGSTOP), 0);
+  int status = 0;
+  ASSERT_EQ(::waitpid(child.pid, &status, WUNTRACED), child.pid);
+  ASSERT_TRUE(WIFSTOPPED(status));
+  detail::StoppedWriter writer(child.fd);
+  EXPECT_TRUE(writer.stopped());
+  EXPECT_FALSE(writer.exited());
+  ::close(child.fd); child.fd = -1;  // The proof owns an independent descriptor.
+  ASSERT_EQ(::kill(child.pid, SIGCONT), 0);
+  ASSERT_EQ(::waitpid(child.pid, &status, WCONTINUED), child.pid);
+  EXPECT_FALSE(writer.stopped());
+  EXPECT_FALSE(writer.exited());
+  ASSERT_EQ(::kill(child.pid, SIGKILL), 0);
+  ASSERT_EQ(::waitpid(child.pid, &status, 0), child.pid);
+  child.pid = -1;
+  EXPECT_TRUE(writer.exited());
+  EXPECT_FALSE(writer.stopped());
+}
+
+TEST(PiperXDriverCppTest, ReadOnlyAndPreparedSocketLifecyclesSendNoVirtualCanFrames) {
+  if (!std::getenv("PIPER_TEST_VCAN")) {
+    GTEST_SKIP() << "Requires an explicit isolated network namespace with testcan0";
+  }
+  const char * parent_namespace = std::getenv("PIPER_TEST_PARENT_NETNS");
+  ASSERT_NE(parent_namespace, nullptr);
+  ASSERT_NE(std::filesystem::read_symlink("/proc/self/ns/net").string(), std::string(parent_namespace));
+  ASSERT_EQ(::if_nametoindex("can1"), 0u);
+  const auto index = ::if_nametoindex("testcan0");
+  ASSERT_NE(index, 0u);
+  DatagramPair pair;
+  pair.fd[0] = ::socket(PF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW);
+  ASSERT_GE(pair.fd[0], 0);
+  sockaddr_can address{};
+  address.can_family = AF_CAN;
+  address.can_ifindex = static_cast<int>(index);
+  ASSERT_EQ(::bind(pair.fd[0], reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+  const Vec6 q{{.1, .5, -.5, .2, .2, .2}};
+  const auto encoded = encode_joint_ctrl(q);
+  // This socket does not receive its own traffic. Anything it receives would
+  // be an observer write, including startup queries or destructor side effects.
+  auto stream = std::async(std::launch::async, [&] {
+    for (unsigned tick = 0; tick < 200; ++tick) {
+      for (size_t i = 0; i < encoded.size(); ++i) {
+        can_frame frame{};
+        frame.can_id = 0x2A5 + i;
+        frame.can_dlc = 8;
+        std::copy_n(encoded[i].data.begin(), 8, frame.data);
+        if (::send(pair.fd[0], &frame, sizeof(frame), MSG_DONTWAIT) != sizeof(frame)) return false;
+      }
+      can_frame gripper{};
+      gripper.can_id = 0x2A8;
+      gripper.can_dlc = 8;
+      if (::send(pair.fd[0], &gripper, sizeof(gripper), MSG_DONTWAIT) != sizeof(gripper)) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+  });
+  for (const auto access : {SocketCanArm::Access::Observe, SocketCanArm::Access::Prepared}) {
+    SocketCanArm observer("testcan0", access);
+    EXPECT_EQ(observer.read_only(), access == SocketCanArm::Access::Observe);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!observer.snapshot().position.has_value() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(observer.snapshot().position.has_value());
+    // Wire feedback uses integer millidegrees (5730 for the 0.1 rad fixture).
+    EXPECT_NEAR((*observer.snapshot().position)[0], 5.730 * 3.14159265358979323846 / 180., 1e-12);
+    EXPECT_THROW(observer.power(true), std::runtime_error);
+    EXPECT_THROW(observer.power(false), std::runtime_error);
+    EXPECT_THROW(observer.mode("mit"), std::runtime_error);
+    EXPECT_THROW(observer.leave_drag(), std::runtime_error);
+    EXPECT_THROW(observer.enter_drag(), std::runtime_error);
+    EXPECT_THROW(observer.joints(q, 1), std::runtime_error);
+    EXPECT_THROW(observer.enter_joint_hold(q, 1), std::runtime_error);
+    EXPECT_THROW(observer.cartesian(q, 1, "point"), std::runtime_error);
+    if (access == SocketCanArm::Access::Observe) {
+      EXPECT_THROW(observer.mit(MitTarget{}), std::runtime_error);
+    } else {
+      EXPECT_THROW(observer.mit(MitTarget{}), std::invalid_argument);
+    }
+    EXPECT_THROW(observer.retain_mit(), std::runtime_error);
+    EXPECT_THROW(observer.grip(.02, 1, false), std::runtime_error);
+    EXPECT_THROW(observer.grip(.02, 1, true), std::runtime_error);
+    EXPECT_THROW(observer.calibrate_effector(), std::runtime_error);
+    EXPECT_THROW(observer.adopt_static_mit(MitTarget{}, -1), std::runtime_error);
+    EXPECT_THROW(observer.commit_mit_adoption(), std::runtime_error);
+    observer.close();
+    EXPECT_EQ(observer.can_tx_frames(), 0u);
+  }
+  // future waits for the bounded sender before closing its socket.
+  EXPECT_TRUE(stream.get());
+  pollfd unexpected{pair.fd[0], POLLIN, 0};
+  EXPECT_EQ(::poll(&unexpected, 1, 20), 0);
+}
+
+TEST(PiperXDriverCppTest, PreparedDriverWarmsFromRosAndLiveCanWithoutPublishingAsControllerOrSending) {
+  if (!std::getenv("PIPER_TEST_VCAN")) GTEST_SKIP() << "Requires isolated testcan0";
+  const char * original_namespace = std::getenv("PIPER_TEST_PARENT_NETNS");
+  ASSERT_NE(original_namespace, nullptr);
+  ASSERT_NE(std::filesystem::read_symlink("/proc/self/ns/net").string(), std::string(original_namespace));
+  ASSERT_EQ(::if_nametoindex("can1"), 0u);
+  const auto index = ::if_nametoindex("testcan0");
+  ASSERT_NE(index, 0u);
+  DatagramPair pair;
+  pair.fd[0] = ::socket(PF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW);
+  ASSERT_GE(pair.fd[0], 0);
+  sockaddr_can address{}; address.can_family = AF_CAN; address.can_ifindex = index;
+  ASSERT_EQ(::bind(pair.fd[0], reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+  MitTarget command;
+  command.position = {{.1,.5,-.5,.2,.2,.2}};
+  command.kp.fill(30.); command.kd.fill(2.);
+  const auto positions = encode_joint_ctrl(command.position);
+  const auto output = encode_mit_command(command);
+  std::atomic<bool> stop{false};
+  struct StopOnExit { std::atomic<bool> & flag; ~StopOnExit() { flag.store(true); } };
+  auto stream = std::async(std::launch::async, [&] {
+    auto send = [&](uint32_t id, const std::array<uint8_t,8> & bytes) {
+      can_frame frame{}; frame.can_id = id; frame.can_dlc = 8;
+      std::copy(bytes.begin(),bytes.end(),frame.data);
+      return ::send(pair.fd[0],&frame,sizeof(frame),MSG_DONTWAIT) == sizeof(frame);
+    };
+    for (unsigned tick = 0; tick < 1600 && !stop.load(); ++tick) {
+      for (size_t i = 0; i < 3; ++i) if (!send(0x2a5+i, positions[i].data)) return false;
+      if (!send(0x2a8, {{0,0,0,0,0,0,64,0}})) return false;
+      if (!send(0x2a1, {{1,0,6,2,0,0,0,0}})) return false;
+      for (size_t i = 0; i < 6; ++i) {
+        if (!send(0x251+i, {})) return false;
+        if (!send(0x261+i, {{0,0,0,0,0,64,0,0}})) return false;
+        if (!send(output[i].can_id, output[i].data)) return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+  });
+  StopOnExit finish{stop};
+  if (!rclcpp::ok()) rclcpp::init(0,nullptr);
+  auto arm = std::make_unique<SocketCanArm>("testcan0", SocketCanArm::Access::Prepared);
+  auto * raw = arm.get();
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "-r", "__ns:=/arm_1"});
+  options.parameter_overrides({rclcpp::Parameter("config_file",default_config_path()),
+                              rclcpp::Parameter("arm_id","arm_1"),
+                              rclcpp::Parameter("startup_mode","prepare")});
+  auto driver = std::make_shared<DriverNode>(options,std::move(arm),false);
+  EXPECT_FALSE(driver->interactive_startup());
+  ControllerReconfigureArgs settings;
+  settings.gravity_scale = 0.; settings.friction_scale = 0.; settings.s_a = 0.;
+  driver->controller().reconfigure(settings);
+  auto fixture = std::make_shared<rclcpp::Node>("prepared_driver_fixture");
+  auto publisher = fixture->create_publisher<piper_x_interfaces::msg::MitCommand>(
+    "/arm_1/command/mit",rclcpp::QoS(5).best_effort());
+  std::vector<std::string> states;
+  auto subscription = fixture->create_subscription<std_msgs::msg::String>(
+    "/arm_1/handoff/control_state",10,[&](std_msgs::msg::String::SharedPtr msg) { states.push_back(msg->data); });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(driver); executor.add_node(fixture);
+  piper_x_interfaces::msg::MitCommand message;
+  message.position = command.position; message.velocity = command.velocity;
+  message.kp = command.kp; message.kd = command.kd; message.torque = command.torque;
+  bool ready = false;
+  const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(6);
+  while (std::chrono::steady_clock::now() < deadline) {
+    publisher->publish(message);
+    executor.spin_some();
+    driver->publish_step();
+    const auto staged = raw->staging_status();
+    if (staged.ready) { ready = true; break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(ready);
+  EXPECT_GE(raw->staging_status().steps,500u);
+  EXPECT_EQ(raw->can_tx_frames(),0u);
+  ASSERT_FALSE(states.empty());
+  const auto state = YAML::Load(states.back());
+  EXPECT_EQ(state["adoption_phase"].as<std::string>(),"prepared");
+  EXPECT_TRUE(state["applied_kp"].IsNull());
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_DOUBLE_EQ(state["mit_target_kp"][i].as<double>(), 30);
+    EXPECT_DOUBLE_EQ(state["mit_target_kd"][i].as<double>(), 2);
+  }
+  EXPECT_EQ(state["rates"]["mit_tx_hz"].as<double>(),0.);
+  EXPECT_EQ(fixture->count_publishers("/arm_1/control_state"),0u);
+  EXPECT_EQ(fixture->count_publishers("/arm_1/joint_states_feedback"),0u);
+  const auto services = fixture->get_service_names_and_types();
+  EXPECT_EQ(services.count("/arm_1/enable_srv"),0u);
+  EXPECT_EQ(services.count("/arm_1/set_mode"),0u);
+  EXPECT_EQ(services.count("/arm_1/configure_arm"),0u);
+  EXPECT_NE(services.count("/arm_1/handoff/adopt"),0u);
+  EXPECT_NE(services.count("/arm_1/handoff/commit"),0u);
+  EXPECT_FALSE(driver->set_parameter(rclcpp::Parameter("s_a",1.)).successful);
+  // Virtual CAN lacks driver ECHO: it cannot authorize an actual adoption.
+  EXPECT_THROW(raw->adopt_static_mit(*raw->staging_status().computed_output,-1),std::runtime_error);
+  EXPECT_THROW(raw->commit_mit_adoption(),std::runtime_error);
+  message.velocity[0] = .01;
+  for (int tick = 0; tick < 5; ++tick) {
+    publisher->publish(message); executor.spin_some(); driver->publish_step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_FALSE(raw->staging_status().ready);
+  EXPECT_EQ(raw->can_tx_frames(),0u);
+  driver->shutdown_driver();
+  EXPECT_EQ(raw->can_tx_frames(),0u);
+  executor.remove_node(driver); driver.reset();
+  executor.remove_node(fixture); fixture.reset();
+  stop.store(true);
+  EXPECT_TRUE(stream.get());
+  pollfd unexpected{pair.fd[0],POLLIN,0};
+  EXPECT_EQ(::poll(&unexpected,1,20),0);
+}
+
+TEST(PiperXDriverCppTest, ReadOnlyDriverPublishesFeedbackWithoutControlInterfacesOrShutdownMotion) {
+  if (!rclcpp::ok()) rclcpp::init(0, nullptr);
+  auto mock = std::make_unique<MockArm>("can0");
+  MockArm * arm = mock.get();
+  arm->status_.ctrl_mode = 1;
+  arm->status_.mode_feedback = 6;
+  arm->enabled_.fill(true);  // Actual feedback is enabled, but this observer does not own it.
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "-r", "__ns:=/arm_1", "-p", "startup_mode:=observe"});
+  auto driver = std::make_shared<DriverNode>(options, std::move(mock), true);
+  auto client = std::make_shared<rclcpp::Node>("readonly_driver_test_client");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(driver);
+  executor.add_node(client);
+  std::string telemetry;
+  auto sub = client->create_subscription<std_msgs::msg::String>(
+    "/arm_1/control_state", 10,
+    [&](const std_msgs::msg::String::SharedPtr msg) { telemetry = msg->data; });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (telemetry.empty() && std::chrono::steady_clock::now() < deadline) {
+    executor.spin_some();
+    driver->fast_control_step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_FALSE(telemetry.empty());
+  const auto state = YAML::Load(telemetry);
+  EXPECT_TRUE(state["read_only"].as<bool>());
+  EXPECT_EQ(state["mode"].as<std::string>(), "observe");
+  EXPECT_TRUE(state["mit_target_kp"].IsNull());
+  EXPECT_TRUE(state["mit_target_kd"].IsNull());
+  EXPECT_FALSE(state["mit_ready"].as<bool>());
+  EXPECT_EQ(state["can_tx_frames"].as<int>(), 0);
+  EXPECT_TRUE(state["applied_kp"].IsNull());
+  EXPECT_TRUE(state["output_torque"].IsNull());
+  EXPECT_TRUE(state["gravity_scale_applied"].IsNull());
+  EXPECT_EQ(state["calibration_blocked_reason"].as<std::string>(), "Read-only observer cannot calibrate");
+  EXPECT_EQ(driver->count_subscribers("/arm_1/command/mit"), 0u);
+  EXPECT_EQ(driver->count_subscribers("/arm_1/command/joints"), 0u);
+  for (const auto & [name, types] : driver->get_service_names_and_types()) {
+    EXPECT_NE(name, "/arm_1/enable_srv");
+    EXPECT_NE(name, "/arm_1/set_mode");
+    EXPECT_NE(name, "/arm_1/calibrate_effector");
+  }
+  EXPECT_FALSE(driver->set_parameter(rclcpp::Parameter("startup_mode", "mit")).successful);
+  driver->trigger_teaching_retry();
+  executor.remove_node(driver);
+  executor.remove_node(client);
+  driver->shutdown_driver();
+  EXPECT_TRUE(arm->calls.empty());
 }
 
 TEST(PiperXDriverCppTest, MitReadyClearsOnFeedbackLossAndServiceReenters) {
@@ -454,6 +1311,107 @@ TEST(PiperXDriverCppTest, DriverNodeServicesCommandsAndShutdownToDrag) {
   driver->shutdown_driver();
   ASSERT_FALSE(raw_mock->calls.empty());
   EXPECT_EQ(raw_mock->calls.back(), "mode:drag");
+}
+
+TEST(PiperXDriverCppTest, JointStreamRosServicePublishesTargetAndRejectsLateCommands) {
+  if (!rclcpp::ok()) {
+    int argc = 0;
+    rclcpp::init(argc, nullptr);
+  }
+  auto mock = std::make_unique<MockArm>("can0");
+  mock->pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  MockArm * arm = mock.get();
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "-r", "__ns:=/arm_1", "-p", "position_hold_on_timeout:=true"});
+  auto driver = std::make_shared<DriverNode>(options, std::move(mock), true);
+  auto client = std::make_shared<rclcpp::Node>("joint_stream_test_client");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(driver);
+  executor.add_node(client);
+  std::string telemetry;
+  auto sub = client->create_subscription<std_msgs::msg::String>(
+    "/arm_1/control_state", 10,
+    [&](const std_msgs::msg::String::SharedPtr msg) { telemetry = msg->data; });
+  auto modes = client->create_client<piper_x_interfaces::srv::SetMode>("/arm_1/set_mode");
+  auto commands = client->create_publisher<piper_x_interfaces::msg::JointCommand>(
+    "/arm_1/command/joints", 10);
+  auto mit_commands = client->create_publisher<piper_x_interfaces::msg::MitCommand>(
+    "/arm_1/command/mit", 10);
+  const auto spin_until = [&](auto predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+      executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return predicate();
+  };
+  ASSERT_TRUE(spin_until([&] { return modes->service_is_ready() && !telemetry.empty(); }));
+  const auto before_revision = YAML::Load(telemetry)["mit_target_revision"].as<uint64_t>();
+  piper_x_interfaces::msg::MitCommand prepared;
+  for (size_t i = 0; i < 6; ++i) {
+    prepared.position[i] = arm->pos_[i];
+    prepared.kp[i] = 20;
+    prepared.kd[i] = 2;
+  }
+  mit_commands->publish(prepared);
+  ASSERT_TRUE(spin_until([&] {
+    return YAML::Load(telemetry)["mit_target_revision"].as<uint64_t>() > before_revision;
+  }));
+  const auto prepared_state = YAML::Load(telemetry);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_DOUBLE_EQ(prepared_state["mit_target_velocity"][i].as<double>(), 0);
+    EXPECT_DOUBLE_EQ(prepared_state["mit_target_torque"][i].as<double>(), 0);
+    EXPECT_DOUBLE_EQ(prepared_state["mit_target_kp"][i].as<double>(), 20);
+    EXPECT_DOUBLE_EQ(prepared_state["mit_target_kd"][i].as<double>(), 2);
+  }
+  ASSERT_TRUE(spin_until([&] {
+    return YAML::Load(telemetry)["position_hold_active"].as<bool>();
+  }));
+  const auto timeout_state = YAML::Load(telemetry);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_DOUBLE_EQ(timeout_state["mit_target_kp"][i].as<double>(), 20);
+    EXPECT_DOUBLE_EQ(timeout_state["mit_target_kd"][i].as<double>(), 2);
+  }
+  auto request = std::make_shared<piper_x_interfaces::srv::SetMode::Request>();
+  request->mode = "joint_stream";
+  auto response = modes->async_send_request(request).future.share();
+  ASSERT_TRUE(spin_until([&] {
+    return response.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  }));
+  ASSERT_TRUE(response.get()->success);
+  ASSERT_TRUE(spin_until([&] {
+    const auto data = YAML::Load(telemetry);
+    return data["mode"].as<std::string>() == "joint_stream" && data["joint_stream_ready"].as<bool>();
+  }));
+  auto data = YAML::Load(telemetry);
+  ASSERT_EQ(data["joint_stream_target"].size(), 6u);
+  EXPECT_FALSE(data["can_tx_confirmation"]["supported"].as<bool>());  // Mock has no CAN interface.
+  EXPECT_FALSE(data["can_tx_confirmation"]["failed"].as<bool>());
+  EXPECT_EQ(data["can_tx_confirmation"]["pending"].as<int>(), 0);
+  piper_x_interfaces::msg::JointCommand command;
+  for (size_t i = 0; i < 6; ++i) command.position[i] = arm->pos_[i];
+  command.position[0] += .001;
+  command.speed_percent = 1;
+  commands->publish(command);
+  ASSERT_TRUE(spin_until([&] { return std::abs(arm->pos_[0] - .101) < 1e-10; }));
+  ASSERT_TRUE(spin_until([&] {
+    data = YAML::Load(telemetry);
+    return data["joint_stream_latched"].as<bool>();
+  }));
+  EXPECT_NEAR(data["joint_stream_target"][0].as<double>(), .101, 1e-10);
+  const auto timeout_reason = driver->controller().hold_reason;
+  ASSERT_NE(timeout_reason.find("timed out"), std::string::npos);
+  command.position[0] += .001;
+  commands->publish(command);
+  ASSERT_TRUE(spin_until([&] {
+    return YAML::Load(telemetry)["last_error"].as<std::string>() == timeout_reason;
+  }));
+  EXPECT_EQ(driver->controller().hold_reason, timeout_reason);
+  EXPECT_NEAR(arm->pos_[0], .101, 1e-10);
+  EXPECT_EQ(arm->status_.mode_feedback, 1);
+  executor.remove_node(driver);
+  executor.remove_node(client);
+  driver->shutdown_driver();
 }
 
 TEST(PiperXDriverCppTest, ControllerAdaptiveStiffnessStictionGripperAndWrenchLaws) {

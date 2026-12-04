@@ -12,6 +12,8 @@ import yaml
 
 from piper_control.model import RobotModel, finite_vector
 from .position_integral import PositionIntegral
+from .settling_brake import SettlingBrake
+from .motor_feedback import EncoderSample
 from .dynamics import BulletModel, DynamicsFeedforward
 
 
@@ -30,7 +32,7 @@ class SimulationBackend(BulletModel):
     def __init__(self, model: RobotModel | None = None, initial_positions=None, arm_config=None,
                  kp=None, kd=None, friction_scale=None, gravity_scale=None, reference_friction_scale=None,
                  moving_kd=None, gain_ramp_rate=2., position_integral=None, reference_friction_factors=None,
-                 dynamics=None, reference_torque_limits=None):
+                 dynamics=None, reference_torque_limits=None, settling_brake=None, settling_kd_increment=None):
         import pybullet as bullet
 
         self._p = bullet
@@ -45,11 +47,18 @@ class SimulationBackend(BulletModel):
             raise ValueError("kp must be nonnegative and kd must be positive")
         self._hold_kd = self.kd.copy()
         self._integral = PositionIntegral(**(position_integral or {}))
+        self.settling_brake = SettlingBrake(**(settling_brake or {}))
         self._tracking_active = True
+        self._settling_damping_active = True
         self._moving_kd = finite_vector(self.kd if moving_kd is None else moving_kd, 6, 'moving_kd')
+        self._settling_kd_increment = finite_vector(
+            [0.]*6 if settling_kd_increment is None else settling_kd_increment, 6, 'settling_kd_increment')
         self._gain_rate = float(gain_ramp_rate)
         if (not math.isfinite(self._gain_rate) or not .1 <= self._gain_rate <= 5
                 or np.any(self._moving_kd <= 0) or np.any(self._moving_kd > 100)
+                or np.any(self._settling_kd_increment < 0) or np.any(self._settling_kd_increment > 1)
+                or np.any(self._hold_kd+self._settling_kd_increment > 100)
+                or np.any(self._settling_kd_increment > 2*self._gain_rate)
                 or np.max(np.abs(self._moving_kd-self._hold_kd)) > 2*self._gain_rate):
             raise ValueError('Invalid motion/hold damping schedule')
         self._gravity_model = self._friction_model = None
@@ -147,6 +156,7 @@ class SimulationBackend(BulletModel):
             raise RuntimeError('Enable the simulation before freedrive')
         self._freedrive_active = True
         self._tracking_active = False
+        self._settling_damping_active = False
         self._integral.bias = (0.,)*6
         self._target = np.asarray(self.read()['positions'])
         self._target_velocity = np.zeros(6)
@@ -182,8 +192,17 @@ class SimulationBackend(BulletModel):
 
     def set_tracking_active(self, active):
         self._tracking_active = bool(active)
+        self._settling_damping_active = bool(active)
         if not active:
             self._target_velocity = np.zeros(6)
+            self.settling_brake.reset()
+
+    def set_settling_damping_active(self, active):
+        self._settling_damping_active = bool(active)
+
+    def settling_damping_returned(self):
+        return (not np.any(self._settling_kd_increment) or
+                (not self._settling_damping_active and np.all(np.abs(self.kd-self._hold_kd) <= 1e-10)))
 
     def command(self, positions, velocities=None):
         if not self._enabled:
@@ -208,7 +227,8 @@ class SimulationBackend(BulletModel):
         if self._enabled:
             self._dynamic_efforts = (self._dynamics.evaluate(self._target, self._target_velocity, dt)
                                      if self._dynamics else np.zeros(6))
-            wanted_kd = self._hold_kd + (self._moving_kd-self._hold_kd)*np.tanh(np.abs(self._target_velocity)/.003)
+            base_kd = self._hold_kd + (self._settling_kd_increment if self._settling_damping_active else 0.)
+            wanted_kd = base_kd + (self._moving_kd-base_kd)*np.tanh(np.abs(self._target_velocity)/.003)
             gain_step = self._gain_rate*min(dt, .02)
             self.kd += np.clip(wanted_kd-self.kd, -gain_step, gain_step)
             # The source compensation loop runs at the outer control rate. Hold
@@ -223,8 +243,11 @@ class SimulationBackend(BulletModel):
                 self._body, q.tolist(), zeros, zeros, physicsClientId=self._client
             ))
             arm_q, arm_dq = q[self._arm_slots], dq[self._arm_slots]
+            brake = np.asarray(self.settling_brake.evaluate(
+                EncoderSample(tuple(arm_q), tuple(arm_q), tuple(arm_dq), 0.),
+                self._target_velocity, dt, active=self._tracking_active))
             if self._tracking_active:
-                self._integral.advance(self._target, arm_q, dt, self._target_velocity, arm_q)
+                self._integral.advance(self._target, arm_q, dt, self._target_velocity, arm_q, arm_dq)
             servo_target = np.asarray(self._integral.apply(self._target))
             error = servo_target - arm_q
             if self._offset_ramp_s > 0:
@@ -283,7 +306,7 @@ class SimulationBackend(BulletModel):
                 error = servo_target - arm_q
                 arm_torque = (self._effective_kp * error
                               + self._effective_kd * (self._target_velocity - arm_dq)
-                              + self._gravity_efforts + reference_effort)
+                              + self._gravity_efforts + reference_effort + brake)
                 self._efforts = np.clip(arm_torque, -self.model.effort, self.model.effort)
                 # Joint-wise calibrated gravity scales cannot be represented by
                 # a unique rigid-body mass model. Add their difference as an
@@ -313,6 +336,9 @@ class SimulationBackend(BulletModel):
             "velocities": [state[1] for state in states],
             "efforts": self._efforts.tolist(),
             "enabled": self._enabled,
+            # Freedrive keeps external joint control, just as hardware does.
+            # The controller separately rejects planned motion in freedrive.
+            "command_ready": bool(self._enabled),
             'freedrive_confirmed': bool(getattr(self, '_freedrive_active', False)),
             "connected": True,
             "feedback_age": time.monotonic() - self._last_feedback,
@@ -336,13 +362,22 @@ class SimulationBackend(BulletModel):
                 "reference_friction_scale": self._reference_friction_scale,
                 "hold_kd": self._hold_kd.tolist(),
                 "moving_kd": self._moving_kd.tolist(),
+                "settling_kd_increment": self._settling_kd_increment.tolist(),
+                "settling_damping_active": self._settling_damping_active,
                 "command_kd": self.kd.tolist(),
                 "position_integral_bias": list(self._integral.bias),
+                "settling_brake": dict(self.settling_brake.last, gains=self.settling_brake.gains,
+                                       limits=self.settling_brake.limits, rate=self.settling_brake.rate),
                 "position_integral_active": self._tracking_active,
                 "position_integral_max_velocity": self._integral.max_velocity,
                 "position_integral_motor_lead_limit": self._integral.motor_lead_limit,
                 "position_integral_motor_lead_time": self._integral.motor_lead_time,
                 "position_integral_motor_lead": self._integral.motor_lead,
+                "position_integral_unwind_gains": self._integral.unwind_gains,
+                "position_integral_unwind_rate": self._integral.unwind_rate,
+                "position_integral_unwind_lead_time": self._integral.unwind_lead_time,
+                "position_integral_unwinding": tuple(self._tracking_active and value
+                                                     for value in self._integral.unwinding),
                 "position_integral_velocity_gated": self._tracking_active and self._integral.velocity_gated,
                 "effective_kp": self._effective_kp.tolist(),
                 "effective_kd": self._effective_kd.tolist(),

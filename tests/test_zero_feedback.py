@@ -41,6 +41,21 @@ def test_valid_anchor_survives_zero_readings_and_restart():
     assert restored.anchored == (True,)*6
 
 
+@pytest.mark.parametrize('sign', [-1., 1.])
+def test_joint_quantization_at_consistency_boundary_does_not_latch_false_fault(sign):
+    # Real stationary J5: motor=-0.005, last anchor=+0.0022375311661600927.
+    # Exceeds band+two motor quanta by 1.54 urad, below one output quantum.
+    fix = ZeroBandReconstructor(math.radians(.3))
+    fix.offset = (sign * -.0022375311661600927,)*6
+    fix.anchored = (True,)*6
+    sample = EncoderSample((sign*.005,)*6, (0.,)*6, (0.,)*6, .005)
+    assert fix.correct(sample, (0.,)*6).joints == pytest.approx((sign*fix.band,)*6)
+    assert sample.joints == (0.,)*6
+    # One motor step beyond the evidence remains inconsistent, not a bypass.
+    with pytest.raises(RuntimeError, match='inconsistent'):
+        fix.correct(replace(sample, motor=(sign*.006,)*6), (0.,)*6)
+
+
 def test_real_nonzero_feedback_inside_band_is_not_replaced_or_rejected():
     # Captured at the end of a 1 m/s arc: treating every |q| < 0.3 deg
     # as zero incorrectly clipped this valid reading, then faulted on it.

@@ -11,9 +11,12 @@ import struct
 import threading
 import time
 
+from .velocity_guard import VelocityGuard
+
 
 MOTOR_IDS = tuple(range(0x251, 0x257))
 JOINT_IDS = tuple(range(0x2A5, 0x2A8))
+JOINT_POSITION_QUANTUM_RAD = math.radians(.001)
 SO_TIMESTAMPNS = getattr(socket, "SO_TIMESTAMPNS", 35)
 
 
@@ -61,8 +64,9 @@ class EncoderCache:
         self.velocity = [None] * 6
         self.stamps = [None] * 9
         self.history = [deque(maxlen=32) for _ in self.stamps]
+        self.velocity_guard = VelocityGuard()
 
-    def update(self, can_id, payload, stamp):
+    def update(self, can_id, payload, stamp, received_at=None):
         # Reject extended, error and RTR frames even if their low ID bits match.
         if (can_id not in MOTOR_IDS + JOINT_IDS or len(payload) != 8
                 or not math.isfinite(stamp)):
@@ -76,6 +80,8 @@ class EncoderCache:
             self.motor[i], self.velocity[i] = position * .001, velocity * .001
             self.stamps[i] = stamp
             self.history[i].append((stamp, self.motor[i], self.velocity[i]))
+            self.velocity_guard.observe(i, self.velocity[i], stamp,
+                                        stamp if received_at is None else received_at)
         else:
             i = can_id - JOINT_IDS[0]
             self.joints[2*i:2*i+2] = [math.radians(v * .001) for v in struct.unpack(">ii", payload)]
@@ -180,7 +186,7 @@ class MotorFeedbackReceiver:
                         self._error = str(exc)
                     return
                 with self._lock:
-                    self._cache.update(can_id, payload, stamp)
+                    self._cache.update(can_id, payload, stamp, time.monotonic())
 
     def sample(self):
         with self._lock:
@@ -189,6 +195,17 @@ class MotorFeedbackReceiver:
     def sample_aligned(self):
         with self._lock:
             return self._cache.aligned_sample(time.monotonic(), self._error)
+
+    def configure_velocity_guard(self, limit):
+        with self._lock:
+            now = time.monotonic()
+            if limit is not None:
+                self._cache.sample(now, self._error).validate(VelocityGuard.timeout)
+            self._cache.velocity_guard.configure(limit, now, self._cache.stamps[:6], self._cache.velocity)
+
+    def velocity_guard_status(self):
+        with self._lock:
+            return self._cache.velocity_guard.snapshot(time.monotonic(), self._error)
 
     def close(self):
         self._done.set()
@@ -259,7 +276,10 @@ class ZeroBandReconstructor:
             candidate = sample.motor[i]-(self.offset[i] if self.anchored[i] else offset[i])
             # Accommodate motor quantization and normal asynchronous arrivals,
             # but do not turn an arbitrary/malformed zero into a valid angle.
-            margin = .002+abs(sample.velocity[i])*.025
+            # The anchor subtracts a joint value quantized in 0.001 degrees.
+            # Include that quantum as well as the existing two motor quanta:
+            # otherwise rounding at the band boundary can latch a false fault.
+            margin = .002+JOINT_POSITION_QUANTUM_RAD+abs(sample.velocity[i])*.025
             if abs(candidate) > self.band+margin:
                 raise RuntimeError(f'Zero joint feedback is inconsistent with motor feedback on joint{i+1}')
             values[i] = max(-self.band, min(self.band, candidate))

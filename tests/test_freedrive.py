@@ -24,6 +24,7 @@ def test_manual_displacement_is_free_and_stop_captures_new_pose():
         old = np.array(robot.state()['positions'])
         assert 'freedrive' in robot.info()['capabilities']
         robot.freedrive(True)
+        assert robot.state()['command_ready']
         moved = old.copy(); moved[0] += .2
         backend._p.resetJointState(backend._body, backend._arm[0], moved[0], 0,
                                   physicsClientId=backend._client)

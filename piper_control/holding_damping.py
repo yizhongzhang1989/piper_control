@@ -1,0 +1,439 @@
+"""Explicit recoverable stationary gain experiments with a durable command set.
+
+The native driver remains the CAN writer. A durable intent precedes all gain
+changes. Stop/lease loss freezes the last requested gains; a fresh explicit
+restore is required before ordinary control resumes. Construction only reads.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import time
+import uuid
+
+from .backends.hold_gain_preflight import _six, equivalent_effort
+from .backends.retained_gain_observation import (
+    damping_candidates, stiffness_candidates, stiffness_reduction_candidates,
+    identify_retained_gains, NativeGainWitness, validate_native_identity,
+)
+
+
+def near(a, b, tolerance=1e-8):
+    return max(abs(x-y) for x,y in zip(_six(a), _six(b))) <= tolerance
+
+
+def read_intent(path, identity):
+    """Validate durable recovery metadata before trusting even a completed flag."""
+    record = json.loads(path.read_text())
+    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4)
+            or record['identity'] != identity or type(record['requires_restore']) is not bool):
+        raise ValueError('Damping intent schema or identity does not match this backend')
+    uuid.UUID(record['id'])
+    kd, kp = _six(record['original_kd']), _six(record['kp'])
+    if any(not .0001 <= v <= 100 for v in kd) or any(not 0 < v <= 500 for v in kp):
+        raise ValueError('Invalid original damping intent gains')
+    anchor = record['anchor']
+    for key in ('nominal','actuator','offset','bias','kp'):
+        _six(anchor[key])
+    if (tuple(anchor['kp']) != kp or not isinstance(anchor['driver_configuration'],dict)
+            or not isinstance(anchor['frames'],dict) or len(anchor['scales']) != 3
+            or any(type(v) not in (int,float) or not math.isfinite(v) for v in anchor['scales'])):
+        raise ValueError('Invalid damping hold anchor')
+    if record['schema_version'] in (2,3,4):
+        evidence=record['gain_observation']
+        if evidence['kind']!='declared_native_output':raise ValueError('Unknown gain observation kind')
+        validate_native_identity(evidence['native_identity'])
+        if record['schema_version'] in (3,4):
+            if record['motor_velocity_limit'] != .02 or evidence['target_kd'] != list(kd):
+                raise ValueError('Stiffness intent requires fixed damping and 0.02 rad/s monitoring')
+            candidates=(stiffness_reduction_candidates if record['schema_version']==4 else stiffness_candidates)
+            expected=candidates(kp,kd,evidence['target_kp'],evidence['duration_s'])
+        else:
+            if 'target_kp' in evidence:
+                raise ValueError('Varying stiffness requires intent schema 3')
+            expected=damping_candidates(kp,kd,evidence['target_kd'],evidence['duration_s'])
+        if evidence['candidates'] != expected:
+            raise ValueError('Saved damping command set is incomplete or inconsistent')
+    elif 'gain_observation' in record:
+        raise ValueError('Declared gain observations require intent schema 2')
+    return record
+
+
+class HoldingDamping:
+    def __init__(self, controller):
+        self.c, self.b = controller, controller.backend
+        self.path = self.b.holding_damping_path()
+        self.record = None
+        self.active = self.locked = False
+        self.status, self.error = 'inactive', None
+        self.pending_since = None
+        self.guard_metrics = None
+        self.gain_observation = self.witness = None
+        self.clock = time.monotonic
+        if self.path.exists():
+            try:
+                record = read_intent(self.path,self.identity())
+                self.record = record
+                self.gain_observation = record.get('gain_observation')
+                self.locked = record['requires_restore'] is not False
+                self.status = 'recovery_required' if self.locked else 'restored'
+            except Exception as exc:
+                self.locked = True
+                self.status, self.error = 'recovery_required', str(exc)
+
+    def identity(self):
+        return dict(namespace=self.b.raw.namespace, can_port=self.b.raw.config['can_port'])
+
+    @property
+    def varying_stiffness(self):
+        return self.gain_observation is not None and 'target_kp' in self.gain_observation
+
+    def require_clear(self):
+        if self.locked:
+            raise RuntimeError('Holding damping experiment requires explicit restore before ordinary control')
+
+    def snapshot(self):
+        return dict(available=True, active=self.active, requires_restore=self.locked,
+                    kind='stiffness' if self.varying_stiffness else 'damping',
+                    original_kp=None if self.record is None else self.record['kp'],
+                    requested_kp=list(self.b.raw.kp), confirmed_kp=getattr(self,'confirmed_kp',None),
+                    target_kp=getattr(self,'target_kp',None),
+                    status=self.status, error=self.error,
+                    id=None if self.record is None else self.record['id'],
+                    original_kd=None if self.record is None else self.record['original_kd'],
+                    requested_kd=list(self.b.raw.kd), confirmed_kd=getattr(self,'confirmed',None),
+                    acknowledgement_pending=self.pending_since is not None,
+                    target_kd=getattr(self,'target',None), guard_metrics=self.guard_metrics,
+                    gain_observation_source=('native_retained_fields' if self.gain_observation is None
+                                             else self.gain_observation['kind']))
+
+    def _gains(self,value):
+        if 'gain_observation' in value:return value['gain_observation']
+        d=value['state']['extra']['driver']
+        return dict(kp=d['mit_target_kp'],kd=d['mit_target_kd'],source='native_retained_fields')
+
+    def _check_witness(self):
+        if self.witness is None:
+            self.witness=NativeGainWitness(self.gain_observation['native_identity'])
+        self.witness.check()
+
+    def _persist(self, record):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix('.tmp')
+        with temporary.open('w') as stream:
+            json.dump(record, stream, allow_nan=False)
+            stream.flush(); os.fsync(stream.fileno())
+        os.replace(temporary, self.path)
+        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+
+    def _invalidate_settings(self):
+        self.c._epoch += 1
+        if self.c._settings is not None:
+            self.c._settings.revision += 1
+
+    def _observe(self):
+        value = self.b.holding_damping_observation()
+        s, d = value['state'], value['state']['extra']['driver']
+        if (not s['enabled'] or not s['connected'] or not s['command_ready'] or s['errors']
+                or not math.isfinite(s['feedback_age']) or not 0 <= s['feedback_age'] <= .05
+                or not 0 <= s['extra']['driver_age'] <= .05
+                or d['mode'] != 'mit' or not d['mit_ready'] or not d['position_hold_on_timeout']):
+            raise RuntimeError('Fresh enabled persistent MIT feedback required for damping trial')
+        if d.get('read_only') or d.get('cartesian_mit_active'):
+            raise RuntimeError('Native retained logical gain feedback is required')
+        if self.gain_observation is not None:
+            self._check_witness()
+            value['gain_observation']=identify_retained_gains(d,s['positions'],self.gain_observation['candidates'])
+        elif 'mit_target_kp' not in d or 'mit_target_kd' not in d:
+            raise RuntimeError('Native retained logical gain feedback is required')
+        if (any(_six(d['mit_target_velocity'])) or any(_six(d['mit_target_torque']))
+                or any(_six(d['friction_torque'])) or any(_six(d['output_torque']))
+                or d['friction_scale_applied'] != 0):
+            raise RuntimeError('Trial requires a zero-velocity hold without residual/friction torque')
+        if max(map(abs,_six(value['motor_velocity']))) > .02 or max(map(abs,_six(s['velocities']))) > .02:
+            raise RuntimeError('Damping trial stopped: velocity exceeds 0.02 rad/s')
+        _six(s['efforts']); _six(s['positions']); _six(value['motor_positions'])
+        gains = self._gains(value)
+        owned_kp = near(gains['kp'],self.b.raw.kp)
+        if self.varying_stiffness and self.pending_since is not None:
+            owned_kp = owned_kp or (near(gains['kp'],self.confirmed_kp) and near(gains['kd'],self.confirmed))
+        if (not near(value['actuator'],d['mit_target'])
+                or not near(value['nominal'],self.c._q.tolist())
+                or not near(value['hold_kd'],self.b.raw.kd)
+                or not owned_kp):
+            raise RuntimeError('Retained target or gain ownership changed')
+        confirmation = d['can_tx_confirmation']
+        if not confirmation['supported'] or confirmation['failed']:
+            raise RuntimeError('Native CAN output confirmation unavailable or failed')
+        return value
+
+    def _anchor(self, value):
+        d = value['state']['extra']['driver']
+        return dict(nominal=value['nominal'], actuator=value['actuator'],
+                    offset=value['offset'], bias=value['bias'],
+                    kp=(self.gain_observation['candidates'][0]['kp'] if self.varying_stiffness else list(self.b.raw.kp)),
+                    driver_configuration=copy.deepcopy(d['configuration']),
+                    scales=[d[k] for k in ('gravity_scale_applied','friction_scale_applied','s_a_applied')],
+                    frames=copy.deepcopy(self.c.frames()))
+
+    def _check_anchor(self, value):
+        if self._anchor(value) != self.record['anchor']:
+            raise RuntimeError('Damping trial target, compensation, frames or native settings changed')
+        s = value['state']
+        if (not near(s['positions'],self.measured_anchor,.01)
+                or not near(value['motor_positions'],self.motor_anchor,.01)):
+            raise RuntimeError('Damping trial displacement exceeded 0.01 rad')
+        if not near(s['efforts'],self.effort_anchor,.3):
+            raise RuntimeError('Damping trial measured effort change exceeded 0.3 Nm')
+
+    def _acknowledged(self, value):
+        d = value['state']['extra']['driver']
+        gains=self._gains(value)
+        kp = _six(d['applied_kp']); requested = _six(gains['kp'])
+        if any(a <= 0 or b <= 0 for a,b in zip(kp,requested)):
+            raise RuntimeError('Positive retained stiffness is required')
+        adaptive = d['s_a_applied']
+        if (type(adaptive) not in (int,float) or not math.isfinite(adaptive) or not 0 <= adaptive <= 5
+                or any(not 1-1e-8 <= a/b <= 1+adaptive+1e-8 for a,b in zip(kp,requested))):
+            raise RuntimeError('Native applied stiffness is outside its retained adaptive bounds')
+        expected = [k*math.sqrt(a/b) for k,a,b in zip(self.b.raw.kd,kp,requested)]
+        return (near(gains['kp'],self.b.raw.kp) and near(gains['kd'],self.b.raw.kd)
+                and near(d['applied_kd'],expected,1e-6))
+
+    def _prepare_ramp(self, value, target, duration_s, restoring, target_kp=None):
+        if type(duration_s) not in (int,float) or not math.isfinite(duration_s) or not 2 <= duration_s <= 20:
+            raise ValueError('Damping ramp minimum duration must be 2..20 seconds')
+        target = list(_six(target)); start = list(_six(self.b.raw.kd))
+        if (any(not .0001 <= v <= 100 for v in target)
+                or max(abs(a-b) for a,b in zip(start,target)) > 1
+                or max(abs(a-b)/duration_s for a,b in zip(start,target)) > .2):
+            raise ValueError('Damping change requires positive gains, <=1 per axis and <=0.2 per second')
+        if not self._acknowledged(value):
+            raise RuntimeError('Native output has not confirmed the current logical damping')
+        if max(abs(x) for x in value['motor_velocity']) > .005:
+            raise RuntimeError('Wait for a stationary motor baseline before damping ramp')
+        self.start_kd, self.target = start, target
+        self.start_kp = list(_six(self.b.raw.kp))
+        self.target_kp = list(_six(self.b.raw.kp if target_kp is None else target_kp))
+        if max(abs(a-b)/duration_s for a,b in zip(self.start_kp,self.target_kp)) > .5:
+            raise ValueError('Stiffness return rate exceeds 0.5 per second')
+        self.confirmed = list(start)
+        self.confirmed_kp = list(self.start_kp)
+        self.measured_anchor = list(value['state']['positions'])
+        self.motor_anchor = list(value['motor_positions'])
+        self.effort_anchor = list(value['state']['efforts'])
+        self.duration, self.restoring = duration_s, restoring
+        self.started = self.last_advance = self.clock()
+        self.fraction = 0.
+        self.pending_since = None
+        if self.gain_observation is not None:
+            values=self.gain_observation['candidates']
+            indexes=[i for i,v in enumerate(values) if v['kd']==start and v['kp']==self.start_kp]
+            if len(indexes)!=1:raise RuntimeError('Current gain is outside the saved command set')
+            self.sequence_start=self.sequence_index=indexes[0]
+            self.sequence_end=0 if restoring else len(values)-1
+            self.sequence_steps=abs(self.sequence_end-self.sequence_start)
+            self.sequence_interval=duration_s/max(1,self.sequence_steps)
+            self.fraction=0. if self.sequence_steps else 1.
+
+    def start(self, target_kd, duration_s=4., native_identity=None, *, target_kp=None, stiffness_reduction=False):
+        self.require_clear()
+        if type(stiffness_reduction) is not bool or (stiffness_reduction and target_kp is None):
+            raise ValueError('Stiffness reduction requires an explicit stiffness target')
+        self.gain_observation=self.witness=None
+        if target_kp is not None and (native_identity is None or not self.b.velocity_guard_available):
+            raise RuntimeError('Stiffness trial requires a native identity and received-frame velocity monitoring')
+        if native_identity is not None:
+            stiffness_sequence=stiffness_reduction_candidates if stiffness_reduction else stiffness_candidates
+            candidates=(damping_candidates(self.b.raw.kp,self.b.raw.kd,target_kd,duration_s) if target_kp is None else
+                        stiffness_sequence(self.b.raw.kp,self.b.raw.kd,target_kp,duration_s))
+            if target_kp is not None and list(target_kd) != list(self.b.raw.kd):
+                raise ValueError('Stiffness trial holds damping constant')
+            self.gain_observation=dict(kind='declared_native_output',native_identity=copy.deepcopy(native_identity),
+                                      duration_s=duration_s,target_kd=list(target_kd),candidates=candidates)
+            if target_kp is not None:self.gain_observation['target_kp']=list(target_kp)
+            self._check_witness()
+            proof=self.b.raw.observe_declared_gain_window(candidates,self.witness)
+            if proof['index']!=0:raise RuntimeError('Initial output differs from the original declared command')
+            self.c.control_lease.require()
+            if self.c.control_lease.snapshot()['remaining_s']<1.5:
+                raise RuntimeError('Renew the lease after static observation before starting the trial')
+        value = self._observe()
+        self._prepare_ramp(value,target_kd,duration_s,False,target_kp)
+        record = dict(schema_version=1,id=uuid.uuid4().hex,identity=self.identity(),
+                      original_kd=list(self.b.raw.kd),kp=list(self.b.raw.kp),
+                      anchor=self._anchor(value),requires_restore=True,created_unix=time.time())
+        if self.gain_observation is not None:
+            record.update(schema_version=2,gain_observation=copy.deepcopy(self.gain_observation))
+        if self.varying_stiffness:
+            record.update(schema_version=4 if stiffness_reduction else 3,motor_velocity_limit=.02)
+        # File must be durable before even a local gain replacement can occur.
+        try:
+            self._persist(record)
+        except Exception as exc:
+            # rename may have completed before a directory fsync failed.
+            if self.path.exists():
+                self.record,self.locked = record,True
+                self.status,self.error = 'recovery_required',str(exc)
+            raise
+        self.record = record
+        self.active = self.locked = True
+        self.status, self.error = 'ramping', None
+        if self.varying_stiffness:
+            try:self.b.configure_velocity_guard(.02)
+            except Exception as exc:
+                self.stop(str(exc))
+                raise
+        self._invalidate_settings()
+        return self.snapshot()
+
+    def restore(self, duration_s=4., disabled_reset=False):
+        if not self.locked or self.active or self.record is None:
+            raise RuntimeError('Restore requires an inactive experiment with a valid saved intent')
+        if disabled_reset:
+            self.b.raw.require_disabled_tuning()
+            self.b._set_holding_damping(self.record['original_kd'])
+            if self.varying_stiffness:self.b._set_holding_stiffness(self.record['kp'])
+            self._finish_restore('restored_disabled')
+        else:
+            value = self._observe()
+            if self._anchor(value) != self.record['anchor']:
+                raise RuntimeError('Explicit restore cannot change the saved hold target or frames')
+            self._prepare_ramp(value,self.record['original_kd'],duration_s,True,
+                               self.record['kp'] if self.varying_stiffness else None)
+            if self.varying_stiffness:
+                self.b.configure_velocity_guard(None)
+                self.b.configure_velocity_guard(.02)
+                self.c._velocity_guard_event=None
+            self.active, self.status, self.error = True, 'restoring', None
+            self._invalidate_settings()
+        return self.snapshot()
+
+    def _finish_restore(self, status='restored'):
+        record = dict(self.record,requires_restore=False,restored_unix=time.time())
+        self._persist(record)  # Failure retains the in-memory lock and pending intent.
+        if self.varying_stiffness:
+            self.b.configure_velocity_guard(None)
+            self.c._velocity_guard_event=None
+        self.record = record
+        self.locked = self.active = False
+        self.status, self.error = status, None
+        if status=='restored_disabled':self.confirmed,self.confirmed_kp,self.pending_since=None,None,None
+        self._invalidate_settings()
+
+    def stop(self, reason='stopped'):
+        if self.active:
+            self.active = False
+            self.status, self.error = 'held_requires_restore', reason
+            self._invalidate_settings()
+        # No rollback, command or file update: durable original intent remains.
+
+    def _output_guard(self, value, proposed, proposed_kp=None):
+        from piper_x_driver import _core
+        d = value['state']['extra']['driver']
+        kp, gravity = _six(d['applied_kp']), _six(d['gravity_torque'])
+        requested = _six(self._gains(value)['kp'])
+        factor = [math.sqrt(a/b) for a,b in zip(kp,requested)]
+        if any(round(k/(s*500/4095)) < 1 for k,s in zip(kp,_core.MIT_GAIN_SCALE)):
+            raise RuntimeError('Positive quantized stiffness required for active impedance')
+        offset = [g/k for g,k in zip(gravity,kp)]
+        if any(abs(x) >= 1 for x in offset):
+            raise RuntimeError('Clipped gravity offsets are unsupported in damping trial')
+        target = [q+o for q,o in zip(value['actuator'],offset)]
+        if any(abs(x) >= 12.5 for x in target):
+            raise RuntimeError('Clipped wire positions are unsupported in damping trial')
+        def encode(kd):
+            applied = [k*f for k,f in zip(kd,factor)]
+            if any(k < 2*s*10/4095 for k,s in zip(applied,_core.MIT_GAIN_SCALE)):
+                raise RuntimeError('Damping would cross the active-impedance quantization boundary')
+            return _core.encode_mit_command(target,[0.]*6,list(kp),applied,[0.]*6,offset)
+        if proposed_kp is None:
+            previous, candidate, original = [encode(k) for k in (self.b.raw.kd,proposed,self.record['original_kd'])]
+        else:
+            config=d['configuration']
+            q=value['state']['positions']
+            factors=[_core.adaptive_stiffness_scale(t-p,d['s_a_applied'],config['adaptive_stiffness_b'],
+                                                   config['adaptive_stiffness_power']) for t,p in zip(value['actuator'],q)]
+            def encode_stiffness(requested_kp):
+                applied_kp=[min(500.,k*f) for k,f in zip(requested_kp,factors)]
+                applied_kd=[k*math.sqrt(a/b) for k,a,b in zip(proposed,applied_kp,requested_kp)]
+                offsets=[g/k for g,k in zip(gravity,applied_kp)]
+                positions=[p+g for p,g in zip(value['actuator'],offsets)]
+                if (any(k>=500 or round(k/(s*500/4095))<1 for k,s in zip(applied_kp,_core.MIT_GAIN_SCALE))
+                        or any(k>=100 or k<2*s*10/4095 for k,s in zip(applied_kd,_core.MIT_GAIN_SCALE))
+                        or any(abs(g)>=1 for g in offsets) or any(abs(p)>=12.5 for p in positions)):
+                    raise RuntimeError('Stiffness trial crosses a native saturation or quantization boundary')
+                return _core.encode_mit_command(positions,[0.]*6,applied_kp,applied_kd,[0.]*6,offsets)
+            previous,candidate,original=[encode_stiffness(k) for k in (self.b.raw.kp,proposed_kp,self.record['kp'])]
+        # Live measured velocity plus sensitivity envelope, all at the SAME feedback.
+        changes, totals = [], []
+        for velocity in (value['motor_velocity'],[.02]*6,[-.02]*6):
+            efforts = [equivalent_effort(p,value['motor_positions'],velocity) for p in (previous,candidate,original)]
+            changes.extend(abs(a-b) for a,b in zip(efforts[1],efforts[0]))
+            totals.extend(abs(a-b) for a,b in zip(efforts[1],efforts[2]))
+        metrics = dict(max_step_equivalent_nm=max(changes),max_baseline_equivalent_nm=max(totals),
+                       scope='protocol calculation; not measured contact force')
+        if max(changes) > .01 or max(totals) > .1:
+            raise RuntimeError('Damping trial protocol output change exceeded bounds')
+        self.guard_metrics = metrics
+
+    def tick(self, now):
+        if not self.locked:
+            return
+        if not self.active:
+            value = self._observe()
+            if self.record is None or self._anchor(value) != self.record['anchor']:
+                raise RuntimeError('Interrupted damping hold requires matching saved target/configuration')
+            if self._acknowledged(value):
+                self.confirmed,self.pending_since = list(self.b.raw.kd),None
+                self.confirmed_kp=list(self.b.raw.kp)
+            return
+        if self.active:
+            try:
+                if self.varying_stiffness:
+                    guard=self.b.velocity_guard_status()
+                    if not guard['armed'] or guard['limit_rad_s']!=.02 or guard['event'] is not None:
+                        raise RuntimeError('Stiffness trial velocity monitor stopped or lost')
+                    if not guard['ready']:return
+                value = self._observe()
+                self._check_anchor(value)
+                if now-self.started > 3*self.duration+2:
+                    raise RuntimeError('Damping transition deadline exceeded')
+                if not self._acknowledged(value):
+                    if self.pending_since is None or now-self.pending_since > .15:
+                        raise RuntimeError('Native damping acknowledgement missing')
+                    return
+                self.confirmed = list(self.b.raw.kd)
+                self.confirmed_kp = list(self.b.raw.kp)
+                self.pending_since = None
+                if self.fraction >= 1:
+                    if self.restoring:self._finish_restore()
+                    else:self.active,self.status = False,'held_requires_restore'
+                    return
+                if self.gain_observation is not None:
+                    if now-self.last_advance < self.sequence_interval:return
+                    next_index=self.sequence_index+(1 if self.sequence_end>self.sequence_index else -1)
+                    proposed=list(self.gain_observation['candidates'][next_index]['kd'])
+                    proposed_kp=(list(self.gain_observation['candidates'][next_index]['kp'])
+                                 if self.varying_stiffness else None)
+                    fraction=abs(next_index-self.sequence_start)/self.sequence_steps
+                else:
+                    proposed_kp=None
+                    step = min(.02,max(0.,now-self.last_advance))/self.duration
+                    fraction = min(1.,self.fraction+step)
+                    proposed = (list(self.target) if fraction >= 1 else
+                                [a+(b-a)*fraction for a,b in zip(self.start_kd,self.target)])
+                self._output_guard(value,proposed,proposed_kp)
+                self.pending_since = now  # A failed publication has an uncertain outcome.
+                if proposed_kp is None:self.b.command_holding_damping(proposed)
+                else:self.b.command_holding_damping(proposed,kp_values=proposed_kp)
+                self.fraction,self.last_advance = fraction,now
+                if self.gain_observation is not None:self.sequence_index=next_index
+                return True
+            except Exception as exc:
+                self.stop(str(exc))
+                raise

@@ -4,6 +4,7 @@
 
 #include "piper_x_driver/can_protocol.hpp"
 #include "piper_x_driver/controller.hpp"
+#include "piper_x_driver/mit_shadow.hpp"
 #include "piper_x_driver/friction.hpp"
 #include "piper_x_driver/gravity.hpp"
 #include "piper_x_driver/terminal.hpp"
@@ -73,10 +74,86 @@ py::dict frame_to_dict(const RawCanFrame & f) {
   return d;
 }
 
+py::sequence exact_sequence(const py::dict & data, const char * key, size_t count) {
+  auto value = data[py::str(key)].cast<py::sequence>();
+  if (py::len(value) != count) throw py::value_error(std::string(key) + " has an invalid dimension");
+  return value;
+}
+
+Feedback shadow_feedback(const py::dict & state) {
+  Feedback feedback;
+  std::array<double, 7> positions;
+  const auto q = exact_sequence(state, "positions", 7);
+  const auto enabled = exact_sequence(state, "enabled", 7);
+  for (size_t i = 0; i < 7; ++i) {
+    positions[i] = q[i].cast<double>();
+    if (!py::isinstance<py::bool_>(enabled[i])) throw py::value_error("enabled requires booleans");
+    feedback.enabled[i] = enabled[i].cast<bool>();
+  }
+  feedback.position = positions;
+  feedback.velocity = seq_to_vec6(exact_sequence(state, "velocities", 6), "velocities");
+  feedback.torque = seq_to_vec6(exact_sequence(state, "efforts", 6), "efforts");
+  feedback.has_velocity_torque = true;
+  const auto age = exact_sequence(state, "ages", 11);
+  for (size_t i = 0; i < 11; ++i) feedback.age[i] = age[i].cast<double>();
+  const auto fw = state["status"].cast<py::dict>();
+  feedback.status = ArmStatusFields{
+    fw["ctrl_mode"].cast<int>(), fw["arm_status"].cast<int>(), fw["mode_feedback"].cast<int>(),
+    fw["teach_status"].cast<int>(), fw["motion_status"].cast<int>(),
+    fw["trajectory_num"].cast<int>(), fw["err_code"].cast<int>()};
+  return feedback;
+}
+
+py::dict mit_target_to_dict(const MitTarget & target) {
+  py::dict out;
+  out["position"] = vec6_to_tuple(target.position);
+  out["velocity"] = vec6_to_tuple(target.velocity);
+  out["kp"] = vec6_to_tuple(target.kp);
+  out["kd"] = vec6_to_tuple(target.kd);
+  out["torque"] = vec6_to_tuple(target.torque);
+  out["gravity_offset"] = vec6_to_tuple(target.gravity_offset);
+  return out;
+}
+
+py::dict shadow_result(const MitShadowResult & result) {
+  py::dict out;
+  py::list frames;
+  for (const auto & frame : result.frames) frames.append(frame_to_dict(frame));
+  out["frames"] = frames;
+  out["computed_output"] = mit_target_to_dict(result.output);
+  out["retained_command"] = mit_target_to_dict(result.retained_command);
+  out["command_age_s"] = result.command_age;
+  out["gravity"] = vec6_to_tuple(result.gravity);
+  out["friction"] = vec6_to_tuple(result.friction);
+  out["adaptive_scale"] = result.adaptive_scale;
+  out["elapsed"] = result.elapsed;
+  out["computed_outputs"] = result.computed_outputs;
+  out["hardware_io"] = false;
+  return out;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
   m.doc() = "Native C++ kinematics, gravity/friction dynamics, and CAN protocol core for PiPER-X.";
+  m.attr("MIT_GAIN_SCALE") = vec6_to_tuple(MIT_GAIN_SCALE);
+  m.attr("JOINT_TORQUE_C") = vec6_to_tuple(JOINT_TORQUE_C);
+
+  py::class_<MitShadow>(m, "MitShadow")
+    .def(py::init<const std::string &, const std::string &, const std::map<std::string, double> &>(),
+         py::arg("config_path"), py::arg("arm_id"), py::arg("overrides") = std::map<std::string, double>{})
+    .def("step", [](MitShadow & shadow, const py::dict & state, const py::dict & cmd, double dt) {
+      MitTarget command;
+      command.position = seq_to_vec6(exact_sequence(cmd, "position", 6), "position");
+      command.velocity = seq_to_vec6(exact_sequence(cmd, "velocity", 6), "velocity");
+      command.kp = seq_to_vec6(exact_sequence(cmd, "kp", 6), "kp");
+      command.kd = seq_to_vec6(exact_sequence(cmd, "kd", 6), "kd");
+      command.torque = seq_to_vec6(exact_sequence(cmd, "torque", 6), "torque");
+      return shadow_result(shadow.step(shadow_feedback(state), command, dt));
+    }, py::arg("feedback"), py::arg("command"), py::arg("dt"))
+    .def("elapse", [](MitShadow & shadow, const py::dict & state, double dt) {
+      return shadow_result(shadow.elapse(shadow_feedback(state), dt));
+    }, py::arg("feedback"), py::arg("dt"));
 
   m.def(
     "fast_fk",

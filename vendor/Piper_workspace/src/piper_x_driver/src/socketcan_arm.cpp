@@ -4,6 +4,8 @@
 #include <linux/can/raw.h>
 #include <linux/net_tstamp.h>
 #include <net/if.h>
+#include <linux/if.h>
+#include <ifaddrs.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -68,15 +70,30 @@ bool supported_firmware(const std::string & sw) {
 
 }  // namespace
 
-SocketCanArm::SocketCanArm(const std::string & channel)
-: channel_(channel)
+bool detail::interface_supports_tx_echo(const std::string & channel) {
+  struct ifaddrs * interfaces = nullptr;
+  if (::getifaddrs(&interfaces) != 0) return false;
+  bool supported = false;
+  for (auto * current = interfaces; current != nullptr; current = current->ifa_next) {
+    if (current->ifa_name && channel == current->ifa_name && (current->ifa_flags & IFF_ECHO)) {
+      supported = true;
+      break;
+    }
+  }
+  ::freeifaddrs(interfaces);
+  return supported;
+}
+
+SocketCanArm::SocketCanArm(const std::string & channel, Access access)
+: channel_(channel), access_(access)
 {
+  if (access_ == Access::Prepared) adoption_.store(Adoption::Prepared);
   try {
     open_and_configure_socket();
     rx_thread_ = std::thread(&SocketCanArm::rx_loop, this);
 
     // Exit native Leader mode if left from a previous session so 200Hz CAN push resumes.
-    send_frame(encode_leader_follower_config(0xFC));
+    if (access_ == Access::Control) send_frame(encode_leader_follower_config(0xFC));
 
     // Wait for receive stream to become active (up to 2.0 s).
     const double stream_deadline = mono_now() + 2.0;
@@ -88,6 +105,16 @@ SocketCanArm::SocketCanArm(const std::string & channel)
         }
         rx_cv_.wait_for(lock, std::chrono::milliseconds(20));
       }
+    }
+
+    // Observation never queries firmware or changes a mode to obtain feedback.
+    // Its immutable access cannot later become control without a new instance.
+    if (read_only()) return;
+    if (access_ == Access::Prepared) {
+      // This worker only waits; every command entry remains blocked. Starting
+      // it now avoids allocation/thread creation during the short takeover.
+      grip_thread_ = std::thread(&SocketCanArm::grip_interp_loop, this);
+      return;
     }
 
     // Query and verify firmware (S-V1.9-0 / S-V1.9-1), up to 4 attempts.
@@ -175,13 +202,15 @@ void SocketCanArm::open_and_configure_socket() {
   (void)::setsockopt(sock_, SOL_SOCKET, SO_TIMESTAMPNS, &ts_enable, sizeof(ts_enable));
 
   int loopback = 1;
-  (void)::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_LOOPBACK, &loopback, sizeof(loopback));
-  int recv_own = 0;
-  (void)::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &recv_own, sizeof(recv_own));
+  const bool loopback_ok = ::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_LOOPBACK, &loopback, sizeof(loopback)) == 0;
+  int recv_own = 1;
+  const bool own_echo_ok = ::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &recv_own, sizeof(recv_own)) == 0;
+  tx_confirmation_supported_ = loopback_ok && own_echo_ok && detail::interface_supports_tx_echo(channel_);
 
   // Kernel-level whitelist filter for all arm + gripper RX CAN IDs.
   static constexpr uint32_t kAllowedIds[] = {
-    0x155, 0x156, 0x157, 0x159,
+    0x150, 0x151, 0x155, 0x156, 0x157, 0x158, 0x159, 0x471,
+    0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F,
     0x251, 0x252, 0x253, 0x254, 0x255, 0x256,
     0x261, 0x262, 0x263, 0x264, 0x265, 0x266,
     0x2A1, 0x2A2, 0x2A3, 0x2A4, 0x2A5, 0x2A6, 0x2A7, 0x2A8,
@@ -283,7 +312,20 @@ void SocketCanArm::rx_loop() {
         if ((cf.can_id & (CAN_ERR_FLAG | CAN_RTR_FLAG | CAN_EFF_FLAG)) != 0) {
           continue;
         }
+        if (msgs[i].msg_hdr.msg_flags & MSG_CONFIRM) {
+          RawCanFrame echoed;
+          echoed.can_id = cf.can_id & CAN_SFF_MASK;
+          echoed.dlc = cf.can_dlc;
+          std::copy_n(cf.data, 8, echoed.data.begin());
+          if (tx_confirmation_supported_) {
+            tx_confirmation_.observe(echoed, true);
+            if (adoption_confirmation_) adoption_confirmation_->observe(echoed, true);
+          }
+          wake_waiters = true;
+          continue;  // A local TX echo is never a measured robot state.
+        }
         double stamp = fallback_ts;
+        bool kernel_stamp = false;
         for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msgs[i].msg_hdr);
              cmsg != nullptr;
              cmsg = CMSG_NXTHDR(&msgs[i].msg_hdr, cmsg))
@@ -292,10 +334,27 @@ void SocketCanArm::rx_loop() {
             struct timespec ts{};
             std::memcpy(&ts, CMSG_DATA(cmsg), sizeof(ts));
             stamp = static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+            kernel_stamp = true;
             break;
           }
         }
         const uint32_t cid = cf.can_id & CAN_SFF_MASK;
+        const bool actuator_command = cid == 0x150 || cid == 0x151 || cid == 0x471 ||
+                                      (cid >= 0x155 && cid <= 0x15f);
+        if (actuator_command && access_ == Access::Prepared && adoption_started_wall_ > 0 &&
+            (!kernel_stamp || stamp >= adoption_started_wall_)) {
+          adoption_.store(Adoption::Failed);  // Any competing actuator writer.
+          wake_waiters = true;
+        }
+        if (cid >= 0x15a && cid <= 0x15f) {
+          RawCanFrame command;
+          command.can_id = cid;
+          command.dlc = cf.can_dlc;
+          std::copy_n(cf.data, 8, command.data.begin());
+          mit_history_.observe(command, kernel_stamp ? stamp : -1.,
+                               (msgs[i].msg_hdr.msg_flags & MSG_DONTROUTE) != 0);
+          continue;  // Commands never refresh measured feedback or its counter.
+        }
         if (cid == 0x4AF || cid == 0x476) {
           wake_waiters = true;
         }
@@ -524,6 +583,7 @@ Feedback SocketCanArm::snapshot() {
   bool motors_fresh = true;
   for (int i = 0; i < 6; ++i) {
     const double ma = compute_age(has_motor_[i] ? motor_stamp_[i] : -1.0);
+    out.motor_age[i] = ma;
     if (ma < 0.0 || ma > 1.0) {
       motors_fresh = false;
       break;
@@ -578,7 +638,190 @@ Feedback SocketCanArm::snapshot() {
   return out;
 }
 
+void SocketCanArm::require_control() const {
+  if (read_only()) throw std::runtime_error("Read-only CAN observer cannot send commands");
+  if (access_ == Access::Prepared && adoption_.load() != Adoption::Committed) {
+    throw std::runtime_error("Prepared CAN control has not completed exclusive MIT adoption");
+  }
+}
+
+detail::MitHoldObservation SocketCanArm::observed_mit() const {
+  std::lock_guard<std::mutex> lock(rx_mu_);
+  return mit_history_.snapshot(wall_now());
+}
+
+void SocketCanArm::stage_mit(const MitTarget & output) {
+  // Called with tx_mu_. Production Controller computations reach this same
+  // method during warmup; no computed output is transmitted in Prepared state.
+  try {
+    detail::require_static_mit_output(output);
+    detail::require_static_mit_feedback(snapshot());
+    const double now = mono_now();
+    if (staged_last_ < 0 || now-staged_last_ > .025) {
+      staged_start_ = now; staged_steps_ = 0; staged_match_ = -1.;
+    }
+    staged_last_ = now;
+    staged_output_ = output;
+    ++staged_steps_;
+    bool matches = false;
+    {
+      std::lock_guard<std::mutex> lock(rx_mu_);
+      try { mit_history_.require_match(encode_mit_command(output), wall_now(), false); matches = true; }
+      catch (const std::runtime_error &) {}
+    }
+    if (!matches) staged_match_ = -1.;
+    else if (staged_match_ < 0) staged_match_ = now;
+  } catch (...) {
+    staged_steps_ = 0;
+    staged_start_ = staged_last_ = staged_match_ = -1.;
+    staged_output_.reset();
+    throw;
+  }
+}
+
+MitStagingStatus SocketCanArm::staging_status_locked() {
+  const double now = mono_now();
+  MitStagingStatus status;
+  status.steps = staged_steps_;
+  status.elapsed_s = staged_start_ >= 0 ? now-staged_start_ : 0.;
+  status.matching_s = staged_match_ >= 0 ? staged_last_-staged_match_ : 0.;
+  status.computed_output = staged_output_;
+  status.ready = adoption_.load() == Adoption::Prepared && staged_output_ &&
+    staged_steps_ >= 500 && status.elapsed_s >= 3. && status.matching_s >= .5 &&
+    staged_last_ >= 0 && now-staged_last_ <= .015;
+  if (status.ready) {
+    std::lock_guard<std::mutex> lock(rx_mu_);
+    try { mit_history_.require_match(encode_mit_command(*staged_output_), wall_now(), false); }
+    catch (const std::runtime_error &) { status.ready = false; }
+  }
+  return status;
+}
+
+MitStagingStatus SocketCanArm::staging_status() {
+  std::lock_guard<std::mutex> tlock(tx_mu_);
+  return staging_status_locked();
+}
+
+void SocketCanArm::adopt_static_mit(const MitTarget & computed_output, int stopped_writer_pidfd) {
+  std::lock_guard<std::mutex> tlock(tx_mu_);
+  if (access_ != Access::Prepared || adoption_.load() != Adoption::Prepared || closed_) {
+    throw std::runtime_error("Static MIT adoption requires a fresh prepared-control instance");
+  }
+  // Failures before the first send leave this instance passive. Once any frame
+  // may have been accepted, failure is latched and the supervisor must retire it.
+  if (!tx_confirmation_supported_) throw std::runtime_error("MIT adoption requires driver-level CAN TX echo");
+  detail::require_static_mit_output(computed_output);
+  if (!staging_status_locked().ready ||
+      !detail::same_mit_frames(encode_mit_command(computed_output), encode_mit_command(*staged_output_))) {
+    throw std::runtime_error("MIT adoption requires a current warmed and continuously matching staged output");
+  }
+  auto writer = std::make_unique<detail::StoppedWriter>(stopped_writer_pidfd);
+  detail::require_static_mit_feedback(snapshot());
+  const auto frames = encode_mit_command(computed_output);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+  {
+    std::lock_guard<std::mutex> lock(rx_mu_);
+    mit_history_.require_match(frames, wall_now(), true);
+    if (!tx_confirmation_.complete()) throw std::runtime_error("Prior CAN transmission is unresolved");
+    adoption_confirmation_.emplace(true);
+    adoption_started_wall_ = wall_now();
+    old_writer_ = std::move(writer);
+    adoption_.store(Adoption::Holding);
+    mit_output_ = frames;
+  }
+  try {
+    send_adopted_hold(frames);
+    std::unique_lock<std::mutex> lock(rx_mu_);
+    if (!rx_cv_.wait_until(lock, deadline, [this] {
+        return adoption_.load() == Adoption::Failed || adoption_confirmation_->complete() ||
+               adoption_confirmation_->failed() || stop_rx_.load();
+      }) || std::chrono::steady_clock::now() >= deadline ||
+        adoption_.load() != Adoption::Holding || !adoption_confirmation_->complete() || stop_rx_.load()) {
+      throw std::runtime_error("Initial MIT hold transmission was not confirmed within its deadline");
+    }
+    cached_move_mode_ = 6;
+    cached_mit_mode_ = 0xAD;
+    current_mode_ = "mit";
+    powered_.store(true);
+  } catch (...) {
+    adoption_.store(Adoption::Failed);
+    throw;
+  }
+}
+
+void SocketCanArm::send_adopted_hold(const std::array<RawCanFrame, 6> & frames) {
+  // Caller owns tx_mu_. This private path permits ONLY the verified six-frame
+  // hold while ordinary power/mode/motion/gripper methods remain unavailable.
+  try {
+    if (!old_writer_ || (!old_writer_->exited() && !old_writer_->stopped())) {
+      throw std::runtime_error("Original writer is no longer quiescent");
+    }
+    detail::require_static_mit_feedback(snapshot());
+    std::lock_guard<std::mutex> lock(rx_mu_);
+    if (adoption_.load() != Adoption::Holding || !mit_output_ ||
+        !detail::same_mit_frames(frames, *mit_output_) || !adoption_confirmation_ ||
+        adoption_confirmation_->failed() || sock_ < 0) {
+      throw std::runtime_error("MIT adoption hold changed or became unavailable");
+    }
+    (void)detail::send_can_batch(sock_, frames.data(), frames.size(), true,
+      [this](const RawCanFrame * queued, size_t count) {
+        tx_frames_.fetch_add(count);
+        adoption_confirmation_->accepted(queued, count);
+      });
+  } catch (...) {
+    adoption_.store(Adoption::Failed);
+    throw;
+  }
+}
+
+void SocketCanArm::arm_mit_commit_on_exit() {
+  std::lock_guard<std::mutex> tlock(tx_mu_);
+  if (closed_ || access_ != Access::Prepared || adoption_.load() != Adoption::Holding ||
+      !old_writer_ || !old_writer_->stopped()) {
+    throw std::runtime_error("Arming commit requires confirmed hold and a stopped original writer");
+  }
+  detail::require_static_mit_feedback(snapshot());
+  std::unique_lock<std::mutex> lock(rx_mu_);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+  if (!adoption_confirmation_ ||
+      !rx_cv_.wait_until(lock, deadline, [this] {
+        return adoption_.load() != Adoption::Holding || adoption_confirmation_->complete() ||
+               adoption_confirmation_->failed() || stop_rx_.load();
+      }) || adoption_.load() != Adoption::Holding || !adoption_confirmation_->complete() || stop_rx_.load()) {
+    throw std::runtime_error("Arming commit requires every adopted hold transmission to be confirmed");
+  }
+  mit_commit_armed_ = true;
+}
+
+bool SocketCanArm::complete_armed_mit_commit() {
+  {
+    std::lock_guard<std::mutex> tlock(tx_mu_);
+    if (!mit_commit_armed_) return false;
+    if (adoption_.load() == Adoption::Committed) return true;
+    if (!old_writer_ || !old_writer_->exited()) return false;
+  }
+  commit_mit_adoption();  // Revalidates phase, feedback and all acknowledgements.
+  return true;
+}
+
+void SocketCanArm::commit_mit_adoption() {
+  std::lock_guard<std::mutex> tlock(tx_mu_);
+  if (closed_ || access_ != Access::Prepared || adoption_.load() != Adoption::Holding ||
+      !old_writer_ || !old_writer_->exited()) {
+    throw std::runtime_error("Commit requires confirmed hold and an exited original writer");
+  }
+  detail::require_static_mit_feedback(snapshot());
+  std::lock_guard<std::mutex> lock(rx_mu_);
+  if (adoption_.load() != Adoption::Holding || !adoption_confirmation_ ||
+      !adoption_confirmation_->complete()) {
+    throw std::runtime_error("Commit requires every adopted hold transmission to be confirmed");
+  }
+  adoption_confirmation_.reset();
+  adoption_.store(Adoption::Committed);
+}
+
 void SocketCanArm::send_frame(const RawCanFrame & frame) {
+  require_control();
   if (sock_ < 0) {
     throw std::runtime_error("CAN bus is not connected");
   }
@@ -599,6 +842,9 @@ void SocketCanArm::send_frame(const RawCanFrame & frame) {
   cf.can_id = frame.can_id & CAN_SFF_MASK;
   cf.can_dlc = frame.dlc;
   std::memcpy(cf.data, frame.data.data(), frame.dlc);
+  std::unique_lock<std::mutex> confirmation_lock(rx_mu_, std::defer_lock);
+  if (tx_confirmation_supported_) confirmation_lock.lock();
+  require_control();
   const ssize_t sent = ::send(sock_, &cf, sizeof(cf), MSG_DONTWAIT);
   if (sent < 0) {
     const int err = errno;
@@ -608,22 +854,52 @@ void SocketCanArm::send_frame(const RawCanFrame & frame) {
     throw std::runtime_error(
       "Failed to send CAN frame on '" + channel_ + "': " + std::string(std::strerror(err)));
   }
+  if (sent == sizeof(cf)) {
+    tx_frames_.fetch_add(1, std::memory_order_relaxed);
+    if (tx_confirmation_supported_) tx_confirmation_.accepted(&frame, 1);
+  }
 }
 
-void SocketCanArm::send_frames_batch(const RawCanFrame * frames, size_t count) {
+void SocketCanArm::send_frames_batch(const RawCanFrame * frames, size_t count, bool require_all) {
+  require_control();
   if (sock_ < 0) {
     throw std::runtime_error("CAN bus is not connected");
   }
   if (count == 0 || count > 8) {
+    if (require_all) {
+      throw std::invalid_argument("Strict CAN batch requires 1..8 frames");
+    }
     for (size_t i = 0; i < count; ++i) {
       send_frame(frames[i]);
     }
     return;
   }
+  if (tx_confirmation_supported_) {
+    std::lock_guard<std::mutex> lock(rx_mu_);
+    require_control();
+    (void)detail::send_can_batch(sock_, frames, count, require_all,
+      [this](const RawCanFrame * queued, size_t n) {
+        tx_frames_.fetch_add(n, std::memory_order_relaxed);
+        tx_confirmation_.accepted(queued, n);
+      });
+  } else {
+    (void)detail::send_can_batch(sock_, frames, count, require_all,
+      [this](const RawCanFrame *, size_t n) { tx_frames_.fetch_add(n, std::memory_order_relaxed); });
+  }
+}
+
+bool detail::send_can_batch(int socket, const RawCanFrame * frames, size_t count, bool require_all,
+                           const QueuedFrames & queued) {
+  if (count == 0 || count > 8 || frames == nullptr) {
+    throw std::invalid_argument("CAN batch requires 1..8 frames");
+  }
   struct can_frame cfs[8]{};
   struct iovec iovs[8]{};
   struct mmsghdr msgs[8]{};
   for (size_t i = 0; i < count; ++i) {
+    if (frames[i].dlc > CAN_MAX_DLEN) {
+      throw std::invalid_argument("Invalid classic CAN frame length");
+    }
     cfs[i].can_id = frames[i].can_id & CAN_SFF_MASK;
     cfs[i].can_dlc = frames[i].dlc;
     std::memcpy(cfs[i].data, frames[i].data.data(), frames[i].dlc);
@@ -635,19 +911,45 @@ void SocketCanArm::send_frames_batch(const RawCanFrame * frames, size_t count) {
   size_t sent_count = 0;
   while (sent_count < count) {
     const int sent = ::sendmmsg(
-      sock_, msgs + sent_count, static_cast<unsigned int>(count - sent_count), MSG_DONTWAIT);
+      socket, msgs + sent_count, static_cast<unsigned int>(count - sent_count), MSG_DONTWAIT);
     if (sent < 0) {
       const int err = errno;
-      if (err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK || err == ENETDOWN) {
-        return;
+      if (!require_all && (err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK || err == ENETDOWN)) {
+        return false;
       }
       throw std::runtime_error(
-        "Failed to send CAN batch on '" + channel_ + "': " + std::string(std::strerror(err)));
+        "CAN batch accepted " + std::to_string(sent_count) + "/" + std::to_string(count) +
+        " frames: " + std::string(std::strerror(err)));
     }
     if (sent == 0) {
-      return;
+      if (require_all) throw std::runtime_error("CAN batch made no progress; target delivery unconfirmed");
+      return false;
     }
+    if (queued) queued(frames + sent_count, static_cast<size_t>(sent));
     sent_count += static_cast<size_t>(sent);
+  }
+  return true;
+}
+
+TxConfirmationStatus SocketCanArm::tx_confirmation_status() const {
+  std::lock_guard<std::mutex> lock(rx_mu_);
+  return {tx_confirmation_supported_, tx_confirmation_.failed() ||
+            (adoption_confirmation_ && adoption_confirmation_->failed()) || adoption_.load() == Adoption::Failed,
+          tx_confirmation_.pending() + (adoption_confirmation_ ? adoption_confirmation_->pending() : 0),
+          tx_confirmation_.confirmed() + (adoption_confirmation_ ? adoption_confirmation_->confirmed() : 0)};
+}
+
+void SocketCanArm::wait_for_tx_confirmation(std::chrono::steady_clock::time_point deadline) {
+  if (!tx_confirmation_supported_) {
+    throw std::runtime_error("Driver-level CAN TX echo is required for joint-stream handoff");
+  }
+  std::unique_lock<std::mutex> lock(rx_mu_);
+  if (std::chrono::steady_clock::now() >= deadline ||
+      !rx_cv_.wait_until(lock, deadline, [this] {
+      return tx_confirmation_.complete() || tx_confirmation_.failed() || stop_rx_.load();
+    }) || std::chrono::steady_clock::now() >= deadline || stop_rx_.load() ||
+      !tx_confirmation_.complete()) {
+    throw std::runtime_error("CAN transmission confirmation incomplete; no further handoff frames sent");
   }
 }
 
@@ -666,6 +968,7 @@ void SocketCanArm::disable_gripper() {
 }
 
 void SocketCanArm::calibrate_effector() {
+  require_control();
   {
     std::lock_guard<std::mutex> lock(rx_mu_);
     has_resp_476_ = false;
@@ -700,6 +1003,7 @@ void SocketCanArm::write_power_once(bool enabled) {
 }
 
 void SocketCanArm::power(bool enabled, double /*width*/) {
+  require_control();
   leave_drag();
   write_power_once(enabled);
   const double deadline = mono_now() + 1.5;
@@ -737,6 +1041,7 @@ void SocketCanArm::power(bool enabled, double /*width*/) {
 }
 
 void SocketCanArm::enter_drag() {
+  require_control();
   mode("drag");
   powered_.store(false, std::memory_order_relaxed);
   std::lock_guard<std::mutex> tlock(tx_mu_);
@@ -744,6 +1049,7 @@ void SocketCanArm::enter_drag() {
 }
 
 void SocketCanArm::leave_drag() {
+  require_control();
   {
     std::lock_guard<std::mutex> tlock(tx_mu_);
     if (current_mode_ != "drag") {
@@ -833,6 +1139,7 @@ void SocketCanArm::write_mode_impl(const std::string & name) {
 }
 
 void SocketCanArm::mode(const std::string & name) {
+  require_control();
   write_mode_impl(name);
   std::lock_guard<std::mutex> tlock(tx_mu_);
   current_mode_ = name;
@@ -840,6 +1147,7 @@ void SocketCanArm::mode(const std::string & name) {
 }
 
 void SocketCanArm::joints(const Vec6 & position, uint8_t speed_percent) {
+  require_control();
   if (speed_percent > 100) {
     throw std::invalid_argument("Percent should be between 0 and 100");
   }
@@ -848,12 +1156,41 @@ void SocketCanArm::joints(const Vec6 & position, uint8_t speed_percent) {
   cached_speed_percent_ = speed_percent;
   cached_move_mode_ = 1;
   cached_mit_mode_ = 0x00;
-  send_frames_batch(frames.data(), frames.size());
+  send_frames_batch(frames.data(), frames.size(), current_mode_ == "joint_stream");
+}
+
+void SocketCanArm::enter_joint_hold(const Vec6 & position, uint8_t speed_percent) {
+  require_control();
+  if (speed_percent < 1 || speed_percent > 5) {
+    throw std::invalid_argument("Joint stream entry speed must be in 1..5");
+  }
+  // Keep the entire preload/mode/target transaction under the same CAN writer.
+  // Firmware acknowledgement is checked by Controller, not inferred from TX.
+  std::lock_guard<std::mutex> tlock(tx_mu_);
+  const auto frames = encode_joint_hold_entry_batch(position, speed_percent, cached_mit_mode_);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  // Drain earlier tracked TX before starting a new transaction. Every stage
+  // requires driver-level own-socket echoes; no mode is queued behind merely
+  // accepted target frames. Firmware target-cache adoption still needs testing.
+  wait_for_tx_confirmation(deadline);
+  send_frames_batch(frames.data(), 3, true);
+  wait_for_tx_confirmation(deadline);
+  for (size_t i = 3; i < 5; ++i) {
+    send_frames_batch(frames.data() + i, 1, true);
+    wait_for_tx_confirmation(deadline);
+  }
+  send_frames_batch(frames.data() + 5, frames.size() - 5, true);
+  wait_for_tx_confirmation(deadline);
+  cached_speed_percent_ = speed_percent;
+  cached_move_mode_ = 1;
+  cached_mit_mode_ = 0;
+  current_mode_ = "joint_stream";
 }
 
 void SocketCanArm::cartesian(
   const Vec6 & pose, uint8_t speed_percent, const std::string & move_mode)
 {
+  require_control();
   if (speed_percent > 100) {
     throw std::invalid_argument("Percent should be between 0 and 100");
   }
@@ -869,7 +1206,17 @@ void SocketCanArm::cartesian(
 
 void SocketCanArm::mit(const MitTarget & command) {
   std::lock_guard<std::mutex> tlock(tx_mu_);
+  if (access_ == Access::Prepared && adoption_.load() == Adoption::Prepared && !closed_) {
+    stage_mit(command);
+    return;
+  }
+  if (access_ != Access::Prepared || adoption_.load() != Adoption::Holding) require_control();
   const auto frames = encode_mit_command(command);
+  if (access_ == Access::Prepared && adoption_.load() == Adoption::Holding) {
+    send_adopted_hold(frames);
+    return;
+  }
+  require_control();
   send_frames_batch(frames.data(), frames.size());
   mit_output_ = frames;
 }
@@ -879,6 +1226,11 @@ void SocketCanArm::retain_mit() {
   if (!mit_output_.has_value()) {
     throw std::runtime_error("No transmitted MIT output available to retain");
   }
+  if (access_ == Access::Prepared && adoption_.load() == Adoption::Holding) {
+    send_adopted_hold(*mit_output_);
+    return;
+  }
+  require_control();
   send_frames_batch(mit_output_->data(), mit_output_->size());
 }
 
@@ -921,6 +1273,7 @@ void SocketCanArm::grip_interp_loop() {
 }
 
 void SocketCanArm::grip(double width, double effort, bool interpolate) {
+  require_control();
   if (effort <= 0.0) {
     disable_gripper();
     return;
@@ -983,7 +1336,9 @@ void SocketCanArm::close() {
     bool need_drag = false;
     {
       std::lock_guard<std::mutex> tlock(tx_mu_);
-      need_drag = (current_mode_ != "drag") &&
+      need_drag = !read_only() &&
+                  (access_ != Access::Prepared || adoption_.load() == Adoption::Committed) &&
+                  (current_mode_ != "drag") &&
                   (current_mode_ == "mit" || powered_.load(std::memory_order_relaxed));
     }
     if (need_drag && sock_ >= 0) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -140,6 +141,7 @@ public:
   std::optional<MitTarget> mit_target;
   std::optional<CartesianMitTarget> cartesian_mit_target;
   std::optional<double> mit_received;
+  uint64_t mit_revision{0};
   std::optional<Effector> effector;
   std::optional<ArmGravityModel> gravity_model;
   std::optional<ArmFrictionModel> friction_model;
@@ -162,6 +164,16 @@ public:
   bool mit_ready{false};
   // Opt-in daemon behavior: retain a fixed position after client commands stop.
   bool position_hold_on_timeout{false};
+  // Explicit experimental bounded position stream. Never selected at startup.
+  std::optional<Vec6> joint_stream_target;
+  std::optional<double> joint_stream_received;
+  double joint_stream_started{0.0};
+  uint64_t joint_stream_mit_revision_at_entry{0};
+  bool joint_stream_ready{false};
+  bool joint_stream_ever_ready{false};
+  bool joint_stream_latched{false};
+  static constexpr double JOINT_STREAM_MAX_LEAD = 0.005;
+  static constexpr double JOINT_STREAM_TIMEOUT = 0.2;
   Vec6 gravity{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 friction{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 output_torque{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};

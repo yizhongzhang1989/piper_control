@@ -31,6 +31,24 @@ class StationaryFeedback:
         pass
 
 
+def test_commanded_tcp_state_keeps_following_error_separate_and_survives_stop():
+    backend = StationaryFeedback()
+    model = RobotModel()
+    controller = RobotController(backend, model, goal_tolerance=.001)
+    measured = model.pose(backend.q)
+    target = np.array(backend.q) + [.005, 0, 0, 0, 0, 0]
+    controller.movej(target, duration=1)
+    controller._tick(controller._start + 1.01, .005)
+    state = controller.state()
+    assert state['tcp_pose'] == measured
+    assert state['target_tcp_pose'] == model.pose(target)
+    assert not np.allclose(state['target_tcp_pose']['position'], state['tcp_pose']['position'])
+    assert 'commanded_tcp_state' in controller.info()['capabilities']
+    controller.stop()
+    assert controller.state()['target_tcp_pose'] == state['target_tcp_pose']
+    assert controller.state()['tcp_pose'] == measured
+
+
 def test_per_joint_goal_tolerances_wait_for_strict_axes_and_report_the_failed_joint():
     backend = StationaryFeedback()
     tolerances = [.001, .001, .001, .005, .005, .005]

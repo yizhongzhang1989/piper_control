@@ -51,6 +51,8 @@ public:
 
   double rate_hz() const noexcept { return rate_hz_; }
   double telemetry_hz() const noexcept { return telemetry_hz_; }
+  bool read_only() const noexcept { return read_only_; }
+  bool interactive_startup() const noexcept { return !read_only_ && !prepared_startup_; }
   bool is_first_fleet_arm() const noexcept {
     return !fleet_->arms.empty() && arm_config_.id == fleet_->arms.front().id;
   }
@@ -62,6 +64,12 @@ public:
   ArmBackend & arm() noexcept { return *arm_; }
 
 private:
+  bool prepared_uncommitted() const;
+  void create_feedback_publishers(const std::string & prefix);
+  void create_control_interfaces();
+  void create_handoff_interfaces();
+  void finish_handoff_interfaces();
+  void advance_prepared_commit();
   using EnableSrv = piper_x_interfaces::srv::Enable;
   using SetModeSrv = piper_x_interfaces::srv::SetMode;
   using ConfigureArmSrv = piper_x_interfaces::srv::ConfigureArm;
@@ -114,6 +122,13 @@ private:
   std::string public_config_prefix_;
   double rate_hz_{200.0};
   double telemetry_hz_{200.0};
+  bool read_only_{false};
+  bool prepared_startup_{false};
+  SocketCanArm * prepared_socket_{nullptr};
+  int handoff_writer_pidfd_{-1};
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr adopt_srv_, commit_srv_, arm_commit_srv_;
+  bool commit_on_writer_exit_{false};
+  bool handoff_interfaces_ready_{false};
 
   std::unique_ptr<ArmBackend> arm_;
   std::unique_ptr<Controller> control_;

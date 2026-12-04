@@ -1,8 +1,9 @@
 """Opt-in PiPER tracking adapter; the upstream driver remains the CAN writer.
 
 Public targets use output-joint coordinates. Only this boundary converts them
-to motor coordinates. Feedforward vanishes at rest so the existing persistent
-driver hold can retain exactly the same actuator target after API shutdown.
+to motor coordinates. Reference feedforward vanishes at rest; optional settling
+braking vanishes when tracking stops. The persistent driver hold retains the
+same actuator target after API shutdown and clears additive effort on timeout.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import time
 
 from .motor_feedback import CoordinateMapper, MotorFeedbackReceiver, MotorPhaseEstimator, ZeroBandReconstructor, _six
 from .position_integral import PositionIntegral
+from .settling_brake import SettlingBrake
 
 
 class ReferenceFeedforward:
@@ -140,25 +142,39 @@ class TrackingBackend:
         self._command_lock = threading.RLock()
         self._holding = False
         self._tracking_active = True
+        self._settling_damping_active = True
+        from .firmware_joint import FirmwareJointTransport
+        self._firmware_transport = FirmwareJointTransport(raw)
+        self._firmware_phase = 'mit'
+        self._firmware_error = None
+        self._firmware_anchor = None
+        self._firmware_speed = 1
         settings = dict(settings)
         zero_band = float(settings.pop('feedback_zero_band', 0.))
         self._reconstruction = None if zero_band == 0 else ZeroBandReconstructor(zero_band)
         mapping = dict(settings.pop('coordinate_mapping', {}))
-        if set(mapping)-{'time_aligned', 'rate', 'cutoff_hz'}:
+        if set(mapping)-{'time_aligned', 'rate', 'cutoff_hz', 'learning_enabled'}:
             raise ValueError('Unknown coordinate mapping setting')
         self._aligned_mapping = mapping.pop('time_aligned', False)
+        self._mapping_learning_enabled = mapping.pop('learning_enabled', True)
         if (type(self._aligned_mapping) is not bool
+                or type(self._mapping_learning_enabled) is not bool
                 or not .001 <= mapping.get('rate', .005) <= .2
                 or not 1 <= mapping.get('cutoff_hz', 1.) <= 10):
             raise ValueError('Invalid coordinate mapping bounds')
         self._mapping_options = mapping
         integral_settings = settings.pop('position_integral', {})
         self.integral = PositionIntegral(**integral_settings)
+        self.settling_brake = SettlingBrake(**settings.pop('settling_brake', {}))
         self._hold_kd = _six(raw.kd)
         self._moving_kd = _six(settings.pop('moving_kd', self._hold_kd))
+        self._settling_kd_increment = _six(settings.pop('settling_kd_increment', [0.]*6))
         self._gain_rate = float(settings.pop('gain_ramp_rate', 2.))
         if (not math.isfinite(self._gain_rate) or not .1 <= self._gain_rate <= 5
                 or any(not 0 <= x <= 100 for x in self._hold_kd + self._moving_kd)
+                or any(not 0 <= x <= 1 for x in self._settling_kd_increment)
+                or any(h+s > 100 or s > 2*self._gain_rate
+                       for h, s in zip(self._hold_kd, self._settling_kd_increment))
                 or max(abs(h-m) for h, m in zip(self._hold_kd, self._moving_kd)) > 2*self._gain_rate):
             raise ValueError('Tracking damping requires gains in 0..100 and a 0.1..5 ramp reaching hold within 2 s')
         self._dt = .005
@@ -248,6 +264,8 @@ class TrackingBackend:
     def step(self, dt):
         self.raw.step(dt)
         with self._command_lock:
+            if self._firmware_phase != 'mit':
+                return
             if self._holding:
                 return
             self._dt = min(.02, max(.00001, dt))
@@ -257,7 +275,8 @@ class TrackingBackend:
             threshold = 1e-4 if self._aligned_mapping else 1e-6
             active = tuple(abs(v) > threshold for v in self._last_velocity)
             warming = time.monotonic() < self._freeze_until
-            align = self._aligned_mapping and any(active) and not warming
+            align = (self._mapping_learning_enabled and self._aligned_mapping
+                     and any(active) and not warming)
             sample = self.receiver.sample_aligned() if align else self.receiver.sample()
             sample.validate()
             if self._reconstruction:
@@ -271,27 +290,156 @@ class TrackingBackend:
             # The legacy estimate freezes at high speed. Aligned histories can
             # follow coordinate changes without learning packet arrival skew.
             self._observer_frozen = (warming
+                                    or not self._mapping_learning_enabled
                                     or (not self._aligned_mapping and max(map(abs, sample.velocity)) > .2)
                                     or not any(active))
             self._mapping_active = (False,)*6 if self._observer_frozen else active
-            if not self._observer_frozen:
+            if not self._observer_frozen or not self._mapping_learning_enabled:
                 # Following a stationary motor's quantized motion would move
                 # its target again and cancel part of the inner position loop.
                 # Keep the last load-dependent conversion during static hold.
-                self.mapper.advance(sample, dt, active)
+                # An explicit learning freeze still checks encoder discrepancy;
+                # an all-false mask retains every existing conversion value.
+                self.mapper.advance(sample, dt, self._mapping_active)
 
     def command(self, q, dq=None):
         with self._command_lock:
             return self._command(q, dq)
 
+    @property
+    def velocity_guard_available(self):
+        return callable(getattr(self.receiver, 'configure_velocity_guard', None))
+
+    @property
+    def motor_velocity_guard_limit(self):
+        return self.velocity_guard_status()['limit_rad_s']
+
+    def configure_velocity_guard(self, limit):
+        with self._command_lock:
+            self.receiver.configure_velocity_guard(limit)
+
+    def velocity_guard_status(self):
+        if not self.velocity_guard_available:
+            return dict(available=False, armed=False, limit_rad_s=None, event=None)
+        return self.receiver.velocity_guard_status()
+
     def set_tracking_active(self, active):
         with self._command_lock:
             self._tracking_active = bool(active)
+            self._settling_damping_active = bool(active)
             if not active:
                 self._last_velocity = (0.,)*6
+                self.settling_brake.reset()
+
+    def set_settling_damping_active(self, active):
+        with self._command_lock:
+            self._settling_damping_active = bool(active)
+
+    def settling_damping_returned(self):
+        if not any(self._settling_kd_increment):
+            return True  # Preserve the original zero-increment behavior.
+        with self._command_lock:
+            if (self._settling_damping_active or
+                    any(abs(a-b) > 1e-10 for a,b in zip(self.raw.kd, self._hold_kd))):
+                return False
+            # Native computed-output telemetry, not measured mechanical torque.
+            # A local ramp reaching its endpoint alone does not confirm output.
+            try:
+                d = self.raw.read()['extra']['driver']
+                kp, kd = _six(d['applied_kp']), _six(d['applied_kd'])
+                if any(a <= 0 or b <= 0 for a,b in zip(kp,self.raw.kp)):
+                    return False
+                expected = [k*math.sqrt(a/b) for k,a,b in zip(self._hold_kd,kp,self.raw.kp)]
+                return all(abs(a-b) <= 1e-6 for a,b in zip(kd,expected))
+            except (KeyError, TypeError, ValueError):
+                return False
+
+    def holding_damping_path(self):
+        return self._path.with_name(self._path.stem + '_holding_damping.json')
+
+    def holding_damping_observation(self):
+        return self.frozen_hold_observation()
+
+    def frozen_hold_observation(self, timeout=.05):
+        with self._command_lock:
+            if self._holding or self._tracking_active or self._firmware_phase != 'mit':
+                raise RuntimeError('Damping experiment requires an ordinary frozen MIT hold')
+            self.raw.require_exclusive_mit_publisher()
+            sample = self.receiver.sample()
+            sample.validate(timeout=timeout)
+            # Use only native output samples. Keep the entire 0.01-rad trial
+            # envelope plus 1 mrad outside any configured reconstruction band.
+            if self._reconstruction and any(abs(q)<=self._reconstruction.band+.011 for q in sample.joints):
+                raise RuntimeError('Damping hold requires raw output clear of the reconstruction band')
+            return dict(state=self.raw.firmware_snapshot(), motor_positions=list(sample.motor),
+                        motor_velocity=list(sample.velocity), nominal=list(self._nominal),
+                        actuator=list(self._actuator), offset=list(self.mapper.offset),
+                        bias=list(self.integral.bias), hold_kd=list(self._hold_kd))
+
+    def command_hold_probe(self, torque):
+        """One bounded transient effort; no target, gain or observer update."""
+        values = list(_six(torque))
+        if sum(v != 0 for v in values) > 1 or max(map(abs, values)) > .01:
+            raise ValueError('Hold probe permits at most one axis and 0.01 Nm')
+        with self._command_lock:
+            self.frozen_hold_observation(timeout=.03)
+            state = self.raw.read()
+            if not state['enabled'] or not state['connected'] or not state['command_ready'] or state['errors']:
+                raise RuntimeError('Fresh ready hold required for transient effort')
+            if any(values):
+                guard = self.velocity_guard_status()
+                if not guard['ready'] or guard['limit_rad_s'] != .02 or guard['event'] is not None:
+                    raise RuntimeError('Fresh armed 0.02 rad/s monitor required for transient effort')
+            self._hold_probe_torque = values[:]
+            self.raw.command(self._actuator, [0.]*6, torque=values)
+
+    def _set_holding_damping(self, values):
+        with self._command_lock:
+            values = list(_six(values))
+            if any(not .0001 <= v <= 100 for v in values):
+                raise ValueError('Invalid stationary damping')
+            self.raw.kd = list(values)
+            self._hold_kd = list(values)
+
+    def _set_holding_stiffness(self, values):
+        with self._command_lock:
+            values = list(_six(values))
+            if any(not 0 < v <= 500 for v in values):
+                raise ValueError('Invalid stationary stiffness')
+            self.raw.kp = values
+
+    def command_holding_damping(self, values=None, *, kp_values=None):
+        with self._command_lock:
+            # Validate the entire pair before replacing either local gain.
+            if values is not None:
+                values = list(_six(values))
+                if any(not .0001 <= v <= 100 for v in values):
+                    raise ValueError('Invalid stationary damping')
+            if kp_values is not None:
+                kp_values = list(_six(kp_values))
+                if any(not 0 < v <= 500 for v in kp_values):
+                    raise ValueError('Invalid stationary stiffness')
+            if self._holding or self._tracking_active or self._firmware_phase != 'mit':
+                raise RuntimeError('Frozen MIT ownership required for damping command')
+            self.receiver.sample().validate(timeout=.05)
+            state = self.raw.read()
+            if not state['enabled'] or not state['connected'] or not state['command_ready'] or state['errors']:
+                raise RuntimeError('Fresh ready hold required before damping publication')
+            if kp_values is not None:
+                guard = self.velocity_guard_status()
+                if (not guard.get('ready') or guard['limit_rad_s'] != .02 or guard['event'] is not None):
+                    raise RuntimeError('Fresh armed 0.02 rad/s monitor required before stiffness increment')
+                self._set_holding_stiffness(kp_values)
+            if values is not None:
+                self._set_holding_damping(values)
+            # Keep the actuator reference, bypassing adaptive tracking/feedforward.
+            # Native gravity and its persistent hold remain responsible for support.
+            self.raw.command(self._actuator, [0.]*6, torque=[0.]*6)
 
     def _command(self, q, dq=None):
         q, dq = _six(q), _six([0.]*6 if dq is None else dq)
+        if self._firmware_phase != 'mit':
+            raise RuntimeError('Normal MIT publication is blocked during the firmware experiment')
         if self._holding:
             if max(abs(a-b) for a, b in zip(q, self._nominal)) > 1e-10 or any(dq):
                 raise RuntimeError('Hardware hold handoff is in progress')
@@ -301,20 +449,31 @@ class TrackingBackend:
         sample.validate()
         if self._reconstruction:
             sample = self._reconstruction.correct(sample, self.mapper.offset)
-        # Only a commanded moving axis needs its motion damping. The measured
-        # velocity must not keep high damping active during a parking vibration.
-        wanted = [h+(m-h)*math.tanh(abs(v)/.003)
-                  for h, m, v in zip(self._hold_kd, self._moving_kd, dq)]
-        self._ramp_damping(wanted, self._dt)
         state = self.raw.read()
+        # The optional tighter velocity-age gate must run before any integral
+        # or gain mutation; a rejected sample cannot alter the next held target.
+        active = (self._tracking_active and time.monotonic() >= self._freeze_until
+                  and state.get('command_ready', False) and state.get('connected', True) and state['enabled'])
+        braking = self.settling_brake.evaluate(sample, dq, self._feedforward_dt, active=active)
+        # Optional native damping outlives position correction while the
+        # controller still awaits its original velocity criterion. Its value
+        # does not follow individual measured speed samples. Stop/idle returns
+        # to ordinary hold; zero increment preserves the original schedule.
+        damping_active = (self._settling_damping_active and time.monotonic() >= self._freeze_until
+                          and state.get('command_ready', False) and state.get('connected', True) and state['enabled'])
+        base = [h+s if damping_active else h for h, s in zip(self._hold_kd, self._settling_kd_increment)]
+        wanted = [b+(m-b)*math.tanh(abs(v)/.003)
+                  for b, m, v in zip(base, self._moving_kd, dq)]
+        self._ramp_damping(wanted, self._dt)
         if self._reconstruction:
             state['positions'] = list(sample.joints)
         if (self._tracking_active and time.monotonic() >= self._freeze_until and state.get('command_ready', False)
                 and state.get('connected', True) and state['enabled']):
-            self.integral.advance(q, sample.joints, self._dt, dq, sample.motor)
+            self.integral.advance(q, sample.joints, self._dt, dq, sample.motor, sample.velocity)
         target = self.integral.apply(self.mapper.to_motor(q))
         kd = state['extra']['driver'].get('applied_kd', self.raw.kd)
         torque = self.feedforward.evaluate(target, dq, state, sample, self.raw.kp, kd, self._feedforward_dt, q)
+        torque = [a+b for a, b in zip(torque, braking)]
         self.raw.command(target, dq, torque=torque)
         self._last_velocity = dq
         self._nominal, self._actuator = list(q), list(target)
@@ -326,6 +485,9 @@ class TrackingBackend:
 
     def read(self):
         state = self.raw.read()
+        state['extra']['firmware_joint_session'] = self.firmware_session()
+        if self._firmware_phase != 'mit':
+            return state  # Keep raw output feedback, never reconstruct a zero-band value here.
         sample = self.receiver.sample()
         raw_joints = sample.joints
         try:
@@ -352,11 +514,16 @@ class TrackingBackend:
             checkpoint_error=self._checkpoint_error, handoff_in_progress=self._holding,
             observer_active_joints=list(self._mapping_active),
             time_aligned=self._aligned_mapping, rate=self.mapper.rate, cutoff_hz=self.mapper.cutoff_hz,
+            learning_enabled=self._mapping_learning_enabled,
         )
         state['extra']['tracking_feedforward'] = self.feedforward.last.copy()
         state['extra']['tracking_feedforward']['friction_scale'] = getattr(self.feedforward, 'scale', None)
         state['extra']['tracking_damping'] = dict(hold=self._hold_kd, moving=self._moving_kd,
+                                                 settling_increment=self._settling_kd_increment,
+                                                 active=self._settling_damping_active,
                                                  command=list(self.raw.kd), ramp_rate=self._gain_rate)
+        state['extra']['settling_brake'] = dict(self.settling_brake.last,
+            gains=self.settling_brake.gains, limits=self.settling_brake.limits, rate=self.settling_brake.rate)
         state['extra']['position_integral'] = dict(gains=self.integral.gains, bias=self.integral.bias,
                                                   limit=self.integral.limit, rate=self.integral.rate,
                                                   deadband=self.integral.deadband, active=self._tracking_active,
@@ -364,6 +531,11 @@ class TrackingBackend:
                                                   motor_lead_limit=self.integral.motor_lead_limit,
                                                   motor_lead_time=self.integral.motor_lead_time,
                                                   motor_lead=self.integral.motor_lead,
+                                                  unwind_gains=self.integral.unwind_gains,
+                                                  unwind_rate=self.integral.unwind_rate,
+                                                  unwind_lead_time=self.integral.unwind_lead_time,
+                                                  unwinding=tuple(self._tracking_active and value
+                                                                  for value in self.integral.unwinding),
                                                   velocity_gated=self._tracking_active and self.integral.velocity_gated)
         return state
 
@@ -405,6 +577,10 @@ class TrackingBackend:
             return list(sample.joints)
 
     def enable(self, enabled):
+        if enabled and self._firmware_phase != 'mit':
+            raise RuntimeError('Explicit firmware recovery required before enable')
+        if enabled:
+            self._firmware_transport.clear_completed_request()
         state = self.raw.read()
         if enabled and state['enabled'] and state['command_ready']:
             return
@@ -421,14 +597,24 @@ class TrackingBackend:
             self._queue_checkpoint()
         else:
             self.raw.enable(False)
+            self._firmware_phase = 'mit'  # Explicitly confirmed power-off; next enable captures a new target.
+            self._firmware_error = None
 
     def hold(self):
+        if self._firmware_phase != 'mit':
+            raise RuntimeError('Return explicitly to MIT before closing the API; native joint hold remains active')
         # Raw backend owns the actuator hold; never apply the offset twice.
         # The controller's keepalive thread is still running during handoff.
         # Freeze observers/integrators first; both publishers must send the same
         # actuator target even when the public target has a residual error.
         with self._command_lock:
             self._holding = True
+            braking = any(self.settling_brake.last['torque']) or any(getattr(self,'_hold_probe_torque',()))
+            self._hold_probe_torque = [0.]*6
+            self.settling_brake.reset('hold handoff')
+            if braking:
+                # Clear dynamic effort before potentially slow checkpoint I/O.
+                self.raw.command(self._actuator, [0.]*6, torque=[0.]*6)
             self._observer_frozen = True
             self._mapping_active = (False,)*6
             self._queue_checkpoint()
@@ -446,6 +632,99 @@ class TrackingBackend:
         # A failed handoff may still have started another hold owner. Continue
         # the identical frozen keepalive until handoff can be retried.
         self.raw.hold()
+
+    def firmware_session(self):
+        pending = self._firmware_transport.pending
+        return dict(phase=self._firmware_phase, error=self._firmware_error,
+                    pending_mode=self._firmware_transport.pending_mode,
+                    request_unresolved=bool(pending is not None and not pending.done()),
+                    target=list(self._nominal), speed_percent=self._firmware_speed,
+                    max_step_rad=.003, max_excursion_rad=.03)
+
+    def firmware_available(self):
+        if not callable(getattr(self.raw, 'firmware_snapshot', None)):
+            return False
+        try:
+            state = self.raw.firmware_snapshot()
+            driver = state['extra']['driver']
+            return (driver.get('can_tx_confirmation', {}).get('supported') is True
+                    and type(driver.get('mit_target_revision')) is int)
+        except (KeyError, RuntimeError):
+            return False
+
+    def _stationary_encoder_sample(self):
+        sample = self.receiver.sample()
+        sample.validate()
+        state, _, _, q, _ = self._firmware_transport.stationary(recovery=True)
+        if (max(map(abs, sample.velocity)) > .01
+                or max(abs(a-b) for a, b in zip(sample.joints, q)) > .001):
+            raise RuntimeError('Fresh stationary coherent motor/output feedback required')
+        return sample
+
+    def switch_firmware_mode(self, mode):
+        if mode not in ('joint_stream', 'hold', 'mit'):
+            raise ValueError('Experimental mode must be joint_stream, hold or mit')
+        with self._command_lock:
+            if self._holding:
+                raise RuntimeError('API hold handoff is already in progress')
+            if mode == 'joint_stream' and self._firmware_phase != 'mit':
+                raise RuntimeError('Return to MIT before starting another experiment')
+            if mode == 'mit' and self._firmware_phase == 'mit':
+                return list(self._nominal)  # Never send same-mode MIT release.
+            if mode == 'hold' and self._firmware_phase == 'mit':
+                return list(self._nominal)
+            sample = self._stationary_encoder_sample() if mode != 'hold' else None
+            self._tracking_active = False
+            self._last_velocity = (0.,)*6
+            self._observer_frozen = True
+            self._mapping_active = (False,)*6
+            self._firmware_phase = {'joint_stream':'entering', 'hold':'held', 'mit':'returning'}[mode]
+            try:
+                if mode == 'joint_stream':
+                    self._nominal = self._firmware_transport.enter(self._actuator)
+                    self._firmware_anchor = tuple(self._nominal)
+                    self._firmware_phase = 'joint_stream'
+                elif mode == 'hold':
+                    self._nominal = self._firmware_transport.hold()
+                else:
+                    actuator = self._firmware_transport.restore(sample.motor)
+                    self.mapper = CoordinateMapper(tuple(m-q for m, q in zip(sample.motor, sample.joints)),
+                                                   **self._mapping_options)
+                    self.integral.reset()
+                    self._actuator = list(actuator)
+                    self._nominal = list(self.mapper.to_joints(actuator))
+                    self._freeze_until = time.monotonic() + 6.
+                    if getattr(self.feedforward, 'dynamics', None):
+                        self.feedforward.dynamics.reset()
+                    self._queue_checkpoint()
+                    self._firmware_phase = 'mit'
+                self._firmware_error = None
+                return list(self._nominal)
+            except Exception as exc:
+                self._firmware_phase, self._firmware_error = 'fault', str(exc)
+                raise
+
+    def firmware_target(self, target, speed_percent=1):
+        with self._command_lock:
+            if self._firmware_phase != 'joint_stream':
+                raise RuntimeError('A ready firmware experiment is required')
+            target = _six(target)
+            if (max(abs(a-b) for a, b in zip(target, self._nominal)) > .003
+                    or max(abs(a-b) for a, b in zip(target, self._firmware_anchor)) > .03):
+                raise ValueError('Firmware probe exceeds step or total excursion bound')
+            self._firmware_transport.send(target, speed_percent)
+            self._nominal, self._firmware_speed = list(target), speed_percent
+            return list(self._nominal)
+
+    def firmware_tick(self):
+        with self._command_lock:
+            if self._firmware_phase == 'joint_stream':
+                try:
+                    self._firmware_transport.send(self._nominal, self._firmware_speed)
+                except Exception as exc:
+                    self._firmware_phase, self._firmware_error = 'fault', str(exc)
+                    raise
+            return list(self._nominal)
 
     def close(self):
         self._done.set()

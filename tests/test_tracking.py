@@ -133,6 +133,90 @@ def test_aligned_mapping_tracks_fast_motion_but_freezes_at_rest(tmp_path):
         b.close()
 
 
+def test_explicit_mapping_learning_freeze_retains_conversion_and_checks_feedback(tmp_path):
+    receiver = Receiver()
+    receiver.sample_aligned = lambda: receiver.value
+    b = TrackingBackend(Raw(), {'coordinate_mapping': {'time_aligned': True,
+                        'learning_enabled': False, 'rate': .1, 'cutoff_hz': 5}},
+                        receiver=receiver, feedforward=Feedforward(), state_path=tmp_path/'frozen.json')
+    try:
+        b._freeze_until = 0
+        old = b.mapper.offset
+        receiver.value = EncoderSample(tuple(m+.004 for m in MOTOR), Q, (.01,)*6, .001)
+        target = tuple(q+.002 for q in Q)
+        for _ in range(50):
+            b.command(target, [.01]*6)
+            b.step(.005)
+        assert b.mapper.offset == old
+        assert b.raw.sent[-1][0] == pytest.approx(tuple(q+o for q, o in zip(target, old)))
+        info = b.read()['extra']['motor_mapping']
+        assert info['enabled'] and not info['learning_enabled'] and info['observer_frozen']
+        assert info['observer_active_joints'] == [False]*6
+        receiver.value = EncoderSample(MOTOR, Q, (0.,)*6, .2)
+        with pytest.raises(RuntimeError, match='Fresh'):
+            b.step(.005)
+        receiver.value = EncoderSample(tuple(m+.1 for m in MOTOR), Q, (0.,)*6, .001)
+        with pytest.raises(RuntimeError, match='encoder difference'):
+            b.step(.005)
+        assert b.mapper.offset == old
+        # Restoring learning resumes the existing bounded update, not a rebase.
+        receiver.value = EncoderSample(tuple(m+.004 for m in MOTOR), Q, (.01,)*6, .001)
+        b._mapping_learning_enabled = True
+        assert b.mapper.offset == old
+        b.step(.005)
+        assert 0 < b.mapper.offset[0]-old[0] <= .0005+1e-12
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize('value', [0, 1, 'false', None])
+def test_mapping_learning_switch_requires_boolean(tmp_path, value):
+    with pytest.raises(ValueError, match='mapping bounds'):
+        TrackingBackend(Raw(), {'coordinate_mapping': {'learning_enabled': value}},
+                        receiver=Receiver(), feedforward=Feedforward(), state_path=tmp_path/'invalid.json')
+
+
+def test_mapping_learning_setting_requires_idle_owner_and_preserves_hold(tmp_path):
+    from piper_control.controller import RobotController
+    from piper_control.model import RobotModel
+    from piper_control.settings import RuntimeSettings
+    from robot_application_toolkit.control_lease import control_scope
+
+    raw = Raw()
+    raw.name = 'hardware'
+    b = TrackingBackend(raw, {}, receiver=Receiver(), feedforward=make_feedforward({}),
+                        state_path=tmp_path/'setting-coordinates.json')
+    c = RobotController(b, RobotModel())
+    c._settings = RuntimeSettings(c, tmp_path/'settings')
+    try:
+        b.command(Q)  # Simulate the already published hold inherited on hardware.
+        lease = c.acquire_control('offline_mapping_test', 10)
+        before = (b.mapper.offset, b.integral.bias, tuple(b._actuator), tuple(b._nominal))
+        with pytest.raises(RuntimeError):
+            c.configure_settings({'mapping.learning_enabled': False})
+        with control_scope(lease['token']):
+            with pytest.raises(ValueError, match='boolean'):
+                c.configure_settings({'mapping.learning_enabled': 0})
+            result = c.configure_settings({'mapping.learning_enabled': False}, revision=0)
+            assert result['values']['mapping.learning_enabled'] is False
+            assert (b.mapper.offset, b.integral.bias, tuple(b._actuator), tuple(b._nominal)) == before
+            with pytest.raises(RuntimeError, match='refresh'):
+                c.configure_settings({'mapping.learning_enabled': True}, revision=0)
+            c.servo_joints(Q)
+            with pytest.raises(RuntimeError, match='Stop motion'):
+                c.configure_settings({'mapping.learning_enabled': True}, revision=1)
+            c.stop()
+            c.configure_settings({'mapping.learning_enabled': True}, revision=1)
+            assert b._mapping_learning_enabled
+            assert (b.mapper.offset, b.integral.bias, tuple(b._actuator), tuple(b._nominal)) == before
+            c.release_control()
+    finally:
+        try:
+            c.close()
+        finally:
+            b.close()
+
+
 @pytest.mark.parametrize('ending', ['succeeded', 'aborted', 'stop', 'watchdog'])
 def test_terminal_command_freezes_residual_integral_until_next_motion(tmp_path, ending):
     from piper_control.controller import RobotController

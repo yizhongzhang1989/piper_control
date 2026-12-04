@@ -107,6 +107,7 @@ struct Feedback {
   std::array<double, 11> age{{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0}};
   std::optional<Vec6> pose;
   bool has_velocity_torque{false};
+  Vec6 motor_age{{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0}};
   Vec6 velocity{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 torque{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   double gripper_velocity{0.0};
@@ -172,6 +173,10 @@ std::array<RawCanFrame, 3> encode_joint_ctrl(const Vec6 & joints_rad) noexcept;
 std::array<RawCanFrame, 3> encode_end_pose_ctrl(const Vec6 & pose_xyz_rpy) noexcept;
 std::array<RawCanFrame, 5> encode_joint_move_batch(
   const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode = 0) noexcept;
+// Experimental mode entry: preload all joint pairs before selecting position
+// control, then repeat them after selection. Does not enable any motor.
+std::array<RawCanFrame, 8> encode_joint_hold_entry_batch(
+  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode) noexcept;
 std::array<RawCanFrame, 5> encode_cartesian_move_batch(
   const Vec6 & pose_xyz_rpy, uint8_t speed_percent, bool linear, uint8_t cached_mit_mode = 0) noexcept;
 

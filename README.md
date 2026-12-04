@@ -22,6 +22,8 @@ Dashboard 按运行控制、工具与坐标、控制参数、标定工作台和�
 
 ![Dashboard](docs/dashboard-workspace-control.png)
 
+工位自动任务的控制权与新增共享包依赖见 [控制权租约](docs/control-lease.md)。当前开发安装需先执行 `uv pip install --python .venv/bin/python -e ../robot_application_toolkit/ros2/robot_application_toolkit`。
+
 ## 快速启动
 
 Python 3.10+ 可运行离线仿真；本机真机使用 Ubuntu 22.04、ROS 2 Humble 和 Python 3.10。

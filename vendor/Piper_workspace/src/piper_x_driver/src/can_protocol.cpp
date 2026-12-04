@@ -306,6 +306,15 @@ std::array<RawCanFrame, 5> encode_joint_move_batch(
   return batch;
 }
 
+std::array<RawCanFrame, 8> encode_joint_hold_entry_batch(
+  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode) noexcept
+{
+  const auto target = encode_joint_ctrl(joints_rad);
+  const auto command = encode_joint_move_batch(joints_rad, speed_percent, cached_mit_mode);
+  return {{target[0], target[1], target[2], command[0], command[1],
+           target[0], target[1], target[2]}};
+}
+
 std::array<RawCanFrame, 5> encode_cartesian_move_batch(
   const Vec6 & pose_xyz_rpy, uint8_t speed_percent, bool linear, uint8_t cached_mit_mode) noexcept
 {

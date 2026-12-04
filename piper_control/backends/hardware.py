@@ -33,8 +33,21 @@ class HardwareBackend:
         if not config_path.is_file():
             raise FileNotFoundError(f"Arm configuration not found: {config_path}")
         self.config = yaml.safe_load(config_path.read_text())
-        self.config_path = config_path
         self.namespace = self.config.get("namespace", f"/{arm_id}").rstrip("/")
+        from piper_control.hold_guardian import state_directory
+        intent_path = state_directory() / f"tracking_{self.config['can_port']}_holding_damping.json"
+        self._pending_damping_recovery = False
+        self._damping_intent = None
+        self._declared_gain_matcher = self._declared_gain_witness = None
+        if intent_path.exists():
+            try:
+                from piper_control.holding_damping import read_intent
+                identity = dict(namespace=self.namespace,can_port=self.config['can_port'])
+                self._damping_intent = read_intent(intent_path,identity)
+                self._pending_damping_recovery = self._damping_intent['requires_restore']
+            except Exception:
+                self._pending_damping_recovery = True
+        self.config_path = config_path
         self.kp = list(map(float, self.config["kp"] if kp is None else kp))
         self.kd = list(map(float, self.config["kd"] if kd is None else kd))
         if len(self.kp) != 6 or not all(math.isfinite(v) and 0 <= v <= 500 for v in self.kp):
@@ -97,6 +110,16 @@ class HardwareBackend:
                     # Establish the original target before any guardian command
                     # or configuration-service keepalive can publish a frame.
                     self.initial_target = target
+                    retained = state['extra']['driver']
+                    if (state['enabled'] and retained.get('mode') == 'mit'
+                            and 'mit_target_kp' in retained):
+                        # Validated with this same target/feedback snapshot,
+                        # before even the first guardian/configuration keepalive.
+                        self.kp = list(retained['mit_target_kp'])
+                        self.kd = list(retained['mit_target_kd'])
+                    elif state['enabled'] and state['extra'].get('declared_gain_recovery'):
+                        evidence=state['extra']['declared_gain_recovery']
+                        self.kp,self.kd=list(evidence['kp']),list(evidence['kd'])
                     self._take_over_guardian()
                     if launch_driver and state["enabled"]:
                         self.command(self.initial_target)
@@ -139,6 +162,8 @@ class HardwareBackend:
                 # All six motors are explicitly disabled, rather than merely
                 # missing enable-valid feedback. A previous MIT target is stale.
                 return (state, list(state["positions"])), None
+            if mode == "joint_stream":
+                return None, "explicit joint-stream handoff required; MIT startup cannot change its mode"
             firmware_mit = (status.ctrl_mode == 1 and status.mode_feedback == 6
                             and status.teach_status != 1)
             if mode == "mit":
@@ -147,6 +172,29 @@ class HardwareBackend:
                 held = control.get("mit_target")
                 if (isinstance(held, list) and len(held) == 6
                         and all(isinstance(v, (int, float)) and math.isfinite(v) for v in held)):
+                    if self._pending_damping_recovery and not ('mit_target_kp' in control and 'mit_target_kd' in control):
+                        evidence=(self._damping_intent or {}).get('gain_observation')
+                        if evidence is None or 'mit_target_kp' in control or 'mit_target_kd' in control:
+                            return None, 'pending damping recovery requires native retained gain telemetry'
+                        try:
+                            proof=self._recover_declared_gain_sample(state,evidence)
+                        except (ValueError,RuntimeError,KeyError,OSError) as exc:
+                            self._declared_gain_matcher=None
+                            return None, 'pending declared gain recovery rejected: '+str(exc)
+                        if proof is None:return None, 'waiting for a static declared gain recovery window'
+                        state['extra']['declared_gain_recovery']=proof
+                    if 'mit_target_kp' in control or 'mit_target_kd' in control:
+                        for key, upper in (('mit_target_kp', 500.), ('mit_target_kd', 100.)):
+                            gain = control.get(key)
+                            if (not isinstance(gain, list) or len(gain) != 6
+                                    or any(type(v) not in (int, float) or not math.isfinite(v)
+                                           or not 0 <= v <= upper for v in gain)):
+                                return None, 'waiting for valid retained MIT gains'
+                    if self._pending_damping_recovery:
+                        for requested,key in ((self.gravity_scale,'gravity_scale_applied'),
+                                              (self.friction_scale,'friction_scale_applied')):
+                            if requested is not None and control.get(key)!=requested:
+                                return None, 'pending damping recovery cannot change the native compensation profile'
                     return (state, list(held)), None
                 if control.get("position_hold_on_timeout"):
                     return None, "enabled persistent MIT hold has no valid target"
@@ -163,7 +211,7 @@ class HardwareBackend:
             from rclpy.signals import SignalHandlerOptions
             from sensor_msgs.msg import JointState
             from std_msgs.msg import String
-            from piper_x_interfaces.msg import ArmStatus, MitCommand, GripperCommand
+            from piper_x_interfaces.msg import ArmStatus, MitCommand, GripperCommand, JointCommand
             from piper_x_interfaces.srv import ConfigureArm, Enable, SetMode, CalibrateEffector
             from rcl_interfaces.srv import SetParametersAtomically, GetParameters
         except ImportError as exc:
@@ -174,6 +222,7 @@ class HardwareBackend:
         self._rclpy = rclpy
         self._MitCommand, self._Enable, self._SetMode = MitCommand, Enable, SetMode
         self._GripperCommand = GripperCommand
+        self._JointCommand = JointCommand
         self._gripper_feedback = None
         self._gripper_received = 0.
         self._gripper_target = None
@@ -189,6 +238,7 @@ class HardwareBackend:
         self._node.create_subscription(String, topic("control_state"), self._on_control, 1)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self._publisher = self._node.create_publisher(MitCommand, topic("command/mit"), qos)
+        self._joint_publisher = self._node.create_publisher(JointCommand, topic('command/joints'), 1)
         self._gripper_publisher = self._node.create_publisher(GripperCommand, topic('command/gripper'), qos)
         self._enable_client = self._node.create_client(Enable, topic("enable_srv"))
         self._mode_client = self._node.create_client(SetMode, topic("set_mode"))
@@ -243,6 +293,34 @@ class HardwareBackend:
                 start_new_session=True,
             )
         (log_dir / f"driver_{self.arm_id}.pid").write_text(str(self.driver_process.pid) + "\n")
+
+    def _recover_declared_gain_sample(self,state,evidence):
+        from .retained_gain_observation import NativeGainWitness,StaticGainMatcher
+        state['extra']['driver_age']=time.monotonic()-self._control_received
+        anchor=self._damping_intent['anchor'];d=state['extra']['driver']
+        if (d['mit_target']!=anchor['actuator'] or d['configuration']!=anchor['driver_configuration']
+                or [d[k] for k in ('gravity_scale_applied','friction_scale_applied','s_a_applied')]!=anchor['scales']):
+            raise RuntimeError('Saved hold target or native configuration changed')
+        self.require_exclusive_mit_publisher()
+        if self._declared_gain_witness is None:
+            self._declared_gain_witness=NativeGainWitness(evidence['native_identity'])
+        self._declared_gain_witness.check()
+        if self._declared_gain_matcher is None:
+            self._declared_gain_matcher=StaticGainMatcher(evidence['candidates'])
+        return self._declared_gain_matcher.feed(self._control_received,state)
+
+    def observe_declared_gain_window(self,candidates,witness):
+        """Explicit read-only preflight; ROS callbacks continue while it waits."""
+        from .retained_gain_observation import StaticGainMatcher
+        matcher=StaticGainMatcher(candidates);until=time.monotonic()+.6
+        while time.monotonic()<until:
+            witness.check();self.require_exclusive_mit_publisher()
+            with self._lock:
+                stamp,state=self._control_received,self.firmware_snapshot()
+            result=matcher.feed(stamp,state)
+            if result is not None:return result
+            time.sleep(.005)
+        raise RuntimeError('No fresh stationary native gain window before timeout')
 
     def _on_joints(self, msg):
         indexes = {name: index for index, name in enumerate(msg.name)}
@@ -446,6 +524,39 @@ class HardwareBackend:
         message.torque = effort
         self._publisher.publish(message)
         self._last_target = values
+
+    def firmware_snapshot(self):
+        with self._lock:
+            state = self.read()
+            state['enabled'] = bool(state['enabled'] and self._status is not None
+                and len(self._status.motor_enabled) == 6 and len(self._status.motor_enable_valid) == 6)
+            state['extra']['driver_age'] = time.monotonic() - self._control_received
+            state['extra']['driver_last_error'] = getattr(self._status, 'last_error', None)
+            return state
+
+    def require_exclusive_mit_publisher(self):
+        if any(self._node.count_publishers(f'{self.namespace}/{topic}') != 1
+               for topic in ('command/mit', 'command/joints', 'control_state')):
+            raise RuntimeError('Damping trial requires one discovered command/state producer')
+
+    def firmware_request_mode(self, mode):
+        if mode not in ('joint_stream', 'joint_stream_hold', 'mit'):
+            raise ValueError('Unsupported experimental firmware mode')
+        if mode == 'joint_stream' and any(self._node.count_publishers(f'{self.namespace}/{topic}') != 1
+                for topic in ('command/mit', 'command/joints', 'control_state')):
+            raise RuntimeError('Firmware entry requires one discovered publisher for each command and driver state topic')
+        if not self._mode_client.wait_for_service(timeout_sec=.1):
+            raise RuntimeError('Firmware mode service unavailable')
+        request = self._SetMode.Request()
+        request.mode = mode
+        return self._mode_client.call_async(request)
+
+    def firmware_send_joints(self, target, speed_percent):
+        if self._closed:
+            raise RuntimeError('Hardware backend is closed')
+        message = self._JointCommand()
+        message.position, message.speed_percent = list(target), speed_percent
+        self._joint_publisher.publish(message)
 
     @staticmethod
     def _call(client, request, timeout=5.0, keepalive=None):

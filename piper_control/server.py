@@ -9,9 +9,21 @@ from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
+from robot_application_toolkit.control_lease import control_scope
 
 Finite = Annotated[float, Field(allow_inf_nan=False)]
 Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class AcquireControl(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    owner: Annotated[str, Field(min_length=1, max_length=128)]
+    ttl_s: Annotated[float, Field(ge=0.5, le=30, allow_inf_nan=False)] = 3.0
+
+
+class RenewControl(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ttl_s: Annotated[float, Field(ge=0.5, le=30, allow_inf_nan=False)] = 3.0
 
 
 class Request(BaseModel):
@@ -33,6 +45,41 @@ class Joints(Request):
 
 class MoveJ(Joints):
     duration: Positive | None = None
+
+
+class FirmwareMode(Request):
+    mode: Literal['joint_stream', 'hold', 'mit']
+
+
+class FirmwareJoints(Joints):
+    positions: Annotated[list[Finite], Field(min_length=6, max_length=6)]
+    speed_percent: Annotated[int, Field(strict=True, ge=1, le=5)] = 1
+
+
+class HoldingDamping(Request):
+    target_kd: Annotated[list[Positive], Field(min_length=6, max_length=6)]
+    duration_s: Annotated[float, Field(ge=2, le=20, allow_inf_nan=False)] = 4.
+    native_identity: dict | None = None
+
+
+class RestoreDamping(Request):
+    duration_s: Annotated[float, Field(ge=2, le=20, allow_inf_nan=False)] = 4.
+    disabled_reset: StrictBool = False
+
+
+class HoldingStiffness(Request):
+    target_kp: Annotated[list[Positive], Field(min_length=6, max_length=6)]
+    duration_s: Annotated[float, Field(ge=2, le=20, allow_inf_nan=False)] = 4.
+    native_identity: dict
+
+
+class HoldingProbe(Request):
+    joint: Annotated[int, Field(strict=True,ge=1,le=6)]
+    direction: Annotated[int, Field(strict=True,ge=-1,le=1)]
+    baseline_s: Annotated[float, Field(ge=5,le=30,allow_inf_nan=False)] = 10.
+    pulse_s: Annotated[float, Field(ge=1,le=20,allow_inf_nan=False)] = 10.
+    recovery_s: Annotated[float, Field(ge=3,le=30,allow_inf_nan=False)] = 10.
+    native_identity: dict
 
 
 class MoveL(Request):
@@ -116,6 +163,23 @@ def create_app(controller, ros_bridge=None):
                   description="SI units; quaternion xyzw; pose in base_link; common sim/hardware contract.")
     app.state.controller = controller
 
+    @app.middleware("http")
+    async def control_identity(request, call_next):
+        with control_scope(request.headers.get("X-Control-Token")):
+            return await call_next(request)
+
+    @app.post("/api/control/acquire")
+    def acquire_control(req: AcquireControl):
+        return controller.acquire_control(**req.model_dump())
+
+    @app.post("/api/control/renew")
+    def renew_control(req: RenewControl):
+        return controller.renew_control(**req.model_dump())
+
+    @app.post("/api/control/release")
+    def release_control():
+        return controller.release_control()
+
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=422)
@@ -155,6 +219,34 @@ def create_app(controller, ros_bridge=None):
     @app.post("/api/stop")
     def stop():
         return controller.stop()
+
+    @app.post('/api/experimental/firmware-mode')
+    def firmware_mode(req: FirmwareMode):
+        return controller.firmware_mode(req.mode)
+
+    @app.post('/api/experimental/firmware-joints')
+    def firmware_joints(req: FirmwareJoints):
+        return controller.firmware_joints(**req.model_dump())
+
+    @app.post('/api/experimental/holding-damping')
+    def holding_damping(req: HoldingDamping):
+        return controller.holding_damping(**req.model_dump())
+
+    @app.post('/api/experimental/holding-probe')
+    def holding_probe(req: HoldingProbe):
+        return controller.holding_probe(**req.model_dump())
+
+    @app.post('/api/experimental/holding-damping/restore')
+    def restore_damping(req: RestoreDamping):
+        return controller.holding_damping(restore=True, **req.model_dump())
+
+    @app.post('/api/experimental/holding-stiffness')
+    def holding_stiffness(req: HoldingStiffness):
+        return controller.holding_stiffness(**req.model_dump())
+
+    @app.post('/api/experimental/holding-stiffness-reduction')
+    def holding_stiffness_reduction(req: HoldingStiffness):
+        return controller.holding_stiffness_reduction(**req.model_dump())
 
     @app.post("/api/movej")
     def movej(req: MoveJ):
@@ -263,7 +355,8 @@ def create_app(controller, ros_bridge=None):
                 try:
                     kind = data.pop("type")
                     schema, handler = handlers[kind]
-                    result = await run_in_threadpool(handler, **schema.model_validate(data).model_dump())
+                    with control_scope(ws.headers.get("X-Control-Token")):
+                        result = await run_in_threadpool(handler, **schema.model_validate(data).model_dump())
                     await ws.send_json(result)
                 except (ValueError, KeyError, TypeError, RuntimeError) as exc:
                     await ws.send_json({"accepted": False, "error": str(exc)})

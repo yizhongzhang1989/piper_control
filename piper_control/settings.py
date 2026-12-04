@@ -57,6 +57,11 @@ class RuntimeSettings:
 
     def _build(self):
         c, b = self.controller, self.backend
+        if getattr(b, 'velocity_guard_available', False):
+            self.fields['motion.motor_velocity_guard'] = dict(
+                label='实测电机速度停止门槛', group='运动与到位', min=.005, max=3.,
+                unit='rad/s', mode='idle', type='number', nullable=True, size=None,
+                read=lambda: b.motor_velocity_guard_limit, write=c._configure_velocity_guard)
         self._add('motion.joint_velocity', '关节速度上限', '运动与到位', c.planner, 'velocity', .001, float(max(c.model.velocity)), unit='rad/s')
         self.fields['motion.joint_velocity']['element_max']=c.model.velocity.tolist()
         for attr, label, lo, hi, unit in [
@@ -75,6 +80,7 @@ class RuntimeSettings:
             if hasattr(b, '_hold_kd'):
                 self._add('motor.kd', '静止阻尼 Kd', '电机增益', b, '_hold_kd', .0001, 100., unit='Nm/(rad/s)', mode='disabled')
                 self._add('motor.moving_kd', '运动阻尼 Kd', '电机增益', b, '_moving_kd', .0001, 100., unit='Nm/(rad/s)')
+                self._add('motor.settling_kd_increment', '收敛阶段附加阻尼', '电机增益', b, '_settling_kd_increment', 0., 1., unit='Nm/(rad/s)')
                 self._add('motor.gain_ramp_rate', '阻尼切换速率', '电机增益', b, '_gain_rate', .1, 5., unit='Kd/s')
             else:
                 self._add('motor.kd', '阻尼 Kd', '电机增益', raw, 'kd', .0001, 100., unit='Nm/(rad/s)', mode='disabled')
@@ -84,8 +90,18 @@ class RuntimeSettings:
                 ('gains','积分增益',0.,2.,'1/s'), ('limit','积分偏置上限',.00001,.03,'rad'),
                 ('rate','积分变化速率',.00001,.01,'rad/s'), ('deadband','积分死区',.0001,.01,'rad'),
                 ('max_velocity','积分速度门限',.00001,.5,'rad/s'),
+                ('unwind_gains','积分超调回退比例',0.,1.,''),
+                ('unwind_rate','积分超调回退速率',.0001,.1,'rad/s'),
+                ('unwind_lead_time','积分回退预测时间',0.,.1,'s'),
                 ('motor_lead_limit','电机先行估计上限',0.,.005,'rad'), ('motor_lead_time','电机先行衰减时间',.05,2.,'s')]:
                 self._add('integral.'+attr,label,'跟踪修正',integral,attr,lo,hi,unit=unit,nullable=attr=='max_velocity')
+        brake = getattr(b, 'settling_brake', None)
+        if brake is not None:
+            for attr, label, lo, hi, unit in [
+                ('gains', '收敛制动比例', 0., 1., 'Nm/(rad/s)'),
+                ('limits', '收敛制动力矩上限', .001, .1, 'Nm'),
+                ('rate', '制动力矩增长速率', .1, 2., 'Nm/s')]:
+                self._add('settling_brake.'+attr, label, '跟踪修正', brake, attr, lo, hi, unit=unit)
         ff = getattr(b, 'feedforward', None)
         if ff is not None:
             for attr,key,label,lo,hi,unit in [
@@ -102,6 +118,7 @@ class RuntimeSettings:
                 read=lambda:ff.phase.cutoff_hz if ff.phase else 0.,
                 write=lambda value:setattr(ff,'phase',MotorPhaseEstimator(value) if value else None))
             self._add('mapping.time_aligned','反馈时间对齐','编码器映射',b,'_aligned_mapping',boolean=True)
+            self._add('mapping.learning_enabled','学习反馈坐标偏移','编码器映射',b,'_mapping_learning_enabled',boolean=True)
             for attr,label,low,high in [('rate','映射更新速率',.001,.2),('cutoff_hz','映射滤波频率',1.,10.)]:
                 def write(value,a=attr):
                     setattr(b.mapper,a,value);b._mapping_options[a]=value
@@ -170,6 +187,10 @@ class RuntimeSettings:
         if not isinstance(changes, dict) or set(changes)-self.fields.keys():
             raise ValueError('Unknown parameter name')
         values = self.values()
+        key = 'motion.motor_velocity_guard'
+        if key in changes and changes[key] != values[key] and (
+                len(changes) != 1 or (values[key] is not None and changes[key] is not None)):
+            raise ValueError('Change the velocity guard alone; clear it before setting a new limit')
         for key,value in changes.items():
             f = self.fields[key]
             if value is None and f['nullable']:
@@ -193,6 +214,10 @@ class RuntimeSettings:
             raise ValueError('Motor phase filter must be 0 (off) or within 1..30 Hz')
         if 'motor.moving_kd' in values and max(abs(h-m) for h,m in zip(values['motor.kd'],values['motor.moving_kd'])) > 2*values['motor.gain_ramp_rate']:
             raise ValueError('Motion damping must reach hold damping within two seconds')
+        if 'motor.settling_kd_increment' in values and any(
+                h+s > 100 or s > 2*values['motor.gain_ramp_rate']
+                for h, s in zip(values['motor.kd'], values['motor.settling_kd_increment'])):
+            raise ValueError('Settling damping must stay within 100 and return to hold within two seconds')
         integral = getattr(self.backend,'integral',getattr(self.backend,'_integral',None))
         if integral is not None and max(map(abs, integral.bias)) > values['integral.limit']:
             raise ValueError('Integral limit is below the retained hold bias; the hold target cannot be clipped')

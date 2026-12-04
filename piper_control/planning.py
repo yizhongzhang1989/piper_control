@@ -179,8 +179,13 @@ class Planner:
         duration = max(.5, 1.875*distance/speed, 1.875*angular_slope/angular_speed) if auto else float(duration)
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("duration must be positive")
-        count = max(21, int(distance/.001)+1, int(angle/.01)+1, int(duration/.02)+1)
-        if count > 20000:
+        # The path is sampled in normalized time and reconstructed by a C2
+        # spline. Slowing the identical geometry must only scale timestamps and
+        # derivatives, not create thousands of redundant IK solves. Keep a
+        # geometry-based density and a minimum grid sufficient for near-stop
+        # derivatives; the servo evaluates this spline at its own control rate.
+        count = max(101, int(distance/.001)+1, int(angle/.01)+1)
+        if count > 20000 or duration >= 400:
             raise ValueError("path too long; split into shorter paths")
         times = np.linspace(0, duration, count)
         qs, seed = [], np.asarray(start)

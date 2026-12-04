@@ -39,11 +39,13 @@ def startup(tmp_path, monkeypatch):
     actual = [0., .5, -.5, .2, .2, 0.]
     nominal = [0., .5, -.5, .209, .2, 0.]
     commands, service_calls, guardian_calls, instances = [], [], [], []
+    gain_publications, guardian_gains = [], []
 
     class Backend(hardware.HardwareBackend):
         problem = None
         repair_at = 1000.15
         disabled = False
+        native_gains = {}
 
         def _connect_ros(self):
             instances.append(self)
@@ -60,24 +62,30 @@ def startup(tmp_path, monkeypatch):
             self._on_joints(SimpleNamespace(name=[f"joint{i}" for i in range(1, 7)], position=actual,
                                             velocity=[0.] * 6, effort=[0.] * 6))
             self._on_status(SimpleNamespace(
-                ctrl_mode=1, mode_feedback=6, teach_status=2, feedback_age=[.001] * 11,
+                ctrl_mode=1, mode_feedback=1 if problem == "joint_stream" else 6,
+                teach_status=2, feedback_age=[.001] * 11,
                 err_code=0, arm_status=0, last_error="", motor_enabled=[not self.disabled] * 6,
                 motor_enable_valid=[problem != "unknown_enable"] * 6))
             payload = dict(self.control)
+            payload.update(self.native_gains)
             if problem == "missing_target":
                 payload["mit_target"] = None
             if problem == "mode_disagreement":
                 payload["mode"] = "point"
+            if problem == "joint_stream":
+                payload["mode"] = "joint_stream"
             self._on_control(SimpleNamespace(data=json.dumps(payload)))
             if problem == "stale_control":
                 self._control_received -= .21
 
         def command(self, q, dq=None):
             commands.append((clock.now, list(q)))
+            gain_publications.append((list(self.kp), list(self.kd)))
             self._last_target = list(q)
 
         def _take_over_guardian(self):
             guardian_calls.append((clock.now, self.initial_target))
+            guardian_gains.append((list(self.kp), list(self.kd)))
 
         def _call(self, client, request, timeout=5., keepalive=None):
             service_calls.append((clock.now, request.friction_scale))
@@ -90,10 +98,11 @@ def startup(tmp_path, monkeypatch):
 
     return SimpleNamespace(Backend=Backend, workspace=tmp_path, clock=clock, actual=actual,
                            nominal=nominal, commands=commands, services=service_calls,
-                           guardians=guardian_calls, instances=instances)
+                           guardians=guardian_calls, instances=instances,
+                           gains=gain_publications, guardian_gains=guardian_gains)
 
 
-@pytest.mark.parametrize("problem", ["unknown_enable", "stale_control", "missing_target", "mode_disagreement"])
+@pytest.mark.parametrize("problem", ["unknown_enable", "stale_control", "missing_target", "mode_disagreement", "joint_stream"])
 @pytest.mark.parametrize("launch_driver", [False, True])
 def test_initialization_waits_before_first_command_and_configuration(startup, problem, launch_driver):
     startup.Backend.problem = problem
@@ -109,7 +118,7 @@ def test_initialization_waits_before_first_command_and_configuration(startup, pr
         backend.close()
 
 
-@pytest.mark.parametrize("problem", ["unknown_enable", "stale_control", "missing_target", "mode_disagreement"])
+@pytest.mark.parametrize("problem", ["unknown_enable", "stale_control", "missing_target", "mode_disagreement", "joint_stream"])
 def test_uncertain_handoff_times_out_without_publishing_or_configuring(startup, problem):
     startup.Backend.problem = problem
     startup.Backend.repair_at = float("inf")
@@ -132,3 +141,58 @@ def test_confirmed_disabled_robot_starts_at_measured_position_without_keepalive(
         assert startup.services
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize('launch_driver', [False, True])
+def test_restart_retains_logical_gains_before_every_first_publication(startup, launch_driver):
+    held_kp, held_kd = [51., 120., 120., 24., 3., 2.5], [4., 8., 10., .53, .42, .16]
+    startup.Backend.native_gains = dict(mit_target_kp=held_kp, mit_target_kd=held_kd,
+                                        applied_kp=[100.]*6, applied_kd=[20.]*6)
+    backend = startup.Backend(startup.workspace, timeout=.3, launch_driver=launch_driver,
+                              kp=[30.]*6, kd=[2.]*6, friction_scale=0.)
+    try:
+        assert startup.gains and startup.guardian_gains
+        assert all(g == (held_kp, held_kd) for g in startup.gains + startup.guardian_gains)
+        assert backend.kp == held_kp and backend.kd == held_kd
+        assert all(q == startup.nominal for _, q in startup.commands)
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize('bad', [None, [], [1.]*5, [True]*6, [float('nan')]*6,
+                                  [float('inf')]*6, [-1.]*6, [501.]*6])
+@pytest.mark.parametrize('key', ['mit_target_kp', 'mit_target_kd'])
+def test_corrupt_retained_gain_snapshot_never_reaches_a_publisher(startup, bad, key):
+    startup.Backend.native_gains = dict(mit_target_kp=[30.]*6, mit_target_kd=[2.]*6)
+    startup.Backend.native_gains[key] = bad
+    with pytest.raises(TimeoutError, match='valid retained MIT gains'):
+        startup.Backend(startup.workspace, timeout=.3, launch_driver=True, friction_scale=0.)
+    assert not startup.commands and not startup.services and not startup.guardians
+
+
+def test_partial_gain_telemetry_is_not_treated_as_legacy_driver(startup):
+    startup.Backend.native_gains = dict(mit_target_kd=[2.]*6)
+    with pytest.raises(TimeoutError, match='valid retained MIT gains'):
+        startup.Backend(startup.workspace, timeout=.3, launch_driver=True)
+    assert not startup.commands and not startup.guardians
+
+
+def test_disabled_start_does_not_restore_stale_retained_gains(startup):
+    startup.Backend.disabled = True
+    startup.Backend.native_gains = dict(mit_target_kp=[99.]*6, mit_target_kd=[9.]*6)
+    backend = startup.Backend(startup.workspace, timeout=.3, launch_driver=True,
+                              kp=[30.]*6, kd=[2.]*6)
+    try:
+        assert backend.kp == [30.]*6 and backend.kd == [2.]*6
+        assert not startup.commands
+    finally:
+        backend.close()
+
+
+def test_pending_damping_intent_disallows_legacy_gain_guess_before_first_send(startup,monkeypatch,tmp_path):
+    monkeypatch.setenv('XDG_STATE_HOME',str(tmp_path/'state'))
+    folder=tmp_path/'state/piper_control';folder.mkdir(parents=True)
+    (folder/'tracking_fake_initialization_holding_damping.json').write_text(json.dumps({'requires_restore':True}))
+    with pytest.raises(TimeoutError,match='pending damping recovery requires'):
+        startup.Backend(startup.workspace,timeout=.3,launch_driver=True,friction_scale=0.)
+    assert not startup.commands and not startup.guardians and not startup.services

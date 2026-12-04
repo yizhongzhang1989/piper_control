@@ -6,7 +6,8 @@ from .motor_feedback import _six
 
 class PositionIntegral:
     def __init__(self, gains=(0.,)*6, limit=.02, rate=.005, deadband=.001, bias=(0.,)*6,
-                 max_velocity=None, motor_lead_limit=0., motor_lead_time=.5):
+                 max_velocity=None, motor_lead_limit=0., motor_lead_time=.5,
+                 unwind_gains=(0.,)*6, unwind_rate=.05, unwind_lead_time=0.):
         self.gains, self.bias = _six(gains), _six(bias)
         self.limit, self.rate, self.deadband = map(float, (limit, rate, deadband))
         self.max_velocity = None if max_velocity is None else float(max_velocity)
@@ -14,6 +15,10 @@ class PositionIntegral:
         self.motor_lead_limit = float(motor_lead_limit)
         self.motor_lead_time = float(motor_lead_time)
         self.motor_lead = (0.,)*6
+        self.unwind_gains = _six(unwind_gains)
+        self.unwind_rate = float(unwind_rate)
+        self.unwind_lead_time = float(unwind_lead_time)
+        self.unwinding = (False,)*6
         self._anchors = [None]*6
         if (any(not 0 <= k <= 2 for k in self.gains)
                 or not 0 < self.limit <= .03 or not 0 < self.rate <= .01
@@ -21,14 +26,22 @@ class PositionIntegral:
                 or max(map(abs, self.bias)) > self.limit
                 or (self.max_velocity is not None and not 0 < self.max_velocity <= .5)
                 or not 0 <= self.motor_lead_limit <= .005
-                or not .05 <= self.motor_lead_time <= 2.):
+                or not .05 <= self.motor_lead_time <= 2.
+                or any(not 0 <= k <= 1 for k in self.unwind_gains)
+                or not .0001 <= self.unwind_rate <= .1
+                or not 0 <= self.unwind_lead_time <= .1):
             raise ValueError('Invalid bounded position integral configuration')
 
-    def advance(self, desired, measured, dt, velocity=None, motor=None):
+    def advance(self, desired, measured, dt, velocity=None, motor=None, motor_velocity=None):
         desired, measured = _six(desired), _six(measured)
         if not math.isfinite(dt) or dt <= 0:
             raise ValueError('Integral timestep must be positive and finite')
         dt = min(dt, .02)
+        unwind_enabled = any(k > 0 and g > 0 for k, g in zip(self.unwind_gains, self.gains))
+        if unwind_enabled:
+            if velocity is None or motor_velocity is None:
+                raise ValueError('Integral unwinding requires reference and measured motor velocity')
+            velocity, motor_velocity = _six(velocity), _six(motor_velocity)
         if self.motor_lead_limit:
             if motor is None:
                 raise ValueError('Motor lead requires motor position feedback')
@@ -40,6 +53,7 @@ class PositionIntegral:
             if self.velocity_gated:
                 self._anchors = [None]*6
                 self.motor_lead = (0.,)*6
+                self.unwinding = (False,)*6
                 return
         if self.motor_lead_limit:
             lead = []
@@ -64,8 +78,37 @@ class PositionIntegral:
         # the correction and its rate are bounded, including after an outage.
         residual = [math.copysign(max(0., abs(e)-self.deadband), e) for e in error]
         step = self.rate*dt
-        self.bias = tuple(max(-self.limit, min(self.limit, b+max(-step, min(step, k*e*dt))))
-                          for b, k, e in zip(self.bias, self.gains, residual))
+        updated, unwinding = [], []
+        for j, (b, k, e) in enumerate(zip(self.bias, self.gains, residual)):
+            change = max(-step, min(step, k*e*dt))
+            active = False
+            if unwind_enabled and k > 0 and self.unwind_gains[j] > 0 and b != 0:
+                # Only release existing bias when measured motion outruns the
+                # reference in the bias direction near/past the target.
+                # The additional release cannot create opposite bias or
+                # unfreeze an axis whose integral gain is zero.
+                sign = math.copysign(1., b)
+                excess = max(0., sign*(motor_velocity[j]-velocity[j]))
+                # Optional short look-ahead releases bias during breakaway
+                # before the output crosses the target. It predicts only this
+                # release condition, never a public position or goal result.
+                crossing = sign*e < self.unwind_lead_time*excess
+                if crossing and sign*motor_velocity[j] > 0 and excess > 0:
+                    release = min(abs(b), self.unwind_rate*dt,
+                                  self.unwind_gains[j]*excess*dt)
+                    if release > abs(change):
+                        change = -sign*release
+                        active = True
+            updated.append(max(-self.limit, min(self.limit, b+change)))
+            unwinding.append(active)
+        self.bias, self.unwinding = tuple(updated), tuple(unwinding)
+
+    def reset(self):
+        """Explicit coordinate handoff invalidates old bias and motor lead history."""
+        self.bias = self.motor_lead = (0.,)*6
+        self._anchors = [None]*6
+        self.velocity_gated = False
+        self.unwinding = (False,)*6
 
     def apply(self, positions):
         return tuple(q+b for q, b in zip(_six(positions), self.bias))

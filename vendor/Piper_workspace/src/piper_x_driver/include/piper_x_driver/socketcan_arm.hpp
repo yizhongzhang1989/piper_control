@@ -3,9 +3,12 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -13,8 +16,34 @@
 #include <vector>
 
 #include "piper_x_driver/can_protocol.hpp"
+#include "piper_x_driver/can_tx_confirmation.hpp"
+#include "piper_x_driver/mit_handoff.hpp"
 
 namespace piper_x_driver {
+
+namespace detail {
+// Nonblocking datagram transport. Strict calls report partial acceptance too;
+// socket acceptance is not a firmware acknowledgement or a wire-order proof.
+using QueuedFrames = std::function<void(const RawCanFrame *, size_t)>;
+bool send_can_batch(int socket, const RawCanFrame * frames, size_t count, bool require_all,
+                   const QueuedFrames & queued = {});
+bool interface_supports_tx_echo(const std::string & channel);
+}
+
+struct TxConfirmationStatus {
+  bool supported{false};
+  bool failed{false};
+  size_t pending{0};
+  uint64_t confirmed{0};
+};
+
+struct MitStagingStatus {
+  uint64_t steps{0};
+  double elapsed_s{0.0};
+  double matching_s{0.0};
+  bool ready{false};
+  std::optional<MitTarget> computed_output;
+};
 
 class ArmBackend {
 public:
@@ -24,6 +53,8 @@ public:
   virtual bool is_real_hardware() const { return true; }
   virtual bool is_powered() const = 0;
   virtual uint64_t can_rx_updates() const = 0;
+  virtual uint64_t can_tx_frames() const { return 0; }
+  virtual TxConfirmationStatus tx_confirmation_status() const { return {}; }
 
   virtual Feedback snapshot() = 0;
   virtual void calibrate_effector() = 0;
@@ -32,6 +63,7 @@ public:
   virtual void leave_drag() = 0;
   virtual void enter_drag() = 0;
   virtual void joints(const Vec6 & position, uint8_t speed_percent) = 0;
+  virtual void enter_joint_hold(const Vec6 & position, uint8_t speed_percent) = 0;
   virtual void cartesian(const Vec6 & pose, uint8_t speed_percent, const std::string & move_mode) = 0;
   virtual void mit(const MitTarget & command) = 0;
   virtual void retain_mit() = 0;
@@ -41,7 +73,9 @@ public:
 
 class SocketCanArm final : public ArmBackend {
 public:
-  explicit SocketCanArm(const std::string & channel);
+  enum class Access { Control, Observe, Prepared };
+  enum class Adoption { None, Prepared, Holding, Committed, Failed };
+  explicit SocketCanArm(const std::string & channel, Access access = Access::Control);
   ~SocketCanArm() override;
 
   SocketCanArm(const SocketCanArm &) = delete;
@@ -53,6 +87,21 @@ public:
   uint64_t can_rx_updates() const override {
     return can_rx_updates_.load(std::memory_order_relaxed);
   }
+  uint64_t can_tx_frames() const override { return tx_frames_.load(std::memory_order_relaxed); }
+  bool read_only() const noexcept { return access_ == Access::Observe; }
+  Adoption adoption() const noexcept { return adoption_.load(); }
+  detail::MitHoldObservation observed_mit() const;
+  MitStagingStatus staging_status();
+  // Explicit static takeover only. Caller owns exclusive supervision and must
+  // stop this writer before resuming the old one on rollback. No mode or power
+  // messages are sent. Ordinary control remains blocked until commit.
+  void adopt_static_mit(const MitTarget & computed_output, int stopped_writer_pidfd);
+  void commit_mit_adoption();
+  // Explicitly authorize completion when the supervised old writer exits.
+  // Neither method signals a process or changes actuator targets/modes.
+  void arm_mit_commit_on_exit();
+  bool complete_armed_mit_commit();
+  TxConfirmationStatus tx_confirmation_status() const override;
 
   Feedback snapshot() override;
   void calibrate_effector() override;
@@ -61,6 +110,7 @@ public:
   void leave_drag() override;
   void enter_drag() override;
   void joints(const Vec6 & position, uint8_t speed_percent) override;
+  void enter_joint_hold(const Vec6 & position, uint8_t speed_percent) override;
   void cartesian(const Vec6 & pose, uint8_t speed_percent, const std::string & move_mode) override;
   void mit(const MitTarget & command) override;
   void retain_mit() override;
@@ -68,12 +118,20 @@ public:
   void close() override;
 
 private:
+  // Defined only in the isolated native test executable; no runtime override
+  // can manufacture hardware ECHO capability in an installed driver.
+  friend struct SocketCanArmTestPeer;
+  void require_control() const;
+  void send_adopted_hold(const std::array<RawCanFrame, 6> & frames);
+  void stage_mit(const MitTarget & output);
+  MitStagingStatus staging_status_locked();
   void open_and_configure_socket();
   void rx_loop();
   void grip_interp_loop();
   void parse_frame(uint32_t can_id, uint8_t dlc, const uint8_t * data, double rx_stamp);
   void send_frame(const RawCanFrame & frame);
-  void send_frames_batch(const RawCanFrame * frames, size_t count);
+  void send_frames_batch(const RawCanFrame * frames, size_t count, bool require_all = false);
+  void wait_for_tx_confirmation(std::chrono::steady_clock::time_point deadline);
   void write_power_once(bool enabled);
   void disable_gripper();
   void set_motion_mode_code(const std::string & motion_mode);
@@ -81,6 +139,17 @@ private:
   void disconnect_internal() noexcept;
 
   std::string channel_;
+  const Access access_;
+  std::atomic<Adoption> adoption_{Adoption::None};
+  std::unique_ptr<detail::StoppedWriter> old_writer_;
+  bool mit_commit_armed_{false};  // tx_mu_
+  detail::MitHoldHistory mit_history_;  // rx_mu_
+  std::optional<detail::CanTxConfirmation> adoption_confirmation_;  // rx_mu_
+  double adoption_started_wall_{-1.0};  // rx_mu_
+  std::optional<MitTarget> staged_output_;  // tx_mu_
+  uint64_t staged_steps_{0};
+  double staged_start_{-1.0}, staged_last_{-1.0}, staged_match_{-1.0};
+  std::atomic<uint64_t> tx_frames_{0};
   int sock_{-1};
   std::atomic<bool> stop_rx_{false};
   std::thread rx_thread_;
@@ -88,6 +157,8 @@ private:
   mutable std::mutex rx_mu_;
   std::condition_variable rx_cv_;
   uint64_t rx_frame_counter_{0};
+  bool tx_confirmation_supported_{false};
+  detail::CanTxConfirmation tx_confirmation_;
 
   // Cached parsed feedback segments and kernel SO_TIMESTAMPNS wall-clock timestamps
   bool has_joint_pair_[3]{false, false, false};
