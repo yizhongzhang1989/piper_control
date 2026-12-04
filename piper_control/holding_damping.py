@@ -27,7 +27,7 @@ def near(a, b, tolerance=1e-8):
 def read_intent(path, identity):
     """Validate durable recovery metadata before trusting even a completed flag."""
     record = json.loads(path.read_text())
-    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4)
+    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5)
             or record['identity'] != identity or type(record['requires_restore']) is not bool):
         raise ValueError('Damping intent schema or identity does not match this backend')
     uuid.UUID(record['id'])
@@ -41,11 +41,14 @@ def read_intent(path, identity):
             or not isinstance(anchor['frames'],dict) or len(anchor['scales']) != 3
             or any(type(v) not in (int,float) or not math.isfinite(v) for v in anchor['scales'])):
         raise ValueError('Invalid damping hold anchor')
-    if record['schema_version'] in (2,3,4):
+    if record['schema_version'] in (2,3,4,5):
         evidence=record['gain_observation']
         if evidence['kind']!='declared_native_output':raise ValueError('Unknown gain observation kind')
         validate_native_identity(evidence['native_identity'])
-        if record['schema_version'] in (3,4):
+        if record['schema_version'] == 5:
+            from .damping_derating import validate_derating_intent
+            expected=validate_derating_intent(record)
+        elif record['schema_version'] in (3,4):
             if record['motor_velocity_limit'] != .02 or evidence['target_kd'] != list(kd):
                 raise ValueError('Stiffness intent requires fixed damping and 0.02 rad/s monitoring')
             candidates=(stiffness_reduction_candidates if record['schema_version']==4 else stiffness_candidates)
@@ -127,6 +130,18 @@ class HoldingDamping:
     def monitored_recovery(self):
         return self.varying_stiffness or bool(self.record and self.record.get('acceptance_requested'))
 
+    @property
+    def derating(self):
+        return False
+
+    @property
+    def monitor_limit(self):
+        return .02
+
+    @property
+    def observation_velocity_limit(self):
+        return .02
+
     def require_clear(self):
         if self.locked:
             raise RuntimeError('Holding damping experiment requires explicit restore before ordinary control')
@@ -134,7 +149,7 @@ class HoldingDamping:
     def snapshot(self):
         return dict(available=True, active=self.active, requires_restore=self.locked,
                     accepting=self.accepting, acceptance=copy.deepcopy(self.acceptance),
-                    kind='stiffness' if self.varying_stiffness else 'damping',
+                    kind='damping_derating' if self.derating else 'stiffness' if self.varying_stiffness else 'damping',
                     original_kp=None if self.record is None else self.record['kp'],
                     requested_kp=list(self.b.raw.kp), confirmed_kp=getattr(self,'confirmed_kp',None),
                     target_kp=getattr(self,'target_kp',None),
@@ -156,6 +171,10 @@ class HoldingDamping:
         if self.witness is None:
             self.witness=NativeGainWitness(self.gain_observation['native_identity'])
         self.witness.check()
+
+    def _identify_gains(self,value):
+        return identify_retained_gains(value['state']['extra']['driver'],value['state']['positions'],
+                                       self.gain_observation['candidates'])
 
     def _persist(self, record):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,15 +204,16 @@ class HoldingDamping:
             raise RuntimeError('Native retained logical gain feedback is required')
         if self.gain_observation is not None:
             self._check_witness()
-            value['gain_observation']=identify_retained_gains(d,s['positions'],self.gain_observation['candidates'])
+            value['gain_observation']=self._identify_gains(value)
         elif 'mit_target_kp' not in d or 'mit_target_kd' not in d:
             raise RuntimeError('Native retained logical gain feedback is required')
         if (any(_six(d['mit_target_velocity'])) or any(_six(d['mit_target_torque']))
                 or any(_six(d['friction_torque'])) or any(_six(d['output_torque']))
                 or d['friction_scale_applied'] != 0):
             raise RuntimeError('Trial requires a zero-velocity hold without residual/friction torque')
-        if max(map(abs,_six(value['motor_velocity']))) > .02 or max(map(abs,_six(s['velocities']))) > .02:
-            raise RuntimeError('Damping trial stopped: velocity exceeds 0.02 rad/s')
+        limit=self.observation_velocity_limit
+        if max(map(abs,_six(value['motor_velocity']))) > limit or max(map(abs,_six(s['velocities']))) > limit:
+            raise RuntimeError(f'Damping trial stopped: velocity exceeds {limit:g} rad/s')
         _six(s['efforts']); _six(s['positions']); _six(value['motor_positions'])
         gains = self._gains(value)
         owned_kp = near(gains['kp'],self.b.raw.kp)
@@ -390,7 +410,7 @@ class HoldingDamping:
                 or max(map(abs,value['motor_velocity'])) > .005):
             raise RuntimeError('Acceptance requires the confirmed unchanged stationary trial hold')
         monitor = self.b.velocity_guard_status()
-        if monitor['armed'] and (not self.varying_stiffness or monitor['limit_rad_s'] != .02
+        if monitor['armed'] and (not (self.varying_stiffness or self.derating) or monitor['limit_rad_s'] != self.monitor_limit
                                  or monitor['event'] is not None):
             raise RuntimeError('Unrelated or faulted velocity monitor cannot be accepted')
         request = dict(experiment_id=experiment_id,**selected,native_identity=copy.deepcopy(native_identity),
@@ -409,7 +429,10 @@ class HoldingDamping:
         self.active = self.accepting = True
         self.status,self.error = 'verifying_acceptance',None
         try:
-            if not monitor['armed']:self.b.configure_velocity_guard(.02)
+            if monitor['armed'] and monitor['limit_rad_s'] != .02:
+                self.b.configure_velocity_guard(None)
+            if not monitor['armed'] or monitor['limit_rad_s'] != .02:
+                self.b.configure_velocity_guard(.02)
             self.acceptance_generation = self.b.velocity_guard_status()['generation']
         except Exception as exc:
             self.stop(str(exc))
@@ -502,6 +525,9 @@ class HoldingDamping:
                     raise RuntimeError('Stiffness trial crosses a native saturation or quantization boundary')
                 return _core.encode_mit_command(positions,[0.]*6,applied_kp,applied_kd,[0.]*6,offsets)
             previous,candidate,original=[encode_stiffness(k) for k in (self.b.raw.kp,proposed_kp,self.record['kp'])]
+        self._output_change_guard(value,previous,candidate,original)
+
+    def _output_change_guard(self,value,previous,candidate,original):
         # Live measured velocity plus sensitivity envelope, all at the SAME feedback.
         changes, totals = [], []
         for velocity in (value['motor_velocity'],[.02]*6,[-.02]*6):
@@ -531,7 +557,7 @@ class HoldingDamping:
             try:
                 if self.monitored_recovery:
                     guard=self.b.velocity_guard_status()
-                    if not guard['armed'] or guard['limit_rad_s']!=.02 or guard['event'] is not None:
+                    if not guard['armed'] or guard['limit_rad_s']!=self.monitor_limit or guard['event'] is not None:
                         raise RuntimeError('Stiffness trial velocity monitor stopped or lost')
                     if not guard['ready']:return
                 value = self._observe()

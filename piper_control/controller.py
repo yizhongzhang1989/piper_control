@@ -77,8 +77,8 @@ class RobotController:
             from .holding_probe import HoldingProbe
             self._holding_probe = HoldingProbe(self)
         if callable(getattr(backend, 'holding_damping_path', None)):
-            from .holding_damping import HoldingDamping
-            self._holding_damping = HoldingDamping(self)
+            from .damping_derating import RecoverableHoldingDamping
+            self._holding_damping = RecoverableHoldingDamping(self)
         self._damping_recovery_unavailable = bool(self._holding_damping is None and
                                                  getattr(backend,'_pending_damping_recovery',False))
 
@@ -397,6 +397,21 @@ class RobotController:
                           ('idle' if self.backend.read()['enabled'] else 'disabled'))
             return result
 
+    def derate_holding_damping(self, target_kd, native_identity, effort_limits, duration_s=30., resume_id=None):
+        """Explicit frozen-hold recovery; an existing reference is pinned unchanged."""
+        with self._lock:
+            self.control_lease.require()
+            if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                raise RuntimeError('Derating requires an exclusive lease with 1.5 seconds remaining')
+            self._require_idle('starting damping derating',allow_damping=True)
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no damping derating recovery')
+            if resume_id is None:self._require_velocity_guard_disabled()
+            self._tracking(False)
+            result=self._holding_damping.start_derating(target_kd,duration_s,native_identity,effort_limits,resume_id)
+            self._mode,self._error='gain_hold',None
+            return result
+
     def holding_stiffness(self, target_kp, duration_s=4., native_identity=None):
         with self._lock:
             if self._holding_damping is None:
@@ -536,6 +551,7 @@ class RobotController:
             data['capabilities'].append('experimental_holding_stiffness')
             data['capabilities'].append('experimental_holding_stiffness_reduction')
             data['capabilities'].append('experimental_holding_gains_accept')
+            data['capabilities'].append('experimental_damping_derating')
         if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):
             data['capabilities'].append('experimental_holding_probe')
         if callable(getattr(self.backend, 'rebase_hold_reference', None)):

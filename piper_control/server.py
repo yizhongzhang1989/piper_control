@@ -67,6 +67,14 @@ class RestoreDamping(Request):
     disabled_reset: StrictBool = False
 
 
+class DerateDamping(Request):
+    target_kd: Annotated[list[Positive], Field(min_length=6, max_length=6)]
+    native_identity: dict
+    effort_limits: Annotated[list[Positive], Field(min_length=6, max_length=6)]
+    duration_s: Annotated[float, Field(ge=2, le=30, allow_inf_nan=False)] = 30.
+    resume_id: str | None = None
+
+
 class HoldingStiffness(Request):
     target_kp: Annotated[list[Positive], Field(min_length=6, max_length=6)]
     duration_s: Annotated[float, Field(ge=2, le=20, allow_inf_nan=False)] = 4.
@@ -255,6 +263,10 @@ def create_app(controller, ros_bridge=None):
     @app.post('/api/experimental/holding-probe')
     def holding_probe(req: HoldingProbe):
         return controller.holding_probe(**req.model_dump())
+
+    @app.post('/api/experimental/holding-damping/derate')
+    def derate_damping(req: DerateDamping):
+        return controller.derate_holding_damping(**req.model_dump())
 
     @app.post('/api/experimental/holding-damping/restore')
     def restore_damping(req: RestoreDamping):
