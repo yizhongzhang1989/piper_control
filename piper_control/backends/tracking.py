@@ -145,6 +145,7 @@ class TrackingBackend:
         self._holding = False
         self._tracking_active = True
         self._settling_damping_active = True
+        self._settling_integral_active = False
         from .firmware_joint import FirmwareJointTransport
         self._firmware_transport = FirmwareJointTransport(raw)
         self._firmware_phase = 'mit'
@@ -375,12 +376,17 @@ class TrackingBackend:
             self._tracking_active = bool(active)
             self._settling_damping_active = bool(active)
             if not active:
+                self._settling_integral_active = False
                 self._last_velocity = (0.,)*6
                 self.settling_brake.reset()
 
     def set_settling_damping_active(self, active):
         with self._command_lock:
             self._settling_damping_active = bool(active)
+
+    def set_settling_integral_active(self, active):
+        with self._command_lock:
+            self._settling_integral_active = bool(active)
 
     def settling_damping_returned(self):
         if not any(self._settling_kd_increment):
@@ -612,12 +618,17 @@ class TrackingBackend:
         self._ramp_damping(wanted, self._dt)
         if self._reconstruction:
             state['positions'] = list(sample.joints)
-        if (self._tracking_active and time.monotonic() >= self._freeze_until and state.get('command_ready', False)
-                and state.get('connected', True) and state['enabled']):
-            self.integral.advance(q, sample.joints, self._dt, dq, sample.motor, sample.velocity)
+        bias_before = self.integral.bias
+        release_only = (self.integral.settling_unwind and self._settling_integral_active
+                        and not self._tracking_active and time.monotonic() >= self._freeze_until
+                        and state.get('command_ready', False) and state.get('connected', True) and state['enabled'])
+        if active or release_only:
+            self.integral.advance(q, sample.joints, self._dt, dq, sample.motor, sample.velocity,
+                                  integrate=active)
         target = (self._hold_reference.apply(q, self.mapper.offset, self.integral.bias)
                   if self._hold_reference else self.integral.apply(self.mapper.to_motor(q)))
-        if self._hold_reference_revision and not self._tracking_active and q == tuple(self._nominal):
+        if (self._hold_reference_revision and not self._tracking_active and q == tuple(self._nominal)
+                and self.integral.bias == bias_before):
             # Also preserve exact actuator floats after explicit clear. Repeated
             # inverse/forward arithmetic must not cross a native encoding boundary.
             target = tuple(self._actuator)
@@ -685,7 +696,12 @@ class TrackingBackend:
                                                   unwind_gains=self.integral.unwind_gains,
                                                   unwind_rate=self.integral.unwind_rate,
                                                   unwind_lead_time=self.integral.unwind_lead_time,
-                                                  unwinding=tuple(self._tracking_active and value
+                                                  settling_unwind=self.integral.settling_unwind,
+                                                  settling_unwind_active=(self.integral.settling_unwind
+                                                                         and self._settling_integral_active
+                                                                         and not self._tracking_active),
+                                                  unwinding=tuple((self._tracking_active or (self.integral.settling_unwind
+                                                                                            and self._settling_integral_active)) and value
                                                                   for value in self.integral.unwinding),
                                                   velocity_gated=self._tracking_active and self.integral.velocity_gated)
         return state

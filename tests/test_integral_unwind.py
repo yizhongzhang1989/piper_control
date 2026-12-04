@@ -109,14 +109,20 @@ def test_runtime_option_is_idle_only_atomic_and_does_not_change_hold(tmp_path):
         before=c.state();settings=c.settings()
         assert settings['values']['integral.unwind_gains']==[0.]*6
         assert settings['values']['integral.unwind_lead_time']==0.
+        assert settings['values']['integral.settling_unwind'] is False
         changed=c.configure_settings({'integral.unwind_gains':[0.,0.,0.,0.,1.,1.],
                                       'integral.unwind_rate':.05,
-                                      'integral.unwind_lead_time':.05},revision=0)
+                                      'integral.unwind_lead_time':.05,
+                                      'integral.settling_unwind':True},revision=0)
         assert changed['revision']==1 and b._integral.bias==(.015,)*6
+        assert b._integral.settling_unwind is True
         assert c.state()['target_positions']==before['target_positions']
         assert c.state()['positions']==before['positions']
         with pytest.raises(ValueError):
             c.configure_settings({'integral.unwind_gains':[1.]*6,'integral.unwind_rate':.2})
+        assert c.settings()['values']==changed['values']
+        with pytest.raises(ValueError):
+            c.configure_settings({'integral.settling_unwind':1})
         assert c.settings()['values']==changed['values']
         with pytest.raises(RuntimeError,match='refresh'):
             c.configure_settings({'integral.unwind_gains':[0.]*6},revision=0)

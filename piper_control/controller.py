@@ -143,15 +143,18 @@ class RobotController:
             self.settings()
             return self._settings.restore(name, revision, content_hash)
 
-    def _tracking(self, active, *, damping_active=None):
-        # Once the endpoint is within position tolerance, freeze corrections
-        # while checking its speed dwell. A still-unreached goal may converge.
+    def _tracking(self, active, *, damping_active=None, settling_active=False):
+        # Position arrival freezes ordinary integration. Explicit settling
+        # release may only reduce existing bias until the speed dwell ends.
         update = getattr(self.backend, 'set_tracking_active', None)
         if update is not None:
             update(active)
         damping = getattr(self.backend, 'set_settling_damping_active', None)
         if callable(damping):
             damping(active if damping_active is None else damping_active)
+        settling = getattr(self.backend, 'set_settling_integral_active', None)
+        if callable(settling):
+            settling(settling_active)
 
     def _velocity_guard_status(self):
         read = getattr(self.backend, 'velocity_guard_status', None)
@@ -227,6 +230,11 @@ class RobotController:
                  (now-self._start < self._plan.duration or not self._goal_position_reached)) or
                 (self._stream_time is not None and now-self._stream_time <= self.stream_timeout) or
                 (self._operation is not None and self._operation.phase in ('approach','sweep','return')))
+
+    def _settling_integral_requested(self, now):
+        # Includes the velocity dwell even when one speed sample is already low.
+        # Stop, expiry, failure and successful completion clear the plan first.
+        return self._plan is not None and now-self._start >= self._plan.duration
 
     def _settling_damping_requested(self, now):
         # Freeze position correction on arrival, but keep the optional damping
@@ -814,7 +822,8 @@ class RobotController:
                 self._mode = 'firmware_joint' if phase == 'joint_stream' else ('idle' if phase == 'held' else 'fault')
                 return
             self._tracking(self._tracking_requested(now),
-                           damping_active=self._settling_damping_requested(now))
+                           damping_active=self._settling_damping_requested(now),
+                           settling_active=self._settling_integral_requested(now))
             self.backend.step(dt)
             data = self.backend.read()
             if self._holding_probe is not None and self._holding_probe.locked:
@@ -990,7 +999,8 @@ class RobotController:
                     dq = delta/(scale*dt)
                     self._q = self._q+dq*dt
             self._tracking(self._tracking_requested(now),
-                           damping_active=self._settling_damping_requested(now))
+                           damping_active=self._settling_damping_requested(now),
+                           settling_active=self._settling_integral_requested(now))
             self.backend.command(self._q.tolist(), dq.tolist())
 
     def _run(self):

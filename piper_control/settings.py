@@ -86,6 +86,8 @@ class RuntimeSettings:
                 self._add('motor.kd', '阻尼 Kd', '电机增益', raw, 'kd', .0001, 100., unit='Nm/(rad/s)', mode='disabled')
         integral = getattr(b, 'integral', getattr(b, '_integral', None))
         if integral is not None:
+            self._add('integral.settling_unwind', '到位等待期间只回退积分', '跟踪修正',
+                      integral, 'settling_unwind', boolean=True)
             for attr, label, lo, hi, unit in [
                 ('gains','积分增益',0.,2.,'1/s'), ('limit','积分偏置上限',.00001,.03,'rad'),
                 ('rate','积分变化速率',.00001,.01,'rad/s'), ('deadband','积分死区',.0001,.01,'rad'),

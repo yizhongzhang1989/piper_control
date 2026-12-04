@@ -7,7 +7,10 @@ from .motor_feedback import _six
 class PositionIntegral:
     def __init__(self, gains=(0.,)*6, limit=.02, rate=.005, deadband=.001, bias=(0.,)*6,
                  max_velocity=None, motor_lead_limit=0., motor_lead_time=.5,
-                 unwind_gains=(0.,)*6, unwind_rate=.05, unwind_lead_time=0.):
+                 unwind_gains=(0.,)*6, unwind_rate=.05, unwind_lead_time=0., settling_unwind=False):
+        if type(settling_unwind) is not bool:
+            raise ValueError("settling_unwind must be boolean")
+        self.settling_unwind = settling_unwind
         self.gains, self.bias = _six(gains), _six(bias)
         self.limit, self.rate, self.deadband = map(float, (limit, rate, deadband))
         self.max_velocity = None if max_velocity is None else float(max_velocity)
@@ -32,7 +35,9 @@ class PositionIntegral:
                 or not 0 <= self.unwind_lead_time <= .1):
             raise ValueError('Invalid bounded position integral configuration')
 
-    def advance(self, desired, measured, dt, velocity=None, motor=None, motor_velocity=None):
+    def advance(self, desired, measured, dt, velocity=None, motor=None, motor_velocity=None, *, integrate=True):
+        if type(integrate) is not bool:
+            raise ValueError("integrate must be boolean")
         desired, measured = _six(desired), _six(measured)
         if not math.isfinite(dt) or dt <= 0:
             raise ValueError('Integral timestep must be positive and finite')
@@ -80,7 +85,7 @@ class PositionIntegral:
         step = self.rate*dt
         updated, unwinding = [], []
         for j, (b, k, e) in enumerate(zip(self.bias, self.gains, residual)):
-            change = max(-step, min(step, k*e*dt))
+            change = max(-step, min(step, k*e*dt)) if integrate else 0.
             active = False
             if unwind_enabled and k > 0 and self.unwind_gains[j] > 0 and b != 0:
                 # Only release existing bias when measured motion outruns the

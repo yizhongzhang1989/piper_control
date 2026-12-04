@@ -50,6 +50,7 @@ class SimulationBackend(BulletModel):
         self.settling_brake = SettlingBrake(**(settling_brake or {}))
         self._tracking_active = True
         self._settling_damping_active = True
+        self._settling_integral_active = False
         self._moving_kd = finite_vector(self.kd if moving_kd is None else moving_kd, 6, 'moving_kd')
         self._settling_kd_increment = finite_vector(
             [0.]*6 if settling_kd_increment is None else settling_kd_increment, 6, 'settling_kd_increment')
@@ -194,11 +195,15 @@ class SimulationBackend(BulletModel):
         self._tracking_active = bool(active)
         self._settling_damping_active = bool(active)
         if not active:
+            self._settling_integral_active = False
             self._target_velocity = np.zeros(6)
             self.settling_brake.reset()
 
     def set_settling_damping_active(self, active):
         self._settling_damping_active = bool(active)
+
+    def set_settling_integral_active(self, active):
+        self._settling_integral_active = bool(active)
 
     def settling_damping_returned(self):
         return (not np.any(self._settling_kd_increment) or
@@ -246,8 +251,10 @@ class SimulationBackend(BulletModel):
             brake = np.asarray(self.settling_brake.evaluate(
                 EncoderSample(tuple(arm_q), tuple(arm_q), tuple(arm_dq), 0.),
                 self._target_velocity, dt, active=self._tracking_active))
-            if self._tracking_active:
-                self._integral.advance(self._target, arm_q, dt, self._target_velocity, arm_q, arm_dq)
+            release_only = self._integral.settling_unwind and self._settling_integral_active
+            if self._tracking_active or release_only:
+                self._integral.advance(self._target, arm_q, dt, self._target_velocity, arm_q, arm_dq,
+                                       integrate=self._tracking_active)
             servo_target = np.asarray(self._integral.apply(self._target))
             error = servo_target - arm_q
             if self._offset_ramp_s > 0:
@@ -376,7 +383,11 @@ class SimulationBackend(BulletModel):
                 "position_integral_unwind_gains": self._integral.unwind_gains,
                 "position_integral_unwind_rate": self._integral.unwind_rate,
                 "position_integral_unwind_lead_time": self._integral.unwind_lead_time,
-                "position_integral_unwinding": tuple(self._tracking_active and value
+                "position_integral_settling_unwind": self._integral.settling_unwind,
+                "position_integral_settling_unwind_active": (self._integral.settling_unwind
+                    and self._settling_integral_active and not self._tracking_active),
+                "position_integral_unwinding": tuple((self._tracking_active or (self._integral.settling_unwind
+                    and self._settling_integral_active)) and value
                                                      for value in self._integral.unwinding),
                 "position_integral_velocity_gated": self._tracking_active and self._integral.velocity_gated,
                 "effective_kp": self._effective_kp.tolist(),
