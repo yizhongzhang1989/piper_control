@@ -18,6 +18,7 @@ import time
 from .motor_feedback import CoordinateMapper, MotorFeedbackReceiver, MotorPhaseEstimator, ZeroBandReconstructor, _six
 from .position_integral import PositionIntegral
 from .settling_brake import SettlingBrake
+from .reference_friction import reference_friction, velocity_epsilons
 
 
 class ReferenceFeedforward:
@@ -30,11 +31,13 @@ class ReferenceFeedforward:
         from piper_x_driver.gravity import load_gravity_model
 
         allowed = {"friction_scale", "friction_factors", "velocity_remainder", "spatial_harmonics",
-                   "spatial_prediction", "spatial_decay", "torque_limits", "phase_filter_hz", "dynamics"}
+                   "spatial_prediction", "spatial_decay", "torque_limits", "phase_filter_hz", "dynamics",
+                   "stiction_velocity_epsilon"}
         if set(settings) - allowed:
             raise ValueError(f"Unknown tracking settings: {sorted(set(settings)-allowed)}")
         self.scale = float(settings.get("friction_scale", .88))
         self.friction_factors = _six(settings.get('friction_factors', [1.]*6))
+        self.stiction_velocity_epsilon = velocity_epsilons(settings.get('stiction_velocity_epsilon'))
         self.prediction = float(settings.get("spatial_prediction", .005))
         self.decay = float(settings.get("spatial_decay", .2))
         self.remainder = settings.get("velocity_remainder", True)
@@ -82,8 +85,8 @@ class ReferenceFeedforward:
         phase = self.phase.update(sample, dt) if self.phase else None
         desired = [v if abs(v) > 1e-6 else 0. for v in velocity]
         gravity = _six(state["extra"]["driver"]["gravity_torque"])
-        ff = list(self.friction.torques(
-            state["positions"], desired, target_velocities=desired, gravity_torques=gravity,
+        ff = list(reference_friction(
+            self.friction, state["positions"], desired, self.stiction_velocity_epsilon, gravity_torques=gravity,
             static_frictions=self.static, active_impedances=[True]*6,
             friction_scale=self.scale, cogging_scale=self.scale,
         ))
@@ -118,6 +121,7 @@ class ReferenceFeedforward:
         torque = [max(-limit, min(limit, f)) for f, limit in zip(requested, self.limits)]
         self.last = {"torque": torque, "spatial_torque": spatial,
                      "friction_torque": friction, "friction_factors": self.friction_factors,
+                     "stiction_velocity_epsilon": list(self.stiction_velocity_epsilon),
                      "clipped": [a != b for a, b in zip(requested, torque)],
                      "motor_phase": phase, "phase_filter_hz": self.phase.cutoff_hz if self.phase else 0.}
         if self.dynamics:

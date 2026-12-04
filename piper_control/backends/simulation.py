@@ -15,6 +15,7 @@ from .position_integral import PositionIntegral
 from .settling_brake import SettlingBrake
 from .motor_feedback import EncoderSample
 from .dynamics import BulletModel, DynamicsFeedforward
+from .reference_friction import reference_friction, velocity_epsilons
 
 
 class SimulationBackend(BulletModel):
@@ -32,7 +33,8 @@ class SimulationBackend(BulletModel):
     def __init__(self, model: RobotModel | None = None, initial_positions=None, arm_config=None,
                  kp=None, kd=None, friction_scale=None, gravity_scale=None, reference_friction_scale=None,
                  moving_kd=None, gain_ramp_rate=2., position_integral=None, reference_friction_factors=None,
-                 dynamics=None, reference_torque_limits=None, settling_brake=None, settling_kd_increment=None):
+                 dynamics=None, reference_torque_limits=None, settling_brake=None, settling_kd_increment=None,
+                 reference_stiction_velocity_epsilon=None):
         import pybullet as bullet
 
         self._p = bullet
@@ -65,6 +67,7 @@ class SimulationBackend(BulletModel):
         self._gravity_model = self._friction_model = None
         self._gravity_scale = float(self.config.get("gravity_scale", 1) if gravity_scale is None else gravity_scale)
         self._reference_friction_scale = reference_friction_scale
+        self._reference_stiction_velocity_epsilon = velocity_epsilons(reference_stiction_velocity_epsilon)
         self._reference_limits = (finite_vector(reference_torque_limits, 6, 'reference_torque_limits')
                                   if reference_torque_limits is not None else None)
         if self._reference_limits is not None and (np.any(self._reference_limits <= 0) or np.any(self._reference_limits > 4)):
@@ -289,8 +292,8 @@ class SimulationBackend(BulletModel):
                 self._friction_efforts = self._friction_scale * np.asarray(compensation)
                 if self._reference_friction_scale is not None:
                     desired = np.where(np.abs(self._target_velocity) > 1e-6, self._target_velocity, 0.)
-                    reference = self._friction_model.torques(
-                        arm_q, desired, target_velocities=desired, **common)
+                    reference = reference_friction(
+                        self._friction_model, arm_q, desired, self._reference_stiction_velocity_epsilon, **common)
                     self._friction_efforts += (self._reference_friction_scale * self._reference_friction_factors
                                                * np.where(desired != 0, reference, 0.))
             reference_effort = self._friction_efforts + self._dynamic_efforts
@@ -367,6 +370,7 @@ class SimulationBackend(BulletModel):
                 'gravity_scale': self._gravity_scale,
                 'command_kp': self.kp.tolist(),
                 "reference_friction_scale": self._reference_friction_scale,
+                "reference_stiction_velocity_epsilon": list(self._reference_stiction_velocity_epsilon),
                 "hold_kd": self._hold_kd.tolist(),
                 "moving_kd": self._moving_kd.tolist(),
                 "settling_kd_increment": self._settling_kd_increment.tolist(),
