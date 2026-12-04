@@ -158,6 +158,8 @@ class HardwareBackend:
             mode = control.get("mode")
             if not isinstance(mode, str) or not mode:
                 return None, "waiting for driver control mode"
+            if mode == "observe" or control.get("read_only", False) is not False:
+                return None, "read-only driver cannot supply a control handoff"
             if not state["enabled"]:
                 # All six motors are explicitly disabled, rather than merely
                 # missing enable-valid feedback. A previous MIT target is stale.

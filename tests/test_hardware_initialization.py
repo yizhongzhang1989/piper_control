@@ -62,7 +62,8 @@ def startup(tmp_path, monkeypatch):
             self._on_joints(SimpleNamespace(name=[f"joint{i}" for i in range(1, 7)], position=actual,
                                             velocity=[0.] * 6, effort=[0.] * 6))
             self._on_status(SimpleNamespace(
-                ctrl_mode=1, mode_feedback=1 if problem == "joint_stream" else 6,
+                ctrl_mode=2 if problem == "observer" else 1,
+                mode_feedback=1 if problem == "joint_stream" else 6,
                 teach_status=2, feedback_age=[.001] * 11,
                 err_code=0, arm_status=0, last_error="", motor_enabled=[not self.disabled] * 6,
                 motor_enable_valid=[problem != "unknown_enable"] * 6))
@@ -74,6 +75,10 @@ def startup(tmp_path, monkeypatch):
                 payload["mode"] = "point"
             if problem == "joint_stream":
                 payload["mode"] = "joint_stream"
+            if problem == "observer":
+                payload["mode"] = "observe"
+            if problem == "read_only":
+                payload["read_only"] = True
             self._on_control(SimpleNamespace(data=json.dumps(payload)))
             if problem == "stale_control":
                 self._control_received -= .21
@@ -196,3 +201,17 @@ def test_pending_damping_intent_disallows_legacy_gain_guess_before_first_send(st
     with pytest.raises(TimeoutError,match='pending damping recovery requires'):
         startup.Backend(startup.workspace,timeout=.3,launch_driver=True,friction_scale=0.)
     assert not startup.commands and not startup.guardians and not startup.services
+
+
+@pytest.mark.parametrize('problem', ['observer', 'read_only'])
+@pytest.mark.parametrize('launch_driver', [False, True])
+@pytest.mark.parametrize('disabled', [False, True])
+def test_read_only_feedback_cannot_initialize_command_ownership(startup, problem, launch_driver, disabled):
+    startup.Backend.problem = problem
+    startup.Backend.repair_at = float('inf')
+    startup.Backend.disabled = disabled
+    with pytest.raises(TimeoutError, match='read-only driver cannot supply a control handoff'):
+        startup.Backend(startup.workspace, timeout=.3, launch_driver=launch_driver, friction_scale=0.)
+    assert not startup.commands and not startup.services and not startup.guardians
+    assert startup.instances[-1].initial_target is None
+    assert startup.instances[-1]._closed
