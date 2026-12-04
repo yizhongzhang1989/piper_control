@@ -182,8 +182,9 @@ class HoldingDamping:
     def _persist(self, record):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix('.tmp')
+        payload = json.dumps(record, allow_nan=False)
         with temporary.open('w') as stream:
-            json.dump(record, stream, allow_nan=False)
+            stream.write(payload)
             stream.flush(); os.fsync(stream.fileno())
         os.replace(temporary, self.path)
         fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)

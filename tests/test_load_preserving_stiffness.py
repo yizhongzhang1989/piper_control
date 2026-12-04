@@ -82,3 +82,20 @@ def test_position_sensitivity_includes_the_new_stiffness_not_only_zero_motion():
     error=equivalent_effort(last['frames'],q,[0.]*6)[2]-equivalent_effort(first['frames'],q,[0.]*6)[2]
     assert abs(error)>abs(last['anchor_equivalent_error_nm'])
     assert last['max_baseline_equivalent_nm']>=abs(error)
+
+
+def test_longer_duration_bounds_planning_work_and_slows_the_same_wire_steps():
+    args=basis();short=plan_load_preserving_stiffness(**args,candidate_limit=201)
+    long=plan_load_preserving_stiffness(**args,duration_s=20.,candidate_limit=201)
+    assert len(long['candidates'])==201
+    assert long['candidates']==short['candidates']
+    assert long['duration_s']==20. and long['protocol_bounds_passed']
+    interval=long['duration_s']/(len(long['candidates'])-1)
+    assert interval>=.02
+    for previous,current in zip(long['candidates'],long['candidates'][1:]):
+        assert max(abs(a-b)/interval for a,b in zip(previous['kp'],current['kp']))<=.5
+
+
+def test_unspecified_candidate_limit_preserves_legacy_long_intent_sequence():
+    result=plan_load_preserving_stiffness(**basis(),duration_s=20.)
+    assert len(result['candidates'])==1001 and result['protocol_bounds_passed']

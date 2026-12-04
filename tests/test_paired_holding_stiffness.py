@@ -306,3 +306,11 @@ def test_paired_lock_blocks_other_mutations_by_the_same_owner(rig,action):
                freedrive=lambda:e.c.freedrive(True))
     with control_scope(token),pytest.raises(RuntimeError):calls[action]()
     assert not e.raw.sent and e.c._holding_damping.locked
+
+
+def test_baseline_uses_time_after_planning_lock_instead_of_old_scheduler_time(rig):
+    e=rig;begin(e)
+    e.now[0]+=.01;e.receiver.refresh();e.raw.driver['can_tx_frames']+=6
+    e.c._holding_damping.tick(e.now[0]-10.)
+    assert e.c._holding_damping.baseline_started==e.now[0]
+    assert e.c._holding_damping.status=='observing_paired_baseline' and not e.raw.sent

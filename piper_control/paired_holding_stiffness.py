@@ -13,7 +13,8 @@ import uuid
 
 from .backends.hold_gain_preflight import _six, equivalent_effort
 from .backends.load_preserving_stiffness import encode_supported_hold
-from .backends.paired_hold_checkpoint import prepare_checkpoint_set, validate_checkpoint_set, identify_pair
+from .backends.paired_hold_checkpoint import validate_checkpoint_set, identify_pair
+from .backends.paired_hold_worker import prepare_checkpoint_set_isolated as prepare_checkpoint_set
 from .damping_derating import RecoverableHoldingDamping
 from .holding_damping import near
 
@@ -22,8 +23,9 @@ LIMITS = dict(displacement_rad=.002, velocity_rad_s=.02, effort_change_nm=.3,
               step_equivalent_nm=.01, baseline_equivalent_nm=.1)
 
 
-def validate_paired_intent(record):
-    paired = validate_checkpoint_set(record['paired_checkpoints'])
+def validate_paired_intent(record, *, checkpoint_set_validated=False):
+    paired = (record['paired_checkpoints'] if checkpoint_set_validated
+              else validate_checkpoint_set(record['paired_checkpoints']))
     before = paired['checkpoint_before']; inputs = paired['inputs']; evidence = record['gain_observation']
     if (record['id'] != paired['transaction_id'] or record['motor_velocity_limit'] != .02
             or record['paired_limits'] != LIMITS or record['kp'] != inputs['kp']
@@ -165,7 +167,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                     raise ValueError('Explicit effort limits must fit model limits and 20 Nm')
                 inputs=dict(kp=list(self.b.raw.kp),kd=list(self.b.raw.kd),actuator=value['actuator'],
                     gravity=value['state']['extra']['driver']['gravity_torque'],motor_positions=value['motor_positions'],
-                    reference_frames=reference_frames,target_kp=list(target_kp),duration_s=duration_s)
+                    reference_frames=reference_frames,target_kp=list(target_kp),duration_s=duration_s,candidate_limit=201)
                 transaction_id=uuid.uuid4().hex
                 paired=prepare_checkpoint_set(inputs,self.b.paired_hold_checkpoint(),native_identity,
                                                transaction_id,integral_limit=self.b.integral.limit)
@@ -176,7 +178,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                     paired_checkpoints=paired,motor_velocity_limit=.02,paired_limits=dict(LIMITS),effort_limits=limits,
                     physical_anchor=dict(motor_positions=value['motor_positions'],
                                          output_positions=value['state']['positions'],efforts=value['state']['efforts']))
-                validate_paired_intent(record)
+                validate_paired_intent(record,checkpoint_set_validated=True)
                 self.record=record
                 # Planning may take longer than one feedback period; validate a
                 # fresh hold and lease again before committing any intent.
@@ -256,6 +258,9 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
 
     def tick(self,now):
         if not self.paired:return super().tick(now)
+        # The scheduler may have sampled its time before waiting for the API's
+        # planning lock. Baseline and acceptance durations start after ownership.
+        now=self.clock()
         if self.accepting:
             self._acceptance_tick(now)
             return True

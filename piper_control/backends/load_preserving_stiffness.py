@@ -32,7 +32,7 @@ def encode_supported_hold(kp, kd, actuator, gravity):
 
 
 def plan_load_preserving_stiffness(kp, kd, actuator, gravity, motor_positions,
-                                   reference_frames, target_kp, duration_s=4.):
+                                   reference_frames, target_kp, duration_s=4., candidate_limit=None):
     """Plan a small one-axis increase without the fixed-reference preload jump.
 
     Inputs are unscaled native gains (adaptive scale must be independently
@@ -48,6 +48,15 @@ def plan_load_preserving_stiffness(kp, kd, actuator, gravity, motor_positions,
         raise ValueError('Load-preserving assessment requires exactly one stiffness increase')
     joint=changed[0]
     gains=stiffness_candidates(kp,kd,target_kp,duration_s)
+    # Long observations need slower advancement, not a larger CPU/memory burst
+    # beside the receive-only encoder thread. Keep uniformly spaced logical
+    # requests and no more than 201 pairs; actual wire jumps remain assessed.
+    if candidate_limit is not None and (type(candidate_limit) is not int or candidate_limit!=201):
+        raise ValueError('The bounded planning candidate limit must be exactly 201')
+    # None retains the original sequence for previously saved schema-7 intents.
+    if candidate_limit==201 and len(gains)>201:
+        gains=([gains[0]]+[dict(kp=[a+(b-a)*i/200 for a,b in zip(kp,target_kp)],kd=list(kd))
+                           for i in range(1,200)]+[gains[-1]])
     decode_hold_frames(reference_frames)
 
     def encode(target,stiffness):
@@ -60,7 +69,8 @@ def plan_load_preserving_stiffness(kp, kd, actuator, gravity, motor_positions,
     if packets(baseline)!=packets(reference_frames):
         raise ValueError('Native encoding must reproduce all six observed baseline packets')
     force=equivalent_effort(baseline,motor,[0.]*6)[joint]
-    previous_frames=baseline
+    baseline_decoded=decode_hold_frames(baseline)[joint]
+    previous_decoded=baseline_decoded
     previous_actuator=list(actuator)
     previous_realized=decode_hold_frames(baseline)[joint]['kp']
     lsb=25/65535
@@ -79,24 +89,28 @@ def plan_load_preserving_stiffness(kp, kd, actuator, gravity, motor_positions,
         if abs(proposed[joint]-actuator[joint])>.05:
             raise ValueError('Compensated actuator reference exceeds 0.05 rad assessment bound')
         frames=encode(proposed,pair['kp'])
+        current_decoded=decode_hold_frames(frames)[joint]
         if any(packets(frames)[i]!=packets(baseline)[i] for i in range(6) if i!=joint):
             raise ValueError('A nonselected native packet changed')
         steps,totals=[],[]
+        def effort(frame,position,velocity):
+            return (frame['kp']*(frame['position']-position)
+                    +frame['kd']*(frame['velocity']-velocity)+frame['torque'])
         for delta in (-.002,0.,.002):
-            q=list(motor);q[joint]+=delta
+            position=motor[joint]+delta
             for velocity in (-.02,0.,.02):
-                v=[0.]*6;v[joint]=velocity
-                current=equivalent_effort(frames,q,v)[joint]
-                steps.append(abs(current-equivalent_effort(previous_frames,q,v)[joint]))
-                totals.append(abs(current-equivalent_effort(baseline,q,v)[joint]))
-        anchor_error=equivalent_effort(frames,motor,[0.]*6)[joint]-force
+                current=effort(current_decoded,position,velocity)
+                steps.append(abs(current-effort(previous_decoded,position,velocity)))
+                totals.append(abs(current-effort(baseline_decoded,position,velocity)))
+        anchor_error=effort(current_decoded,motor[joint],0.)-force
         rows.append(dict(index=index,kp=list(pair['kp']),kd=list(kd),actuator=proposed,
                          actuator_delta_rad=proposed[joint]-actuator[joint],
-                         realized_kp=decode_hold_frames(frames)[joint]['kp'],
+                         realized_kp=current_decoded['kp'],
                          anchor_equivalent_error_nm=anchor_error,
                          max_step_equivalent_nm=max(steps),max_baseline_equivalent_nm=max(totals),
                          frames=[dict(can_id=f['can_id'],data=list(f['data'])) for f in frames]))
-        previous_actuator,previous_frames=proposed,frames
+        previous_actuator=proposed
+        previous_decoded=current_decoded
         previous_realized=decoded['kp']
     peak_step=max(row['max_step_equivalent_nm'] for row in rows)
     peak_total=max(row['max_baseline_equivalent_nm'] for row in rows)
