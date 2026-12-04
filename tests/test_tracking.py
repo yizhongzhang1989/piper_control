@@ -378,14 +378,10 @@ def test_checkpoint_failure_cannot_prevent_native_hold(tmp_path, monkeypatch):
         b.close()
 
 
-def test_corrupt_checkpoint_falls_back_without_actuator_jump(tmp_path):
+def test_unreadable_checkpoint_refuses_to_guess_whether_reference_was_active(tmp_path):
     (tmp_path/'coordinates.json').write_text('{broken')
-    b = backend(tmp_path)
-    try:
-        b.command(b.initial_target)
-        assert b.raw.sent[-1][0] == pytest.approx(MOTOR)
-    finally:
-        b.close()
+    with pytest.raises(RuntimeError, match='Unreadable tracking checkpoint'):
+        backend(tmp_path)
 
 
 def make_feedforward(settings):

@@ -161,6 +161,35 @@ class RobotController:
         if self._velocity_guard_status()['armed']:
             raise RuntimeError('Clear the velocity guard before entering a different control mode or calibration')
 
+    def _require_no_hold_reference(self):
+        status = getattr(self.backend, 'hold_reference_status', None)
+        if callable(status) and status()['active']:
+            raise RuntimeError('Clear the local hold reference before changing control mode or compensation')
+
+    def _validate_reference_target(self, positions):
+        validate = getattr(self.backend, 'validate_reference_target', None)
+        if callable(validate):
+            validate(positions)
+
+    def hold_reference(self, action, native_identity, expected_actuator_target, excursion_limit_rad=.15):
+        with self._lock:
+            self._require_idle('capturing a hold reference')
+            self._ready()
+            self._require_velocity_guard_disabled()
+            lease = self.control_lease.snapshot()
+            if not lease['active'] or lease['remaining_s'] < 1.5:
+                raise RuntimeError('Hold reference requires an exclusive lease with 1.5 seconds remaining')
+            if self._error is not None:
+                raise RuntimeError('Resolve the controller error before changing the hold reference')
+            capture = getattr(self.backend, 'rebase_hold_reference', None)
+            if not callable(capture):
+                raise RuntimeError('This backend has no local hold reference')
+            result = capture(action, native_identity, expected_actuator_target, excursion_limit_rad)
+            self._q = np.asarray(result['nominal_target'], dtype=float)
+            self._epoch += 1
+            # Existing motion history and physical feedback are unchanged.
+            return result
+
     def _configure_velocity_guard(self, limit):
         # Called under the controller lock by the runtime settings transaction.
         self.control_lease.require()
@@ -316,6 +345,7 @@ class RobotController:
 
     def holding_probe(self, joint, direction, baseline_s=10., pulse_s=10., recovery_s=10., *, native_identity):
         with self._lock:
+            self._require_no_hold_reference()
             self._require_idle('starting a transient hold probe')
             self._ready()
             if self._holding_probe is None:
@@ -330,6 +360,7 @@ class RobotController:
 
     def holding_damping(self, target_kd=None, duration_s=4., *, restore=False, disabled_reset=False, native_identity=None, target_kp=None, stiffness_reduction=False):
         with self._lock:
+            self._require_no_hold_reference()
             self.control_lease.require()
             if not (restore and self._holding_damping is not None and self._holding_damping.monitored_recovery):
                 self._require_velocity_guard_disabled()
@@ -386,6 +417,7 @@ class RobotController:
     def start_calibration(self, **config):
         from .calibration import CalibrationJob
         with self._lock:
+            self._require_no_hold_reference()
             self.control_lease.require()
             self._require_velocity_guard_disabled()
             self._require_idle('starting calibration')
@@ -408,6 +440,7 @@ class RobotController:
 
     def apply_calibration(self, job_id):
         with self._lock:
+            self._require_no_hold_reference()
             self.control_lease.require()
             if self._holding_damping is not None:self._holding_damping.require_clear()
             if self._calibration is None or self._calibration.id!=job_id:raise KeyError(job_id)
@@ -493,6 +526,8 @@ class RobotController:
             data['capabilities'].append('experimental_holding_gains_accept')
         if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):
             data['capabilities'].append('experimental_holding_probe')
+        if callable(getattr(self.backend, 'rebase_hold_reference', None)):
+            data['capabilities'].append('experimental_hold_reference')
         data['frames'] = self.frames()
         data['capabilities'] += ['tool_configuration', 'reference_frame', 'control_lease']
         gripper = self.backend.read().get('gripper', {})
@@ -533,6 +568,7 @@ class RobotController:
                 return self.stop() if self._freedrive else self.state()
             if self._freedrive:
                 return self.state()
+            self._require_no_hold_reference()
             self._require_velocity_guard_disabled()
             self._require_idle('entering freedrive')
             self._ready()
@@ -621,6 +657,7 @@ class RobotController:
         if mode not in ('joint_stream', 'hold', 'mit'):
             raise ValueError('Experimental mode must be joint_stream, hold or mit')
         with self._lock:
+            self._require_no_hold_reference()
             self.control_lease.require()
             self._require_velocity_guard_disabled()
             lease = self.control_lease.snapshot()
@@ -678,6 +715,8 @@ class RobotController:
             self._ready()
             if epoch != self._epoch:
                 raise RuntimeError("robot command changed while planning; submit again")
+            for t in plan.extrema_times():
+                self._validate_reference_target(plan.sample(t)[0])
             self._cancel()
             self._plan, self._start = plan, time.monotonic()
             self._tcp_goal = (self.model.forward(plan.positions[-1])[:3, 3]
@@ -720,6 +759,7 @@ class RobotController:
         q = self.planner.joints(positions)
         with self._lock:
             data = self._ready()
+            self._validate_reference_target(q)
             if self._stream_time is None:
                 self._q = self._command_start(data)
             self._cancel()
@@ -749,6 +789,7 @@ class RobotController:
         v, w = vector(linear, 3, "linear"), vector(angular, 3, "angular")
         with self._lock:
             data = self._ready()
+            self._require_no_hold_reference()
             if frame == 'reference':
                 v, w = self._reference_frame[:3, :3] @ v, self._reference_frame[:3, :3] @ w
                 frame = 'base'

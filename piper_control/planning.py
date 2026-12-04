@@ -57,6 +57,16 @@ class Plan:
                     None if self.velocities is None else self.velocities/factor)
 
 
+    def extrema_times(self, derivatives=(1,)):
+        """All knots and exact spline extrema; quintic segments are monotone."""
+        times = np.unique(self.times)
+        if self._spline is not None:
+            for derivative in derivatives:
+                roots = self._spline.derivative(derivative).roots(extrapolate=False)
+                times = np.unique(np.concatenate([times, *[r[np.isfinite(r)] for r in roots]]))
+        return times
+
+
 class Planner:
     def __init__(self, model, max_velocity=0.3):
         if not math.isfinite(max_velocity) or max_velocity <= 0:
@@ -73,11 +83,7 @@ class Planner:
     def validate(self, plan, retime=False):
         # Quintic segments are monotone with a known peak speed. For Hermite
         # segments check exact position/velocity extrema, independent of duration.
-        ts = np.unique(plan.times)
-        if plan._spline is not None:
-            for derivative in (1, 2):
-                roots = plan._spline.derivative(derivative).roots(extrapolate=False)
-                ts = np.unique(np.concatenate([ts, *[r[np.isfinite(r)] for r in roots]]))
+        ts = plan.extrema_times((1, 2))
         peak = (float(np.max(1.875*np.abs(np.diff(plan.positions, axis=0)) /
                              np.diff(plan.times)[:, None] / self.velocity))
                 if plan._spline is None else 0.0)

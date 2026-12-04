@@ -81,6 +81,13 @@ class AcceptHoldingGains(Request):
     observation_s: Annotated[float, Field(ge=5, le=20, allow_inf_nan=False)] = 5.
 
 
+class HoldReference(Request):
+    action: Literal['capture', 'clear']
+    native_identity: dict
+    expected_actuator_target: Annotated[list[Annotated[float, Field(strict=True, allow_inf_nan=False)]], Field(min_length=6, max_length=6)]
+    excursion_limit_rad: Annotated[float, Field(strict=True, ge=.001, le=.15, allow_inf_nan=False)] = .15
+
+
 class HoldingProbe(Request):
     joint: Annotated[int, Field(strict=True,ge=1,le=6)]
     direction: Annotated[int, Field(strict=True,ge=-1,le=1)]
@@ -235,6 +242,10 @@ def create_app(controller, ros_bridge=None):
     @app.post('/api/experimental/firmware-joints')
     def firmware_joints(req: FirmwareJoints):
         return controller.firmware_joints(**req.model_dump())
+
+    @app.post('/api/experimental/hold-reference')
+    def hold_reference(req: HoldReference):
+        return controller.hold_reference(**req.model_dump())
 
     @app.post('/api/experimental/holding-damping')
     def holding_damping(req: HoldingDamping):

@@ -231,6 +231,8 @@ class RuntimeSettings:
         values = self.validate(changes)
         old = self.values()
         changed = {k:v for k,v in changes.items() if v!=old[k]}
+        if any(not k.startswith('motion.') for k in changed):
+            c._require_no_hold_reference()
         if frames is not None:
             if not isinstance(frames,dict) or set(frames)-{'tool','reference'}:
                 raise ValueError('Invalid saved coordinate frames')

@@ -67,10 +67,10 @@ class Raw:
             self.acknowledge()
 
 
-def make(tmp_path,raw=None):
+def make(tmp_path,raw=None,tracking_settings=None):
     raw=raw or Raw()
     receiver=SimpleNamespace(sample=lambda: EncoderSample(tuple(raw.q),tuple(raw.q),tuple(raw.velocity),raw.age),close=lambda:None)
-    backend=TrackingBackend(raw,{},receiver=receiver,feedforward=SimpleNamespace(last={},evaluate=lambda *args:[0.]*6),state_path=tmp_path/'tracking.json')
+    backend=TrackingBackend(raw,tracking_settings or {},receiver=receiver,feedforward=SimpleNamespace(last={},evaluate=lambda *args:[0.]*6),state_path=tmp_path/'tracking.json')
     controller=RobotController(backend,RobotModel())
     now=[time.monotonic()]
     controller.control_lease._clock=lambda:now[0]

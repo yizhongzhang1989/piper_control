@@ -7,8 +7,10 @@ same actuator target after API shutdown and clears additive effort on timeout.
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -185,6 +187,9 @@ class TrackingBackend:
         self._done = threading.Event()
         self._file_lock = threading.Lock()
         self._checkpoint_error = None
+        self._hold_reference = None
+        self._hold_reference_revision = 0
+        self._hold_reference_context = None
         self._pending = None
         self._thread = None
         self._path = Path(state_path) if state_path else state_directory() / f"tracking_{raw.config['can_port']}.json"
@@ -203,29 +208,68 @@ class TrackingBackend:
                     time.sleep(.005)
             initial = _six(raw.initial_target)
             offset = tuple(m-q for m, q in zip(sample.motor, sample.joints))
+            saved = {}
             try:
                 saved = json.loads(self._path.read_text())
+                if not isinstance(saved, dict):
+                    raise RuntimeError('Invalid tracking checkpoint; retained native hold is unchanged')
                 if (all(saved.get(k) == v for k, v in self._identity.items())
                         and max(abs(a-b) for a, b in zip(_six(saved['actuator_target']), initial)) < 1e-8):
                     candidate = CoordinateMapper(saved['offset'], **self._mapping_options)
                     integral = PositionIntegral(**dict(integral_settings, bias=saved.get('tracking_bias', [0.]*6)))
-                    if max(abs(a-b) for a, b in zip(integral.apply(candidate.to_motor(saved['nominal_target'])), initial)) < 1e-8:
+                    from .hold_reference import HoldReference
+                    reference = (HoldReference.from_dict(saved['hold_reference'])
+                                 if saved.get('hold_reference') is not None else None)
+                    revision = saved.get('hold_reference_revision', 0)
+                    if type(revision) is not int or revision < 0 or (reference is not None and revision == 0):
+                        raise ValueError('Invalid hold reference revision')
+                    restored = (reference.apply(saved['nominal_target'], candidate.offset, integral.bias)
+                                if reference else integral.apply(candidate.to_motor(saved['nominal_target'])))
+                    if max(abs(a-b) for a, b in zip(restored, initial)) < 1e-8:
                         offset = candidate.offset
                         self.integral = integral
+                        self._hold_reference = reference
+                        self._hold_reference_revision = revision
+                        self._hold_reference_context = saved.get('hold_reference_context')
+                        if reference is not None:
+                            from .retained_gain_observation import NativeGainWitness
+                            context = self._hold_reference_context
+                            if not isinstance(context, dict) or context.get('action') != 'capture':
+                                raise ValueError('Invalid captured reference context')
+                            NativeGainWitness(context['native_identity']).check()
                         if self._reconstruction and 'zero_feedback' in saved:
                             self._reconstruction.restore(saved['zero_feedback'])
-            except (OSError, KeyError, ValueError, TypeError):
-                pass
+                if (saved.get('hold_reference') is not None or saved.get('hold_reference_revision', 0)):
+                    if self._hold_reference_revision != saved.get('hold_reference_revision'):
+                        raise RuntimeError('Tracking reference does not match the retained native hold')
+            except FileNotFoundError:
+                if saved:
+                    raise RuntimeError("Tracking reference evidence is missing")
+            except json.JSONDecodeError as exc:
+                raise RuntimeError('Unreadable tracking checkpoint; retained native hold is unchanged') from exc
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                if saved.get('hold_reference') is not None or saved.get('hold_reference_revision', 0):
+                    raise RuntimeError('Invalid tracking reference checkpoint; retained native hold is unchanged') from exc
             self.mapper = CoordinateMapper(offset, **self._mapping_options)
             if self._reconstruction:
                 self._reconstruction.observe(sample)
             enabled = raw.read()['enabled']
             corrected = tuple(q-b for q, b in zip(initial, self.integral.bias))
             self.initial_target = list(self.mapper.to_joints(corrected) if enabled else sample.joints)
+            if self._hold_reference is not None:
+                if enabled:
+                    self.initial_target = list(_six(saved['nominal_target']))
+                else:
+                    self._hold_reference = None
+                    self._hold_reference_revision += 1
+                    self._hold_reference_context = {'action': 'disabled_restart_clear'}
             self._nominal = list(self.initial_target)
             self._actuator = list(initial)
             self.feedforward = feedforward or ReferenceFeedforward(
                 raw.config, raw.workspace / 'config/arms' / f'{raw.arm_id}.yaml', settings)
+            if self._hold_reference and (self._mapping_learning_enabled or self._reconstruction is not None
+                                         or getattr(self.feedforward, 'dynamics', None) is not None):
+                raise RuntimeError('Restored reference requires fixed mapping and raw output without dynamics')
             self._freeze_until = time.monotonic() + 6.
             self._observer_frozen = True
             self._queue_checkpoint()
@@ -241,7 +285,10 @@ class TrackingBackend:
     def _queue_checkpoint(self):
         self._pending = dict(self._identity, offset=list(self.mapper.offset),
                              tracking_bias=list(self.integral.bias),
-                             nominal_target=list(self._nominal), actuator_target=list(self._actuator))
+                             nominal_target=list(self._nominal), actuator_target=list(self._actuator),
+                             hold_reference=(self._hold_reference.to_dict() if self._hold_reference else None),
+                             hold_reference_revision=self._hold_reference_revision,
+                             hold_reference_context=self._hold_reference_context)
         if self._reconstruction:
             self._pending['zero_feedback'] = self._reconstruction.checkpoint()
 
@@ -372,9 +419,106 @@ class TrackingBackend:
             if self._reconstruction and any(abs(q)<=self._reconstruction.band+.011 for q in sample.joints):
                 raise RuntimeError('Damping hold requires raw output clear of the reconstruction band')
             return dict(state=self.raw.firmware_snapshot(), motor_positions=list(sample.motor),
+                        output_positions=list(sample.joints),
                         motor_velocity=list(sample.velocity), nominal=list(self._nominal),
                         actuator=list(self._actuator), offset=list(self.mapper.offset),
                         bias=list(self.integral.bias), hold_kd=list(self._hold_kd))
+
+    def hold_reference_status(self):
+        return dict(active=self._hold_reference is not None, revision=self._hold_reference_revision,
+                    reference=self._hold_reference.to_dict() if self._hold_reference else None,
+                    compensation_rad=(list(self._hold_reference.compensation) if self._hold_reference else [0.]*6),
+                    context=copy.deepcopy(self._hold_reference_context),
+                    scope='local command reference and retained support compensation; not reached-goal or physical accuracy evidence')
+
+    def validate_reference_target(self, positions):
+        if self._hold_reference:
+            self._hold_reference.apply(_six(positions), self.mapper.offset, self.integral.bias)
+
+    def rebase_hold_reference(self, action, native_identity, expected_actuator_target, excursion_limit_rad=.15):
+        """Explicit metadata-only capture/clear, serialized by the owning controller.
+
+        The actuator anchor is authoritative. No raw command, gain, frame,
+        encoder mapping or integral mutation occurs here.
+        """
+        from .hold_reference import HoldReference
+        from .hold_gain_preflight import _six as strict_six
+        from .retained_gain_observation import NativeGainWitness, identify_retained_gains
+        if action not in ('capture', 'clear'):
+            raise ValueError('Hold reference action must be capture or clear')
+        expected = strict_six(expected_actuator_target)
+        with self._command_lock:
+            witness = NativeGainWitness(native_identity)
+            observation = self.frozen_hold_observation()
+            state = observation['state']
+            extra = state.get('extra', {})
+            driver = extra.get('driver', {})
+            if (not state.get('connected') or not state.get('enabled') or not state.get('command_ready')
+                    or state.get('errors') or extra.get('driver_pid') not in (None, native_identity['pid'])
+                    or not 0 <= state.get('feedback_age', math.inf) < .05
+                    or not 0 <= extra.get('driver_age', math.inf) < .05
+                    or driver.get('mode') != 'mit' or not driver.get('mit_ready')
+                    or not driver.get('position_hold_on_timeout') or driver.get('read_only')
+                    or driver.get('cartesian_mit_active') or driver.get('last_error')
+                    or driver.get('mit_target') != list(self._actuator)
+                    or driver.get('mit_target_velocity') != [0.]*6
+                    or driver.get('mit_target_torque') != [0.]*6
+                    or tuple(self._actuator) != expected):
+                raise RuntimeError('Fresh matching native MIT hold required for reference capture')
+            confirmation = driver.get('can_tx_confirmation', {})
+            if not confirmation.get('supported') or confirmation.get('failed'):
+                raise RuntimeError('Native CAN output health required for reference capture')
+            kp, kd = strict_six(self.raw.kp), strict_six(self.raw.kd)
+            if (any(not 0 < k < 500 for k in kp) or any(not 0 < k < 100 for k in kd)
+                    or any(not 0 < k < 500 for k in strict_six(driver['applied_kp']))
+                    or any(not 0 < k < 100 for k in strict_six(driver['applied_kd']))):
+                raise RuntimeError('Positive unsaturated holding gains required for reference capture')
+            if 'mit_target_kp' in driver and 'mit_target_kd' in driver:
+                if strict_six(driver['mit_target_kp']) != kp or strict_six(driver['mit_target_kd']) != kd:
+                    raise RuntimeError('Native holding gains disagree with the current command')
+            else:
+                identify_retained_gains(driver, state['positions'], [dict(kp=list(kp), kd=list(kd))])
+            if (self._reconstruction is not None or self._mapping_learning_enabled
+                    or getattr(self.feedforward, 'dynamics', None) is not None
+                    or any(self._last_velocity) or not self.settling_damping_returned()
+                    or max(map(abs, _six(state['velocities']))) > .005
+                    or max(map(abs, _six(observation['motor_velocity']))) > .005):
+                raise RuntimeError('Reference capture requires stationary raw output, fixed mapping and returned damping')
+            output = _six(observation['output_positions'])
+            if max(abs(a-b) for a,b in zip(output, _six(state['positions']))) > .0003:
+                raise RuntimeError('Native and passive output observations disagree')
+            reference = (HoldReference(output_origin=output, actuator_origin=self._actuator,
+                                       mapping_origin=self.mapper.offset, integral_origin=self.integral.bias,
+                                       excursion_limit=excursion_limit_rad) if action == 'capture' else None)
+            nominal = (list(output) if reference else
+                       list(self.mapper.to_joints([a-b for a,b in zip(self._actuator, self.integral.bias)])))
+            revision = self._hold_reference_revision + 1
+            context = dict(action=action, native_identity=dict(native_identity), captured_unix=time.time(),
+                           previous_nominal=list(self._nominal), output_positions=list(output),
+                           actuator_target=list(self._actuator))
+            payload = dict(self._pending, nominal_target=nominal, actuator_target=list(self._actuator),
+                           offset=list(self.mapper.offset), tracking_bias=list(self.integral.bias),
+                           hold_reference=reference.to_dict() if reference else None,
+                           hold_reference_revision=revision, hold_reference_context=context)
+            witness.check()
+            # Publish the durable reference and pending state under the same file
+            # lock, so the background writer cannot restore an older checkpoint.
+            with self._file_lock:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self._path.with_suffix('.tmp')
+                with temporary.open('w') as stream:
+                    json.dump(payload, stream, allow_nan=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temporary.replace(self._path)
+                self._hold_reference = reference
+                self._hold_reference_revision = revision
+                self._hold_reference_context = context
+                self._nominal = nominal
+                self._pending = payload
+            return dict(nominal_target=list(nominal), actuator_target=list(self._actuator),
+                        motion_commands_sent=False, motion_accuracy_verified=False,
+                        **self.hold_reference_status())
 
     def command_hold_probe(self, torque):
         """One bounded transient effort; no target, gain or observer update."""
@@ -452,6 +596,7 @@ class TrackingBackend:
         state = self.raw.read()
         # The optional tighter velocity-age gate must run before any integral
         # or gain mutation; a rejected sample cannot alter the next held target.
+        self.validate_reference_target(q)
         active = (self._tracking_active and time.monotonic() >= self._freeze_until
                   and state.get('command_ready', False) and state.get('connected', True) and state['enabled'])
         braking = self.settling_brake.evaluate(sample, dq, self._feedforward_dt, active=active)
@@ -470,7 +615,12 @@ class TrackingBackend:
         if (self._tracking_active and time.monotonic() >= self._freeze_until and state.get('command_ready', False)
                 and state.get('connected', True) and state['enabled']):
             self.integral.advance(q, sample.joints, self._dt, dq, sample.motor, sample.velocity)
-        target = self.integral.apply(self.mapper.to_motor(q))
+        target = (self._hold_reference.apply(q, self.mapper.offset, self.integral.bias)
+                  if self._hold_reference else self.integral.apply(self.mapper.to_motor(q)))
+        if self._hold_reference_revision and not self._tracking_active and q == tuple(self._nominal):
+            # Also preserve exact actuator floats after explicit clear. Repeated
+            # inverse/forward arithmetic must not cross a native encoding boundary.
+            target = tuple(self._actuator)
         kd = state['extra']['driver'].get('applied_kd', self.raw.kd)
         torque = self.feedforward.evaluate(target, dq, state, sample, self.raw.kp, kd, self._feedforward_dt, q)
         torque = [a+b for a, b in zip(torque, braking)]
@@ -485,6 +635,7 @@ class TrackingBackend:
 
     def read(self):
         state = self.raw.read()
+        state['extra']['hold_reference'] = self.hold_reference_status()
         state['extra']['firmware_joint_session'] = self.firmware_session()
         if self._firmware_phase != 'mit':
             return state  # Keep raw output feedback, never reconstruct a zero-band value here.
@@ -541,6 +692,8 @@ class TrackingBackend:
 
     def command_freedrive(self):
         with self._command_lock:
+            if self._hold_reference is not None:
+                raise RuntimeError('Clear the local hold reference before freedrive')
             if self._holding:
                 raise RuntimeError('Hardware hold handoff is in progress')
             sample = self.receiver.sample()
@@ -584,6 +737,9 @@ class TrackingBackend:
         state = self.raw.read()
         if enabled and state['enabled'] and state['command_ready']:
             return
+        if enabled and self._hold_reference is not None:
+            self.raw.require_disabled_tuning()
+            self._reset_disabled_hold_reference()
         if enabled:
             sample = self.receiver.sample()
             sample.validate()
@@ -597,8 +753,18 @@ class TrackingBackend:
             self._queue_checkpoint()
         else:
             self.raw.enable(False)
+            if self._hold_reference is not None:
+                self.raw.require_disabled_tuning()
+                self._reset_disabled_hold_reference()
             self._firmware_phase = 'mit'  # Explicitly confirmed power-off; next enable captures a new target.
             self._firmware_error = None
+
+    def _reset_disabled_hold_reference(self):
+        self._hold_reference = None
+        self._hold_reference_revision += 1
+        self._hold_reference_context = dict(action='confirmed_disabled_clear', captured_unix=time.time())
+        self._nominal = list(self.mapper.to_joints([a-b for a,b in zip(self._actuator, self.integral.bias)]))
+        self._queue_checkpoint()
 
     def hold(self):
         if self._firmware_phase != 'mit':
@@ -662,6 +828,8 @@ class TrackingBackend:
         return sample
 
     def switch_firmware_mode(self, mode):
+        if self._hold_reference is not None:
+            raise RuntimeError('Clear the local hold reference before firmware handoff')
         if mode not in ('joint_stream', 'hold', 'mit'):
             raise ValueError('Experimental mode must be joint_stream, hold or mit')
         with self._command_lock:
