@@ -34,7 +34,7 @@ def main():
     parser.add_argument("--tcp-position-tolerance", type=float, help="additional measured TCP position tolerance for movel/movec, m")
     parser.add_argument("--control-profile", default=str(Path(__file__).parent/"assets/position_control.yaml"),
                         help="kp/kd and optional friction_scale YAML; 'source' restores original arm settings")
-    parser.add_argument("--workspace", default=os.environ.get("PIPER_WORKSPACE", str(Path.home()/"Documents/Piper_workspace")))
+    parser.add_argument("--workspace", default=os.environ.get("PIPER_WORKSPACE", str(Path(__file__).resolve().parents[1]/"vendor/Piper_workspace")))
     parser.add_argument("--arm", default="arm_2")
     parser.add_argument("--arm-config", help="simulation: reuse arm YAML gains and fitted gravity/friction models")
     parser.add_argument("--launch-driver", action="store_true", help="explicitly launch existing ROS CAN driver (auto-enables)")

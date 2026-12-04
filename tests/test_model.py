@@ -10,8 +10,7 @@ from piper_control.backends.simulation import SimulationBackend
 
 def test_fk_matches_reused_driver_and_jacobian(monkeypatch):
     upstream = Path(__file__).parents[1] / "vendor/Piper_workspace/src/piper_x_driver"
-    if not upstream.exists():
-        upstream = Path.home() / "Documents/Piper_workspace/src/piper_x_driver"
+    assert upstream.is_dir(), "vendored driver source is required"
     monkeypatch.syspath_prepend(str(upstream))
     from piper_x_driver.gravity import forward_kinematics
 

@@ -128,10 +128,12 @@ install(FILES README.md CAN_PROTOCOL.md
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_cpp_driver test/test_cpp_driver.cpp
-    ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../config/examples)
+    ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../config/examples
+      ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1)
   target_link_libraries(test_cpp_driver piper_x_driver_core)
   ament_add_gtest(test_mit_adoption test/test_mit_adoption.cpp
-    ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../config/examples)
+    ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../config/examples
+      ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1)
   target_link_libraries(test_mit_adoption piper_x_driver_core)
 endif()
 

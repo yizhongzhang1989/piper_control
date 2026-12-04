@@ -46,6 +46,16 @@
 namespace piper_x_driver {
 namespace {
 
+// These fixtures deliberately reuse driver service names. Never join a production domain,
+// including when this executable is invoked directly rather than through CTest.
+void require_isolated_ros() {
+  const char * domain = std::getenv("ROS_DOMAIN_ID");
+  const char * localhost = std::getenv("ROS_LOCALHOST_ONLY");
+  if (!domain || std::string(domain) != "198" || !localhost || std::string(localhost) != "1") {
+    throw std::runtime_error("Driver tests require ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1");
+  }
+}
+
 struct DatagramPair {
   int fd[2]{-1, -1};
   ~DatagramPair() {
@@ -945,6 +955,7 @@ TEST(PiperXDriverCppTest, PreparedDriverWarmsFromRosAndLiveCanWithoutPublishingA
     return true;
   });
   StopOnExit finish{stop};
+  require_isolated_ros();
   if (!rclcpp::ok()) rclcpp::init(0,nullptr);
   auto arm = std::make_unique<SocketCanArm>("testcan0", SocketCanArm::Access::Prepared);
   auto * raw = arm.get();
@@ -1021,6 +1032,7 @@ TEST(PiperXDriverCppTest, PreparedDriverWarmsFromRosAndLiveCanWithoutPublishingA
 }
 
 TEST(PiperXDriverCppTest, ReadOnlyDriverPublishesFeedbackWithoutControlInterfacesOrShutdownMotion) {
+  require_isolated_ros();
   if (!rclcpp::ok()) rclcpp::init(0, nullptr);
   auto mock = std::make_unique<MockArm>("can0");
   MockArm * arm = mock.get();
@@ -1093,6 +1105,7 @@ TEST(PiperXDriverCppTest, MitReadyClearsOnFeedbackLossAndServiceReenters) {
   EXPECT_THROW(ctrl.watchdog(false), std::invalid_argument);
   EXPECT_FALSE(ctrl.mit_ready);
 
+  require_isolated_ros();
   if (!rclcpp::ok()) rclcpp::init(0, nullptr);
   auto mock = std::make_unique<MockArm>();
   auto * raw = mock.get();
@@ -1212,6 +1225,7 @@ TEST(PiperXDriverCppTest, ProtocolMoveBatchesPreserveModeAndFrameOrder) {
 }
 
 TEST(PiperXDriverCppTest, DriverNodeServicesCommandsAndShutdownToDrag) {
+  require_isolated_ros();
   if (!rclcpp::ok()) {
     rclcpp::init(0, nullptr);
   }
@@ -1314,6 +1328,7 @@ TEST(PiperXDriverCppTest, DriverNodeServicesCommandsAndShutdownToDrag) {
 }
 
 TEST(PiperXDriverCppTest, JointStreamRosServicePublishesTargetAndRejectsLateCommands) {
+  require_isolated_ros();
   if (!rclcpp::ok()) {
     int argc = 0;
     rclcpp::init(argc, nullptr);
@@ -1596,6 +1611,7 @@ TEST(PiperXDriverCppTest, ControllerAdaptiveStiffnessStictionGripperAndWrenchLaw
 }
 
 TEST(PiperXDriverCppTest, EffectorCalibrationSafetyGatesAndConfigureProtocol) {
+  require_isolated_ros();
   if (!rclcpp::ok()) {
     rclcpp::init(0, nullptr);
   }

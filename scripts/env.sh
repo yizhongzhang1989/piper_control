@@ -6,13 +6,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 fi
 PIPER_CONTROL_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)" || return
 if [[ -z "${PIPER_WORKSPACE:-}" ]]; then
-    if [[ -f "$PIPER_CONTROL_ROOT/vendor/Piper_workspace/install/local_setup.bash" ]]; then
-        export PIPER_WORKSPACE="$PIPER_CONTROL_ROOT/vendor/Piper_workspace"
-    elif [[ -f "$HOME/Documents/Piper_workspace/install/local_setup.bash" ]]; then
-        export PIPER_WORKSPACE="$HOME/Documents/Piper_workspace"
-    else
-        export PIPER_WORKSPACE="$PIPER_CONTROL_ROOT/vendor/Piper_workspace"
-    fi
+    export PIPER_WORKSPACE="$PIPER_CONTROL_ROOT/vendor/Piper_workspace"
 fi
 source /opt/ros/humble/setup.bash || return
 if [[ -f "$PIPER_CONTROL_ROOT/.runtime/ros_deps/opt/ros/humble/share/control_msgs/local_setup.bash" ]]; then
