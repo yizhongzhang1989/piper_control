@@ -10,6 +10,8 @@ import json
 import threading
 import time
 
+from robot_runtime_common.serialization import json_scalar
+
 
 class RosBridge:
     def __init__(self, controller, namespace="/robot", rate_hz=200.0):
@@ -36,7 +38,18 @@ class RosBridge:
         self._context = Context()
         rclpy.init(context=self._context, signal_handler_options=SignalHandlerOptions.NO)
         self.node = rclpy.create_node("robot_interface", namespace=namespace, context=self._context)
+        from robot_runtime_common.parameters import ParameterSpec
+        from robot_status_redis.parameters import configure
+        from robot_status_redis.mirror import create_mirror
+        self._parameters = configure(self.node, {
+            "publish_hz": ParameterSpec(float(rate_hz), minimum=1.0, maximum=1000.0),
+            "robot_namespace": ParameterSpec(namespace, choices=(namespace,)),
+        })
+        rate_hz = self._parameters["publish_hz"]
+        self._state_mirror = create_mirror(self.node, self._parameters)
         self._group = ReentrantCallbackGroup()
+        from robot_application_toolkit.ros_control import RosControlServer
+        self._control_server = RosControlServer(self.node, controller, callback_group=self._group)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self._joint_pub = self.node.create_publisher(JointState, "joint_states", qos)
         self._pose_pub = self.node.create_publisher(PoseStamped, "tcp_pose", qos)
@@ -231,7 +244,9 @@ class RosBridge:
             self._pose_pub.publish(pose)
             if time.monotonic() - self._last_json >= 0.05:
                 message = self._String()
-                message.data = json.dumps(state, allow_nan=False)
+                message.data = json.dumps(state, allow_nan=False, default=json_scalar)
+                if self._state_mirror:
+                    self._state_mirror.publish(state)
                 self._state_pub.publish(message)
                 self._last_json = time.monotonic()
         except (ValueError, KeyError, TypeError) as error:
@@ -244,6 +259,10 @@ class RosBridge:
         self._executor.shutdown(timeout_sec=2.0)
         self._thread.join(timeout=2.0)
         self._server.destroy()
+        self._control_server.close()
+        if self._state_mirror:
+            self._state_mirror.close()
+        self._parameters.close()
         self.node.destroy_node()
         if self._context.ok():
             self._context.shutdown()

@@ -39,10 +39,16 @@ def main():
     parser.add_argument("--arm-config", help="simulation: reuse arm YAML gains and fitted gravity/friction models")
     parser.add_argument("--launch-driver", action="store_true", help="explicitly launch existing ROS CAN driver (auto-enables)")
     parser.add_argument("--ros", action="store_true", help="expose standard ROS2 interfaces in /robot")
+    parser.add_argument("--ros-namespace", default="/robot", help="independent unified ROS namespace")
     parser.add_argument("--tcp-offset", type=float, nargs=3, default=(0.,0.,.16), metavar=("X", "Y", "Z"))
     parser.add_argument("--tcp-orientation", type=float, nargs=4, default=(0.,0.,0.,1.), metavar=("QX", "QY", "QZ", "QW"))
     parser.add_argument("--end-effector", choices=("bare", "gripper", "gripper_with_wrench", "teaching_handle"), default=None)
-    args = parser.parse_args()
+    import sys
+    cli_arguments = None
+    if "--ros-args" in sys.argv:
+        from rclpy.utilities import remove_ros_args
+        cli_arguments = remove_ros_args()[1:]
+    args = parser.parse_args(cli_arguments)
     if args.backend == "hardware" and args.arm_config:
         parser.error("--arm-config is for simulation; hardware uses --workspace and --arm configuration")
     if not 1 <= args.rate <= 200 or not all(math.isfinite(x) and x > 0 for x in (
@@ -110,7 +116,7 @@ def main():
     try:
         if args.ros:
             from .ros_bridge import RosBridge
-            bridge = RosBridge(controller)
+            bridge = RosBridge(controller, namespace=args.ros_namespace)
         import uvicorn
         uvicorn.run(create_app(controller, bridge), host=args.host, port=args.port)
     finally:
