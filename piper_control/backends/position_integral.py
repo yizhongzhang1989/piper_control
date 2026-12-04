@@ -1,4 +1,5 @@
 """Bounded slow position-error correction for residual load/friction bias."""
+import copy
 import math
 
 from .motor_feedback import _six
@@ -114,6 +115,22 @@ class PositionIntegral:
         self._anchors = [None]*6
         self.velocity_gated = False
         self.unwinding = (False,)*6
+
+    def recentered(self, axes):
+        """Return a detached copy with selected residual state cleared.
+
+        The caller must transfer the selected bias into a durable hold reference
+        before adopting the returned copy. The current integrator is unchanged.
+        """
+        if (not isinstance(axes, (list, tuple)) or len(axes) != 6
+                or any(type(value) is not bool for value in axes)):
+            raise ValueError('Integral recenter axes require six booleans')
+        result = copy.deepcopy(self)
+        result.bias = tuple(0. if selected else value for selected, value in zip(axes, self.bias))
+        result.motor_lead = tuple(0. if selected else value for selected, value in zip(axes, self.motor_lead))
+        result._anchors = [None if selected else value for selected, value in zip(axes, self._anchors)]
+        result.unwinding = tuple(False if selected else value for selected, value in zip(axes, self.unwinding))
+        return result
 
     def apply(self, positions):
         return tuple(q+b for q, b in zip(_six(positions), self.bias))

@@ -86,6 +86,7 @@ class HoldReference(Request):
     native_identity: dict
     expected_actuator_target: Annotated[list[Annotated[float, Field(strict=True, allow_inf_nan=False)]], Field(min_length=6, max_length=6)]
     excursion_limit_rad: Annotated[float, Field(strict=True, ge=.001, le=.15, allow_inf_nan=False)] = .15
+    recenter_integral: Annotated[list[StrictBool], Field(min_length=6, max_length=6)] | None = None
 
 
 class HoldingProbe(Request):

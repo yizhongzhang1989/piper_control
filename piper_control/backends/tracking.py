@@ -149,6 +149,8 @@ class TrackingBackend:
     change the displayed nominal target but cannot change the actuator target.
     """
 
+    supports_hold_reference_integral_recenter = True
+
     def __init__(self, raw, settings, *, receiver=None, feedforward=None, state_path=None):
         from piper_control.hold_guardian import state_directory
 
@@ -453,19 +455,29 @@ class TrackingBackend:
         if self._hold_reference:
             self._hold_reference.apply(_six(positions), self.mapper.offset, self.integral.bias)
 
-    def rebase_hold_reference(self, action, native_identity, expected_actuator_target, excursion_limit_rad=.15):
+    def rebase_hold_reference(self, action, native_identity, expected_actuator_target, excursion_limit_rad=.15,
+                             *, recenter_integral=None):
         """Explicit metadata-only capture/clear, serialized by the owning controller.
 
-        The actuator anchor is authoritative. No raw command, gain, frame,
-        encoder mapping or integral mutation occurs here.
+        The actuator anchor is authoritative. No raw command, gain, frame or
+        encoder mapping changes. Optional selected integral recentering transfers
+        its existing support into the reference in the same durable transaction.
         """
         from .hold_reference import HoldReference
         from .hold_gain_preflight import _six as strict_six
         from .retained_gain_observation import NativeGainWitness, identify_retained_gains
         if action not in ('capture', 'clear'):
             raise ValueError('Hold reference action must be capture or clear')
+        axes = [False]*6 if recenter_integral is None else recenter_integral
+        if (not isinstance(axes, (list, tuple)) or len(axes) != 6
+                or any(type(value) is not bool for value in axes)):
+            raise ValueError('Integral recenter axes require six booleans')
+        if any(axes) and action != 'capture':
+            raise ValueError('Integral recentering requires reference capture')
         expected = strict_six(expected_actuator_target)
         with self._command_lock:
+            if any(axes) and self._hold_reference is not None:
+                raise RuntimeError('Clear the local hold reference before recentering integral support')
             witness = NativeGainWitness(native_identity)
             observation = self.frozen_hold_observation()
             state = observation['state']
@@ -505,17 +517,26 @@ class TrackingBackend:
             output = _six(observation['output_positions'])
             if max(abs(a-b) for a,b in zip(output, _six(state['positions']))) > .0003:
                 raise RuntimeError('Native and passive output observations disagree')
+            integral = self.integral
+            if any(axes):
+                integral = self.integral.recentered(axes)
             reference = (HoldReference(output_origin=output, actuator_origin=self._actuator,
-                                       mapping_origin=self.mapper.offset, integral_origin=self.integral.bias,
+                                       mapping_origin=self.mapper.offset, integral_origin=integral.bias,
                                        excursion_limit=excursion_limit_rad) if action == 'capture' else None)
+            if any(axes) and any(selected and abs(value)+integral.limit > .2
+                                 for selected, value in zip(axes, reference.compensation)):
+                raise ValueError('Recentered support plus full residual integral must remain within 0.2 rad')
             nominal = (list(output) if reference else
                        list(self.mapper.to_joints([a-b for a,b in zip(self._actuator, self.integral.bias)])))
             revision = self._hold_reference_revision + 1
             context = dict(action=action, native_identity=dict(native_identity), captured_unix=time.time(),
                            previous_nominal=list(self._nominal), output_positions=list(output),
                            actuator_target=list(self._actuator))
+            if any(axes):
+                context['integral_recenter'] = dict(axes=list(axes), before_bias=list(self.integral.bias),
+                                                   after_bias=list(integral.bias), support_limit_rad=.2)
             payload = dict(self._pending, nominal_target=nominal, actuator_target=list(self._actuator),
-                           offset=list(self.mapper.offset), tracking_bias=list(self.integral.bias),
+                           offset=list(self.mapper.offset), tracking_bias=list(integral.bias),
                            hold_reference=reference.to_dict() if reference else None,
                            hold_reference_revision=revision, hold_reference_context=context)
             witness.check()
@@ -529,6 +550,13 @@ class TrackingBackend:
                     stream.flush()
                     os.fsync(stream.fileno())
                 temporary.replace(self._path)
+                # Runtime settings retain this integrator's identity. Adopt only
+                # the prepared residual state after durable replacement; do not
+                # leave settings bound to a discarded integrator.
+                self.integral.bias = integral.bias
+                self.integral.motor_lead = integral.motor_lead
+                self.integral._anchors = integral._anchors
+                self.integral.unwinding = integral.unwinding
                 self._hold_reference = reference
                 self._hold_reference_revision = revision
                 self._hold_reference_context = context

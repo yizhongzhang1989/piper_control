@@ -3,7 +3,7 @@
 `experimental_hold_reference` is an explicit leased operation for small motions from a
 stationary, supported MIT hold. It records the measured output joints as a local command
 origin while retaining the exact actuator target. It does not change encoder feedback,
-TCP frames, mapping offsets, integral bias, gains or firmware mode. Capture and clear
+TCP frames, mapping offsets, gains or firmware mode. By default integral bias is also unchanged. Capture and clear
 send no actuator commands, and never complete or rewrite a motion result.
 
 The retained support compensation is a local hypothesis, not a gravity calibration or
@@ -35,6 +35,32 @@ commands use `a = a0 + ((q-q0) + (m-m0) + (b-b0))`. The captured compensation
 0.001–0.15 rad per joint. Planned paths check exact spline position extrema before
 admission; joint/pose streaming checks its goal, and the backend rechecks each command
 before correction or gain updates. Unbounded twist streaming is unavailable while active.
+
+## Optional residual integral recentering
+
+The separate capability `experimental_hold_reference_integral_recenter` permits
+`recenter_integral=[false, false, true, false, false, false]` on an explicit `capture`
+request. The Python/ROS client accepts the same keyword. Omission preserves the original
+request and behavior; values must be exactly six booleans. A selected axis transfers its
+existing bias into the captured support compensation and starts its residual integral at
+zero. Unselected bias and integral history are retained. The actuator anchor, measured
+coordinates, gains, integral limits and old motion result do not change.
+
+This operation requires an inactive reference in addition to the ordinary capture gates.
+It is rejected for `clear`. Before publication, each selected axis must satisfy
+`abs(captured_compensation) + integral.limit <= 0.2 rad`, reserving the full signed
+residual range within the existing support bound. Repeated capture cannot accumulate
+unbounded support. No automatic recentering occurs on saturation, motion, stop or restart.
+Existing held support remains a local hypothesis; transferring bias does not validate
+its physical cause or improve motion precision by itself.
+
+The new reference and selected zero biases are persisted together before adopting either
+in memory. Selected motor-lead anchors and unwind flags are reset on a detached integral
+copy; a rejected request or failed persistence leaves all live integral state unchanged.
+State context records the selected axes and before/after bias. A lost response must be
+resolved by reading this context and revision, without retrying the operation. Stop,
+release and reconnect retain the transferred support and exact actuator target; they do
+not restore the old bias or issue a new movement.
 
 ## Stop, clearing and reconnect
 

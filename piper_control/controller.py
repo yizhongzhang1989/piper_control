@@ -174,7 +174,8 @@ class RobotController:
         if callable(validate):
             validate(positions)
 
-    def hold_reference(self, action, native_identity, expected_actuator_target, excursion_limit_rad=.15):
+    def hold_reference(self, action, native_identity, expected_actuator_target, excursion_limit_rad=.15,
+                       *, recenter_integral=None):
         with self._lock:
             self._require_idle('capturing a hold reference')
             self._ready()
@@ -187,7 +188,10 @@ class RobotController:
             capture = getattr(self.backend, 'rebase_hold_reference', None)
             if not callable(capture):
                 raise RuntimeError('This backend has no local hold reference')
-            result = capture(action, native_identity, expected_actuator_target, excursion_limit_rad)
+            if recenter_integral is not None and not getattr(self.backend, 'supports_hold_reference_integral_recenter', False):
+                raise RuntimeError('This backend has no integral recenter capability')
+            options = {} if recenter_integral is None else dict(recenter_integral=recenter_integral)
+            result = capture(action, native_identity, expected_actuator_target, excursion_limit_rad, **options)
             self._q = np.asarray(result['nominal_target'], dtype=float)
             self._epoch += 1
             # Existing motion history and physical feedback are unchanged.
@@ -536,6 +540,8 @@ class RobotController:
             data['capabilities'].append('experimental_holding_probe')
         if callable(getattr(self.backend, 'rebase_hold_reference', None)):
             data['capabilities'].append('experimental_hold_reference')
+            if getattr(self.backend, 'supports_hold_reference_integral_recenter', False):
+                data['capabilities'].append('experimental_hold_reference_integral_recenter')
         data['frames'] = self.frames()
         data['capabilities'] += ['tool_configuration', 'reference_frame', 'control_lease']
         gripper = self.backend.read().get('gripper', {})
