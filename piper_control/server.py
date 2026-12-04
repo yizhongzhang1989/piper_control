@@ -73,6 +73,14 @@ class HoldingStiffness(Request):
     native_identity: dict
 
 
+class AcceptHoldingGains(Request):
+    experiment_id: str
+    target_kp: Annotated[list[Positive], Field(min_length=6, max_length=6)]
+    target_kd: Annotated[list[Positive], Field(min_length=6, max_length=6)]
+    native_identity: dict
+    observation_s: Annotated[float, Field(ge=5, le=20, allow_inf_nan=False)] = 5.
+
+
 class HoldingProbe(Request):
     joint: Annotated[int, Field(strict=True,ge=1,le=6)]
     direction: Annotated[int, Field(strict=True,ge=-1,le=1)]
@@ -247,6 +255,10 @@ def create_app(controller, ros_bridge=None):
     @app.post('/api/experimental/holding-stiffness-reduction')
     def holding_stiffness_reduction(req: HoldingStiffness):
         return controller.holding_stiffness_reduction(**req.model_dump())
+
+    @app.post('/api/experimental/holding-gains/accept')
+    def holding_gains_accept(req: AcceptHoldingGains):
+        return controller.holding_gains_accept(**req.model_dump())
 
     @app.post("/api/movej")
     def movej(req: MoveJ):

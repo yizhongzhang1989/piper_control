@@ -58,6 +58,36 @@ def read_intent(path, identity):
             raise ValueError('Saved damping command set is incomplete or inconsistent')
     elif 'gain_observation' in record:
         raise ValueError('Declared gain observations require intent schema 2')
+    completed = record.get('completed_transition')
+    if completed is not None:
+        if (not isinstance(completed,dict) or completed.get('restoring') is not False
+                or type(completed.get('completed_unix')) not in (int,float)
+                or not math.isfinite(completed['completed_unix'])):
+            raise ValueError('Invalid completed gain transition')
+        pair = dict(kp=list(_six(completed['kp'])),kd=list(_six(completed['kd'])))
+        if (any(not 0 < v <= 500 for v in pair['kp'])
+                or any(not .0001 <= v <= 100 for v in pair['kd'])):
+            raise ValueError('Invalid completed gain values')
+        if 'gain_observation' in record:
+            if pair != record['gain_observation']['candidates'][-1]:
+                raise ValueError('Completed gains do not match the declared trial endpoint')
+        elif pair['kp'] != list(kp) or max(abs(a-b) for a,b in zip(pair['kd'],kd)) > 1:
+            raise ValueError('Completed damping gains exceed the original trial')
+    accepted = record.get('accepted')
+    if accepted is not None:
+        if (not isinstance(accepted,dict) or record['requires_restore'] or completed is None
+                or any(accepted.get(k)!=completed[k] for k in ('kp','kd'))
+                or type(accepted.get('observation_s')) not in (int,float)
+                or not 5 <= accepted['observation_s'] <= 20
+                or type(accepted.get('observed_s')) not in (int,float)
+                or not math.isfinite(accepted['observed_s'])
+                or accepted['observed_s'] < accepted['observation_s']):
+            raise ValueError('Invalid accepted gain evidence')
+        validate_native_identity(accepted['native_identity'])
+        monitor=accepted['monitor']
+        if (monitor.get('armed') is not True or monitor.get('ready') is not True
+                or monitor.get('limit_rad_s') != .02 or monitor.get('event') is not None):
+            raise ValueError('Accepted gain monitoring evidence is inconsistent')
     return record
 
 
@@ -67,6 +97,8 @@ class HoldingDamping:
         self.path = self.b.holding_damping_path()
         self.record = None
         self.active = self.locked = False
+        self.accepting = False
+        self.acceptance = None
         self.status, self.error = 'inactive', None
         self.pending_since = None
         self.guard_metrics = None
@@ -78,7 +110,8 @@ class HoldingDamping:
                 self.record = record
                 self.gain_observation = record.get('gain_observation')
                 self.locked = record['requires_restore'] is not False
-                self.status = 'recovery_required' if self.locked else 'restored'
+                self.status = ('recovery_required' if self.locked else
+                               'accepted' if record.get('accepted') else 'restored')
             except Exception as exc:
                 self.locked = True
                 self.status, self.error = 'recovery_required', str(exc)
@@ -90,12 +123,17 @@ class HoldingDamping:
     def varying_stiffness(self):
         return self.gain_observation is not None and 'target_kp' in self.gain_observation
 
+    @property
+    def monitored_recovery(self):
+        return self.varying_stiffness or bool(self.record and self.record.get('acceptance_requested'))
+
     def require_clear(self):
         if self.locked:
             raise RuntimeError('Holding damping experiment requires explicit restore before ordinary control')
 
     def snapshot(self):
         return dict(available=True, active=self.active, requires_restore=self.locked,
+                    accepting=self.accepting, acceptance=copy.deepcopy(self.acceptance),
                     kind='stiffness' if self.varying_stiffness else 'damping',
                     original_kp=None if self.record is None else self.record['kp'],
                     requested_kp=list(self.b.raw.kp), confirmed_kp=getattr(self,'confirmed_kp',None),
@@ -282,6 +320,7 @@ class HoldingDamping:
             raise
         self.record = record
         self.active = self.locked = True
+        self.accepting,self.acceptance = False,None
         self.status, self.error = 'ramping', None
         if self.varying_stiffness:
             try:self.b.configure_velocity_guard(.02)
@@ -305,7 +344,7 @@ class HoldingDamping:
                 raise RuntimeError('Explicit restore cannot change the saved hold target or frames')
             self._prepare_ramp(value,self.record['original_kd'],duration_s,True,
                                self.record['kp'] if self.varying_stiffness else None)
-            if self.varying_stiffness:
+            if self.monitored_recovery:
                 self.b.configure_velocity_guard(None)
                 self.b.configure_velocity_guard(.02)
                 self.c._velocity_guard_event=None
@@ -316,7 +355,7 @@ class HoldingDamping:
     def _finish_restore(self, status='restored'):
         record = dict(self.record,requires_restore=False,restored_unix=time.time())
         self._persist(record)  # Failure retains the in-memory lock and pending intent.
-        if self.varying_stiffness:
+        if self.monitored_recovery:
             self.b.configure_velocity_guard(None)
             self.c._velocity_guard_event=None
         self.record = record
@@ -325,9 +364,103 @@ class HoldingDamping:
         if status=='restored_disabled':self.confirmed,self.confirmed_kp,self.pending_since=None,None,None
         self._invalidate_settings()
 
+    def accept(self, experiment_id, target_kp, target_kd, native_identity, observation_s=5.):
+        """Explicitly adopt a completed trial; no new gain/position command is issued.
+
+        The durable trial remains locked until a fresh received-frame monitored
+        hold window completes. Interrupted or unacknowledged trials still require
+        restore. This is runtime configuration acceptance, not accuracy validation.
+        """
+        if (not self.locked or self.active or self.record is None
+                or experiment_id != self.record['id']):
+            raise RuntimeError('Acceptance requires this inactive saved gain experiment')
+        completed = self.record.get('completed_transition')
+        selected = dict(kp=list(_six(target_kp)),kd=list(_six(target_kd)))
+        if (not isinstance(completed,dict) or completed.get('restoring') is not False
+                or any(completed.get(k) != v for k,v in selected.items()) or self.error):
+            raise RuntimeError('Only a recorded completed gain transition can be accepted')
+        if (type(observation_s) not in (int,float) or not math.isfinite(observation_s)
+                or not 5 <= observation_s <= 20 or not self.b.velocity_guard_available):
+            raise ValueError('Acceptance requires 5..20 seconds and received-frame monitoring')
+        witness = NativeGainWitness(native_identity)
+        witness.check()
+        value = self._observe()
+        if (self._anchor(value) != self.record['anchor'] or not self._acknowledged(value)
+                or not near(selected['kp'],self.b.raw.kp) or not near(selected['kd'],self.b.raw.kd)
+                or max(map(abs,value['motor_velocity'])) > .005):
+            raise RuntimeError('Acceptance requires the confirmed unchanged stationary trial hold')
+        monitor = self.b.velocity_guard_status()
+        if monitor['armed'] and (not self.varying_stiffness or monitor['limit_rad_s'] != .02
+                                 or monitor['event'] is not None):
+            raise RuntimeError('Unrelated or faulted velocity monitor cannot be accepted')
+        request = dict(experiment_id=experiment_id,**selected,native_identity=copy.deepcopy(native_identity),
+                       observation_s=float(observation_s),requested_unix=time.time(),
+                       scope='runtime gain acceptance; not physical accuracy or collision validation')
+        record = dict(self.record,acceptance_requested=request)
+        self._persist(record)
+        self.record = record
+        self.acceptance = request
+        self.acceptance_witness = witness
+        self.acceptance_measured = list(value['state']['positions'])
+        self.acceptance_motor = list(value['motor_positions'])
+        self.acceptance_effort = list(value['state']['efforts'])
+        self.acceptance_started = None
+        self.acceptance_requested_at = self.clock()
+        self.active = self.accepting = True
+        self.status,self.error = 'verifying_acceptance',None
+        try:
+            if not monitor['armed']:self.b.configure_velocity_guard(.02)
+            self.acceptance_generation = self.b.velocity_guard_status()['generation']
+        except Exception as exc:
+            self.stop(str(exc))
+            raise
+        self._invalidate_settings()
+        return self.snapshot()
+
+    def _acceptance_tick(self, now):
+        try:
+            self.acceptance_witness.check()
+            monitor = self.b.velocity_guard_status()
+            if (not monitor['armed'] or monitor['limit_rad_s'] != .02
+                    or monitor['generation'] != self.acceptance_generation or monitor['event'] is not None):
+                raise RuntimeError('Gain acceptance velocity monitoring failed or changed')
+            if not monitor['ready']:
+                if self.clock()-self.acceptance_requested_at > 1:
+                    raise RuntimeError('Gain acceptance feedback acknowledgement timed out')
+                return
+            value = self._observe()
+            if (self._anchor(value) != self.record['anchor'] or not self._acknowledged(value)
+                    or not near(self.b.raw.kp,self.acceptance['kp'])
+                    or not near(self.b.raw.kd,self.acceptance['kd'])):
+                raise RuntimeError('Gain acceptance held commands changed')
+            if (not near(value['state']['positions'],self.acceptance_measured,.002)
+                    or not near(value['motor_positions'],self.acceptance_motor,.002)
+                    or not near(value['state']['efforts'],self.acceptance_effort,.3)):
+                raise RuntimeError('Gain acceptance stationary observation exceeded bounds')
+            if self.acceptance_started is None:self.acceptance_started=now
+            elapsed = now-self.acceptance_started
+            self.acceptance['observed_s'] = elapsed
+            if elapsed < self.acceptance['observation_s']:return
+            accepted = dict(self.acceptance,completed_unix=time.time(),monitor=copy.deepcopy(monitor))
+            # Clearing the monitor cannot change the held actuator command. A
+            # persistence failure keeps the ordinary-control lock in memory and
+            # the previous recovery intent on disk; never silently resume motion.
+            self.b.configure_velocity_guard(None)
+            record = dict(self.record,requires_restore=False,accepted=accepted)
+            self._persist(record)
+            self.record = record
+            self.c._velocity_guard_event = None
+            self.active = self.accepting = self.locked = False
+            self.status,self.error = 'accepted',None
+            self._invalidate_settings()
+        except Exception as exc:
+            self.stop(str(exc))
+            raise
+
     def stop(self, reason='stopped'):
         if self.active:
             self.active = False
+            self.accepting = False
             self.status, self.error = 'held_requires_restore', reason
             self._invalidate_settings()
         # No rollback, command or file update: durable original intent remains.
@@ -384,6 +517,8 @@ class HoldingDamping:
     def tick(self, now):
         if not self.locked:
             return
+        if self.accepting:
+            return self._acceptance_tick(now)
         if not self.active:
             value = self._observe()
             if self.record is None or self._anchor(value) != self.record['anchor']:
@@ -394,7 +529,7 @@ class HoldingDamping:
             return
         if self.active:
             try:
-                if self.varying_stiffness:
+                if self.monitored_recovery:
                     guard=self.b.velocity_guard_status()
                     if not guard['armed'] or guard['limit_rad_s']!=.02 or guard['event'] is not None:
                         raise RuntimeError('Stiffness trial velocity monitor stopped or lost')
@@ -412,7 +547,13 @@ class HoldingDamping:
                 self.pending_since = None
                 if self.fraction >= 1:
                     if self.restoring:self._finish_restore()
-                    else:self.active,self.status = False,'held_requires_restore'
+                    else:
+                        record = dict(self.record,completed_transition=dict(
+                            restoring=False,kp=list(self.b.raw.kp),kd=list(self.b.raw.kd),
+                            completed_unix=time.time()))
+                        self._persist(record)
+                        self.record = record
+                        self.active,self.status = False,'held_requires_restore'
                     return
                 if self.gain_observation is not None:
                     if now-self.last_advance < self.sequence_interval:return

@@ -331,7 +331,7 @@ class RobotController:
     def holding_damping(self, target_kd=None, duration_s=4., *, restore=False, disabled_reset=False, native_identity=None, target_kp=None, stiffness_reduction=False):
         with self._lock:
             self.control_lease.require()
-            if not (restore and self._holding_damping is not None and self._holding_damping.varying_stiffness):
+            if not (restore and self._holding_damping is not None and self._holding_damping.monitored_recovery):
                 self._require_velocity_guard_disabled()
             lease = self.control_lease.snapshot()
             if not lease['active'] or lease['remaining_s'] < 1.5:
@@ -368,6 +368,20 @@ class RobotController:
             return self.holding_damping(list(self.backend.raw.kd),duration_s,
                                         native_identity=native_identity,target_kp=target_kp,
                                         stiffness_reduction=True)
+
+    def holding_gains_accept(self, experiment_id, target_kp, target_kd, native_identity, observation_s=5.):
+        with self._lock:
+            self.control_lease.require()
+            if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                raise RuntimeError('Gain acceptance requires an exclusive lease with 1.5 seconds remaining')
+            self._require_idle('accepting completed holding gains',allow_damping=True)
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no holding gain acceptance')
+            self._tracking(False)
+            result = self._holding_damping.accept(experiment_id,target_kp,target_kd,
+                                                  native_identity,observation_s)
+            self._mode,self._error = 'gain_hold',None
+            return result
 
     def start_calibration(self, **config):
         from .calibration import CalibrationJob
@@ -476,6 +490,7 @@ class RobotController:
         if self._holding_damping is not None and getattr(self.backend,'velocity_guard_available',False):
             data['capabilities'].append('experimental_holding_stiffness')
             data['capabilities'].append('experimental_holding_stiffness_reduction')
+            data['capabilities'].append('experimental_holding_gains_accept')
         if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):
             data['capabilities'].append('experimental_holding_probe')
         data['frames'] = self.frames()

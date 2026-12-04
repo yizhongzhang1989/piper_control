@@ -110,7 +110,7 @@ Python：`robot.freedrive(True)` / `robot.freedrive(False)`；ROS 2：`/robot/fr
 0.01 Nm，相对原阻尼不超过 0.1 Nm。这项计算不等于测得接触力或稳定性证明。
 
 `state.holding_damping` 区分 `requested_kd`、`confirmed_kd` 和
-`acknowledgement_pending`；`active` 仅指渐变进行中。到达目标后仍为
+`acknowledgement_pending`；`active` 表示渐变或采用复核正在进行。到达目标后仍为
 `requires_restore=true`，普通运动、夹爪、拖动、坐标、标定及参数变更继续被拒绝。
 停止、租约过期或 API 正常关闭会停止渐变，保留最后请求值，不自动返回原阻尼；
 发布异常可能无法确定该值是否已生效，应检查原生确认。失去有效反馈时由原生持续
@@ -548,3 +548,25 @@ completed / aborted`、转换时间、错误、原状态和监测证据。停止
 有界指令事务完成，`physical_precision_accepted` 始终为 false。当前真机首轮在
 基线开始时因时间戳竞争中止，未发送补偿；软件问题已修复。停止后仍记录到 J4
 速度峰值 0.103 rad/s，当前静止条件尚未通过，没有稳定性或精度收益结论。
+
+
+## 显式采用已完成的保持增益试验
+
+`experimental_holding_gains_accept` 能力提供
+`POST /api/experimental/holding-gains/accept`，请求必须包含本次试验 `experiment_id`、
+已完成端点的六轴 `target_kp` / `target_kd`、原生写入进程 `native_identity`，
+以及可选 `observation_s`（默认 5 s，范围 5–20 s）。该入口需要有效控制租约，
+不会发起运动或改变保持目标、积分偏置、映射、坐标与原生补偿。
+
+只有已持久化完整渐变终点、原生已确认且没有试验错误的记录可申请采用。
+部分完成、中止、未知增益或目标不一致仍须显式恢复。复核要求唯一原生进程身份、
+逐接收帧 0.02 rad/s 速度监视、连续新鲜静止反馈、位移变化不超过 0.002 rad、
+反馈力矩变化不超过 0.3 Nm，且全部保持参数不变。复核成功记录原始增益、
+试验端点和观测证据并解除恢复锁；租约过期、停止、重启、监视故障或记录失败
+均不自动采用。中断后显式恢复会重新启动该监视器，恢复完成后关闭它。
+
+这是运行期增益采用，不是运动精度、接触力或稳定性的完整验收，也不自动写回
+生产配置。普通静态 `kp/kd` 设置仍要求失能。公共客户端与 ROS 控制服务提供
+`holding_damping`、`restore_holding_gains`、`holding_stiffness`、
+`holding_stiffness_reduction`、`holding_gains_accept` 的显式可选扩展；
+其租约、实例身份、请求去重与恢复语义同 HTTP 控制器。
