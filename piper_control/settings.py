@@ -110,6 +110,7 @@ class RuntimeSettings:
                 ('scale','reference_friction_scale','目标速度摩擦补偿比例',0.,1.,''),
                 ('friction_factors','friction_factors','逐轴摩擦补偿系数',0.,2.,''),
                 ('stiction_velocity_epsilon','stiction_velocity_epsilon','目标速度静摩擦平滑尺度（0 沿用模型）',0.,.1,'rad/s'),
+                ('friction_velocity_margin','friction_velocity_margin','摩擦前馈反馈速度超出量（0 关闭衰减）',0.,.1,'rad/s'),
                 ('limits','torque_limits','前馈力矩上限',.001,4.,'Nm'),
                 ('prediction','spatial_prediction','齿槽相位预测时间',0.,.02,'s'),
                 ('decay','spatial_decay','齿槽补偿速度衰减',.01,1.,'rad/s')]:
@@ -134,6 +135,8 @@ class RuntimeSettings:
                 self._add('compensation.friction_factors','逐轴摩擦补偿系数','补偿',b,'_reference_friction_factors',0.,2.)
                 self._add('compensation.stiction_velocity_epsilon','目标速度静摩擦平滑尺度（0 沿用模型）','补偿',
                           b,'_reference_stiction_velocity_epsilon',0.,.1,unit='rad/s')
+                self._add('compensation.friction_velocity_margin','摩擦前馈反馈速度超出量（0 关闭衰减）','补偿',
+                          b,'_reference_friction_velocity_margin',0.,.1,unit='rad/s')
             if b._reference_limits is not None:
                 self._add('compensation.torque_limits','前馈力矩上限','补偿',b,'_reference_limits',.001,4.,unit='Nm')
         dynamics = ff.dynamics if ff is not None else getattr(b, '_dynamics', None)
@@ -220,6 +223,9 @@ class RuntimeSettings:
         if 'compensation.stiction_velocity_epsilon' in values:
             from .backends.reference_friction import velocity_epsilons
             velocity_epsilons(values['compensation.stiction_velocity_epsilon'])
+        if 'compensation.friction_velocity_margin' in values:
+            from .backends.reference_friction import velocity_margins
+            velocity_margins(values['compensation.friction_velocity_margin'])
         if 'motor.moving_kd' in values and max(abs(h-m) for h,m in zip(values['motor.kd'],values['motor.moving_kd'])) > 2*values['motor.gain_ramp_rate']:
             raise ValueError('Motion damping must reach hold damping within two seconds')
         if 'motor.settling_kd_increment' in values and any(

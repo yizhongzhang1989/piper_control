@@ -73,9 +73,10 @@ def rig(tmp_path, witness):
         e.c.close()
 
 
-def test_setting_requires_owner_idle_fresh_feedback_and_explicit_reference_clear(rig):
+@pytest.mark.parametrize('key', ['compensation.stiction_velocity_epsilon',
+                                 'compensation.friction_velocity_margin'])
+def test_setting_requires_owner_idle_fresh_feedback_and_explicit_reference_clear(rig, key):
     e = rig
-    key = 'compensation.stiction_velocity_epsilon'
     changes = {key: [0., .002, .003, 0., 0., 0.]}
     before = (e.b.mapper.offset, e.b.integral.bias, tuple(e.b._actuator), tuple(e.b._nominal))
     with pytest.raises(RuntimeError):
@@ -107,10 +108,12 @@ def test_setting_requires_owner_idle_fresh_feedback_and_explicit_reference_clear
 
 
 @pytest.mark.parametrize('boundary', ['stop', 'release', 'expiry'])
-def test_ownership_boundaries_remove_shaped_effort_and_keep_the_hold(rig, boundary):
+@pytest.mark.parametrize('margin', [0., .005])
+def test_ownership_boundaries_remove_shaped_effort_and_keep_the_hold(rig, boundary, margin):
     e = rig
     with control_scope(e.token):
-        e.c.configure_settings({'compensation.stiction_velocity_epsilon': [0., 0., .001, 0., 0., 0.]})
+        e.c.configure_settings({'compensation.stiction_velocity_epsilon': [0., 0., .001, 0., 0., 0.],
+                                'compensation.friction_velocity_margin': [0., 0., margin, 0., 0., 0.]})
         goal = list(e.raw.q)
         goal[2] += .005
         e.c.movej(goal, duration=1.)
