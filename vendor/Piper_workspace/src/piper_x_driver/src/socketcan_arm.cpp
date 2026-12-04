@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -88,6 +89,7 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
 : channel_(channel), access_(access)
 {
   if (access_ == Access::Prepared) adoption_.store(Adoption::Prepared);
+  if (access_ == Access::ControlledStartup) tx_confirmation_ = detail::CanTxConfirmation(true);
   try {
     open_and_configure_socket();
     rx_thread_ = std::thread(&SocketCanArm::rx_loop, this);
@@ -110,10 +112,13 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
     // Observation never queries firmware or changes a mode to obtain feedback.
     // Its immutable access cannot later become control without a new instance.
     if (read_only()) return;
-    if (access_ == Access::Prepared) {
+    if (access_ == Access::Prepared || access_ == Access::ControlledStartup) {
       // This worker only waits; every command entry remains blocked. Starting
       // it now avoids allocation/thread creation during the short takeover.
       grip_thread_ = std::thread(&SocketCanArm::grip_interp_loop, this);
+      if (access_ == Access::ControlledStartup) {
+        startup_thread_ = std::thread(&SocketCanArm::startup_loop, this);
+      }
       return;
     }
 
@@ -197,19 +202,37 @@ void SocketCanArm::open_and_configure_socket() {
   }
   const int ifindex = ifr.ifr_ifindex;
 
+  if (access_ == Access::Control || access_ == Access::ControlledStartup) {
+    // Kernel-owned reservation, scoped to this network namespace and released
+    // on process death. It excludes other participating native writers; foreign
+    // software is still detected independently from actuator frames on CAN.
+    writer_reservation_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    sockaddr_un reservation{};
+    reservation.sun_family = AF_UNIX;
+    const auto name = std::string("piper-x-writer-") + std::to_string(ifindex);
+    std::copy(name.begin(), name.end(), reservation.sun_path + 1);
+    const auto length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+    if (writer_reservation_ < 0 ||
+        ::bind(writer_reservation_, reinterpret_cast<sockaddr *>(&reservation), length) != 0) {
+      throw std::runtime_error("CAN interface already reserved or writer reservation unavailable");
+    }
+  }
+
   // Enable kernel nanosecond receive timestamps (matches python-can SO_TIMESTAMPNS).
   int ts_enable = 1;
-  (void)::setsockopt(sock_, SOL_SOCKET, SO_TIMESTAMPNS, &ts_enable, sizeof(ts_enable));
+  const bool timestamps_ok = ::setsockopt(sock_, SOL_SOCKET, SO_TIMESTAMPNS, &ts_enable, sizeof(ts_enable)) == 0;
+  const bool overflow_ok = ::setsockopt(sock_, SOL_SOCKET, SO_RXQ_OVFL, &ts_enable, sizeof(ts_enable)) == 0;
 
   int loopback = 1;
   const bool loopback_ok = ::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_LOOPBACK, &loopback, sizeof(loopback)) == 0;
   int recv_own = 1;
   const bool own_echo_ok = ::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &recv_own, sizeof(recv_own)) == 0;
-  tx_confirmation_supported_ = loopback_ok && own_echo_ok && detail::interface_supports_tx_echo(channel_);
+  tx_confirmation_supported_ = timestamps_ok && overflow_ok && loopback_ok && own_echo_ok && detail::interface_supports_tx_echo(channel_);
 
   // Kernel-level whitelist filter for all arm + gripper RX CAN IDs.
   static constexpr uint32_t kAllowedIds[] = {
-    0x150, 0x151, 0x155, 0x156, 0x157, 0x158, 0x159, 0x471,
+    0x150, 0x151, 0x152, 0x153, 0x154, 0x155, 0x156, 0x157, 0x158, 0x159,
+    0x191, 0x470, 0x471, 0x477,
     0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F,
     0x251, 0x252, 0x253, 0x254, 0x255, 0x256,
     0x261, 0x262, 0x263, 0x264, 0x265, 0x266,
@@ -221,7 +244,9 @@ void SocketCanArm::open_and_configure_socket() {
     filters[i].can_id = kAllowedIds[i];
     filters[i].can_mask = CAN_SFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
   }
-  (void)::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_FILTER, filters, sizeof(filters));
+  if (::setsockopt(sock_, SOL_CAN_RAW, CAN_RAW_FILTER, filters, sizeof(filters)) != 0) {
+    throw std::runtime_error("Cannot install complete CAN feedback and command filters");
+  }
 
   int rcvbuf = SOCKETCAN_RCVBUF_REQUEST;
   (void)::setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
@@ -262,7 +287,7 @@ void SocketCanArm::rx_loop() {
   constexpr size_t kBatchSize = 32;
   struct can_frame frames[kBatchSize];
   struct iovec iovs[kBatchSize];
-  alignas(struct cmsghdr) char ctrl_bufs[kBatchSize][CMSG_SPACE(sizeof(struct timespec))];
+  alignas(struct cmsghdr) char ctrl_bufs[kBatchSize][CMSG_SPACE(sizeof(struct timespec)) + CMSG_SPACE(sizeof(uint32_t))];
   struct mmsghdr msgs[kBatchSize];
   std::memset(msgs, 0, sizeof(msgs));
   for (size_t i = 0; i < kBatchSize; ++i) {
@@ -312,35 +337,52 @@ void SocketCanArm::rx_loop() {
         if ((cf.can_id & (CAN_ERR_FLAG | CAN_RTR_FLAG | CAN_EFF_FLAG)) != 0) {
           continue;
         }
-        if (msgs[i].msg_hdr.msg_flags & MSG_CONFIRM) {
-          RawCanFrame echoed;
-          echoed.can_id = cf.can_id & CAN_SFF_MASK;
-          echoed.dlc = cf.can_dlc;
-          std::copy_n(cf.data, 8, echoed.data.begin());
-          if (tx_confirmation_supported_) {
-            tx_confirmation_.observe(echoed, true);
-            if (adoption_confirmation_) adoption_confirmation_->observe(echoed, true);
-          }
-          wake_waiters = true;
-          continue;  // A local TX echo is never a measured robot state.
-        }
         double stamp = fallback_ts;
         bool kernel_stamp = false;
         for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msgs[i].msg_hdr);
              cmsg != nullptr;
              cmsg = CMSG_NXTHDR(&msgs[i].msg_hdr, cmsg))
         {
-          if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMPNS) {
+          if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMPNS &&
+              cmsg->cmsg_len >= CMSG_LEN(sizeof(struct timespec))) {
             struct timespec ts{};
             std::memcpy(&ts, CMSG_DATA(cmsg), sizeof(ts));
             stamp = static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
             kernel_stamp = true;
-            break;
+          }
+          if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_RXQ_OVFL &&
+              cmsg->cmsg_len >= CMSG_LEN(sizeof(uint32_t))) {
+            uint32_t dropped = 0;
+            std::memcpy(&dropped, CMSG_DATA(cmsg), sizeof(dropped));
+            if (startup_watch_ && dropped != rx_dropped_) startup_rx_fault_ = true;
+            rx_dropped_ = dropped;
           }
         }
         const uint32_t cid = cf.can_id & CAN_SFF_MASK;
-        const bool actuator_command = cid == 0x150 || cid == 0x151 || cid == 0x471 ||
-                                      (cid >= 0x155 && cid <= 0x15f);
+        const bool actuator_command = detail::ControlledStartup::actuator_command(cid);
+        const bool own = (msgs[i].msg_hdr.msg_flags & MSG_CONFIRM) != 0;
+        RawCanFrame raw;
+        raw.can_id = cid; raw.dlc = cf.can_dlc;
+        std::copy_n(cf.data, 8, raw.data.begin());
+        if (startup_watch_) {
+          // A clock step, missing timestamps, or lost event history invalidates
+          // activation; none may turn a delayed echo into fresh evidence.
+          if (!kernel_stamp || (msgs[i].msg_hdr.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
+              std::abs((mono_now() - wall_now()) - startup_clock_offset_) > .005 ||
+              stamp > fallback_ts + .001) startup_rx_fault_ = true;
+          if (actuator_command) {
+            if (startup_events_.size() >= 512) startup_rx_fault_ = true;
+            else startup_events_.push_back({raw, own, stamp + startup_clock_offset_});
+          }
+        }
+        if (own) {
+          if (tx_confirmation_supported_) {
+            tx_confirmation_.observe(raw, true);
+            if (adoption_confirmation_) adoption_confirmation_->observe(raw, true);
+          }
+          wake_waiters = true;
+          continue;  // A local TX echo is never a measured robot state.
+        }
         if (actuator_command && access_ == Access::Prepared && adoption_started_wall_ > 0 &&
             (!kernel_stamp || stamp >= adoption_started_wall_)) {
           adoption_.store(Adoption::Failed);  // Any competing actuator writer.
@@ -358,6 +400,7 @@ void SocketCanArm::rx_loop() {
         if (cid == 0x4AF || cid == 0x476) {
           wake_waiters = true;
         }
+        if (cid == 0x4AF && startup_watch_ && stamp < startup_firmware_after_) continue;
         parse_frame(cid, cf.can_dlc, cf.data, stamp);
         ++rx_frame_counter_;
       }
@@ -643,6 +686,9 @@ void SocketCanArm::require_control() const {
   if (access_ == Access::Prepared && adoption_.load() != Adoption::Committed) {
     throw std::runtime_error("Prepared CAN control has not completed exclusive MIT adoption");
   }
+  if (access_ == Access::ControlledStartup && !startup_transferred_.load()) {
+    throw std::runtime_error("Controlled startup has not transferred its verified hold");
+  }
 }
 
 detail::MitHoldObservation SocketCanArm::observed_mit() const {
@@ -889,7 +935,7 @@ void SocketCanArm::send_frames_batch(const RawCanFrame * frames, size_t count, b
 }
 
 bool detail::send_can_batch(int socket, const RawCanFrame * frames, size_t count, bool require_all,
-                           const QueuedFrames & queued) {
+                           const QueuedFrames & queued, bool finish_short_batch) {
   if (count == 0 || count > 8 || frames == nullptr) {
     throw std::invalid_argument("CAN batch requires 1..8 frames");
   }
@@ -927,6 +973,12 @@ bool detail::send_can_batch(int socket, const RawCanFrame * frames, size_t count
     }
     if (queued) queued(frames + sent_count, static_cast<size_t>(sent));
     sent_count += static_cast<size_t>(sent);
+    if (!finish_short_batch && sent_count < count) {
+      if (require_all) {
+        throw std::runtime_error("CAN batch partially accepted; unsent suffix is not retried");
+      }
+      return false;
+    }
   }
   return true;
 }
@@ -1337,6 +1389,7 @@ void SocketCanArm::close() {
     {
       std::lock_guard<std::mutex> tlock(tx_mu_);
       need_drag = !read_only() &&
+                  (access_ != Access::ControlledStartup || startup_transferred_.load()) &&
                   (access_ != Access::Prepared || adoption_.load() == Adoption::Committed) &&
                   (current_mode_ != "drag") &&
                   (current_mode_ == "mit" || powered_.load(std::memory_order_relaxed));
@@ -1350,6 +1403,16 @@ void SocketCanArm::close() {
 }
 
 void SocketCanArm::disconnect_internal() noexcept {
+  {
+    std::lock_guard<std::mutex> lock(startup_mu_);
+    startup_stop_ = true;
+    if (access_ == Access::ControlledStartup && !startup_transferred_.load() &&
+        startup_.phase() != detail::ControlledStartup::Phase::Inactive) {
+      startup_.abort("Native startup transport closed; no continuing hold is claimed");
+    }
+  }
+  startup_cv_.notify_all();
+  if (startup_thread_.joinable()) startup_thread_.join();
   {
     std::lock_guard<std::mutex> glock(grip_mu_);
     grip_stop_ = true;
@@ -1367,6 +1430,10 @@ void SocketCanArm::disconnect_internal() noexcept {
   if (sock_ >= 0) {
     ::close(sock_);
     sock_ = -1;
+  }
+  if (writer_reservation_ >= 0) {
+    ::close(writer_reservation_);
+    writer_reservation_ = -1;
   }
 }
 

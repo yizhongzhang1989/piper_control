@@ -18,6 +18,7 @@
 #include "piper_x_driver/can_protocol.hpp"
 #include "piper_x_driver/can_tx_confirmation.hpp"
 #include "piper_x_driver/mit_handoff.hpp"
+#include "piper_x_driver/controlled_startup.hpp"
 
 namespace piper_x_driver {
 
@@ -26,7 +27,7 @@ namespace detail {
 // socket acceptance is not a firmware acknowledgement or a wire-order proof.
 using QueuedFrames = std::function<void(const RawCanFrame *, size_t)>;
 bool send_can_batch(int socket, const RawCanFrame * frames, size_t count, bool require_all,
-                   const QueuedFrames & queued = {});
+                   const QueuedFrames & queued = {}, bool finish_short_batch = true);
 bool interface_supports_tx_echo(const std::string & channel);
 }
 
@@ -43,6 +44,17 @@ struct MitStagingStatus {
   double matching_s{0.0};
   bool ready{false};
   std::optional<MitTarget> computed_output;
+};
+
+struct ControlledStartupStatus {
+  detail::ControlledStartup::Phase phase{detail::ControlledStartup::Phase::Inactive};
+  detail::StartupIdentity identity;
+  std::string firmware;
+  std::string failure;
+  bool hold_confirmed{false};
+  bool transferred{false};
+  uint64_t batches{0};
+  std::optional<MitTarget> frozen_output;
 };
 
 class ArmBackend {
@@ -73,7 +85,7 @@ public:
 
 class SocketCanArm final : public ArmBackend {
 public:
-  enum class Access { Control, Observe, Prepared };
+  enum class Access { Control, Observe, Prepared, ControlledStartup };
   enum class Adoption { None, Prepared, Holding, Committed, Failed };
   explicit SocketCanArm(const std::string & channel, Access access = Access::Control);
   ~SocketCanArm() override;
@@ -102,6 +114,19 @@ public:
   void arm_mit_commit_on_exit();
   bool complete_armed_mit_commit();
   TxConfirmationStatus tx_confirmation_status() const override;
+
+  // Distinct opt-in native lifecycle. Construction and pre-activation close
+  // transmit nothing. prepare queries firmware once; only activate may issue
+  // actuator frames. The internal worker retains the frozen hold during commit
+  // and interface construction. The supervisor must arrange continuous normal
+  // control before explicitly transferring it. These APIs are not ROS services.
+  void prepare_controlled_startup(const detail::StartupIdentity & identity);
+  void freeze_controlled_startup(const detail::StartupIdentity & identity, const MitTarget & output);
+  void activate_controlled_startup(const detail::StartupIdentity & identity);
+  void cancel_controlled_startup(const detail::StartupIdentity & identity);
+  void commit_controlled_startup(const detail::StartupIdentity & identity);
+  void transfer_controlled_startup(const detail::StartupIdentity & identity, const MitTarget & first_output);
+  ControlledStartupStatus controlled_startup_status() const;
 
   Feedback snapshot() override;
   void calibrate_effector() override;
@@ -137,6 +162,29 @@ private:
   void set_motion_mode_code(const std::string & motion_mode);
   void write_mode_impl(const std::string & name);
   void disconnect_internal() noexcept;
+  void require_startup_locked(const detail::StartupIdentity & identity) const;
+  void startup_loop();
+  void startup_events_locked();
+  void startup_send_locked(const detail::StartupAction & action);
+
+  // Lock order: startup_mu_ -> tx_mu_ -> rx_mu_. RX only appends bounded events
+  // under rx_mu_; it never calls the transaction or waits for startup_mu_.
+  mutable std::mutex startup_mu_;
+  std::condition_variable startup_cv_;
+  std::thread startup_thread_;
+  bool startup_stop_{false};
+  bool startup_attempted_{false};
+  detail::ControlledStartup startup_;
+  detail::StartupIdentity startup_identity_;
+  std::string startup_firmware_;
+  std::optional<MitTarget> startup_output_;
+  std::atomic<bool> startup_transferred_{false};
+  struct StartupRxEvent { RawCanFrame frame; bool own; double monotonic_stamp; };
+  std::deque<StartupRxEvent> startup_events_;  // rx_mu_
+  bool startup_watch_{false}, startup_rx_fault_{false};  // rx_mu_
+  double startup_clock_offset_{0};  // rx_mu_, fixed realtime-to-monotonic mapping
+  double startup_firmware_after_{0};  // rx_mu_, kernel realtime timestamp
+  uint32_t rx_dropped_{0};  // rx_mu_, kernel cumulative receive overflows
 
   std::string channel_;
   const Access access_;
@@ -151,6 +199,7 @@ private:
   double staged_start_{-1.0}, staged_last_{-1.0}, staged_match_{-1.0};
   std::atomic<uint64_t> tx_frames_{0};
   int sock_{-1};
+  int writer_reservation_{-1};
   std::atomic<bool> stop_rx_{false};
   std::thread rx_thread_;
 

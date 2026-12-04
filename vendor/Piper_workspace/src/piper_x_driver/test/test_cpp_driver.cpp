@@ -535,6 +535,32 @@ TEST(PiperXDriverCppTest, StrictCanTransportRejectsFullAndPartialQueueBeforeMode
   EXPECT_EQ(confirmation.pending(), preloaded);  // Unsent suffix never awaits an echo.
 }
 
+TEST(PiperXDriverCppTest, StartupTransportNeverRetriesShortBatchEvenWhenQueueBecomesWritable) {
+  DatagramPair pair;
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair.fd), 0);
+  int bytes = 4096;
+  ASSERT_EQ(::setsockopt(pair.fd[0], SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)), 0);
+  struct can_frame filler{}; filler.can_id = 0x700;
+  size_t filled = 0;
+  while (::send(pair.fd[0], &filler, sizeof(filler), MSG_DONTWAIT) >= 0) ASSERT_LT(++filled, 1000u);
+  ASSERT_GT(filled, 0u);
+  ASSERT_EQ(::recv(pair.fd[1], &filler, sizeof(filler), MSG_DONTWAIT), sizeof(filler));
+  MitTarget command; command.position = {{.1, .5, -.5, .2, .2, .2}};
+  command.kp.fill(3); command.kd.fill(.1);
+  const auto frames = encode_mit_command(command);
+  size_t accepted = 0, callbacks = 0;
+  auto record_and_free_queue = [&](const RawCanFrame *, size_t count) {
+    accepted += count; ++callbacks;
+    // The remaining suffix WOULD be accepted if the transport retried it.
+    while (::recv(pair.fd[1], &filler, sizeof(filler), MSG_DONTWAIT) >= 0) {}
+  };
+  EXPECT_THROW(detail::send_can_batch(pair.fd[0], frames.data(), frames.size(), true,
+                                    record_and_free_queue, false), std::runtime_error);
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_GT(accepted, 0u); EXPECT_LT(accepted, 6u);
+  EXPECT_EQ(::recv(pair.fd[1], &filler, sizeof(filler), MSG_DONTWAIT), -1);
+}
+
 TEST(PiperXDriverCppTest, CanTxConfirmationRequiresEveryOwnEchoIncludingDuplicates) {
   detail::CanTxConfirmation confirmation;
   const auto frames = encode_joint_ctrl(Vec6{{.1, .5, -.5, .2, .2, .2}});

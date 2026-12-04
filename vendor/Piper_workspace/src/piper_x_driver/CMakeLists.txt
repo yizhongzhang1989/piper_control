@@ -50,9 +50,11 @@ add_library(piper_x_driver_core STATIC
   src/configuration.cpp
   src/can_protocol.cpp
   src/socketcan_arm.cpp
+  src/socketcan_startup.cpp
   src/controller.cpp
   src/mit_shadow.cpp
   src/mit_handoff.cpp
+  src/controlled_startup.cpp
   src/node.cpp
 )
 target_compile_features(piper_x_driver_core PUBLIC cxx_std_17)
@@ -135,6 +137,10 @@ if(BUILD_TESTING)
     ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../config/examples
       ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1)
   target_link_libraries(test_mit_adoption piper_x_driver_core)
+  ament_add_gtest(test_controlled_startup test/test_controlled_startup.cpp)
+  target_link_libraries(test_controlled_startup piper_x_driver_core)
+  ament_add_gtest(test_startup_transport test/test_startup_transport.cpp)
+  target_link_libraries(test_startup_transport piper_x_driver_core)
 endif()
 
 ament_export_include_directories(include)

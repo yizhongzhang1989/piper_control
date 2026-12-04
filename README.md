@@ -24,6 +24,10 @@ Dashboard 按运行控制、工具与坐标、控制参数、标定工作台和�
 
 工位自动任务的控制权与新增共享包依赖见 [控制权租约](docs/control-lease.md)。当前开发安装需先执行 `uv pip install --python .venv/bin/python -e ../robot_application_toolkit/ros2/robot_application_toolkit`。
 
+无现有 MIT 写入者时的[显式受控启动](docs/controlled-startup.md)正在开发：原生事务与
+SocketCAN 传输已实现，ROS 接口、控制器初始化及真机验证尚未完成，不改变下述普通
+启动方式，也不使只读观察入口可激活。
+
 ## 快速启动
 
 Python 3.10+ 可运行离线仿真；本机真机使用 Ubuntu 22.04、ROS 2 Humble 和 Python 3.10。
