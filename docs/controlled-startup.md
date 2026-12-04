@@ -1,7 +1,8 @@
 # Explicit controlled startup
 
 Status: deterministic transaction core, opt-in native SocketCAN transport, ROS lifecycle service
-and production-controller handover implemented. Active hardware validation remains unfinished.
+and production-controller handover implemented. Physical stationary recovery and ordinary ROS
+attachment have been verified; cold startup, calibrated motion and contact remain unverified.
 Existing `observe` and `prepare` retain their contracts; ordinary `mit` startup is not this lifecycle.
 
 ## Native implementation
@@ -230,3 +231,35 @@ by repeating activation or replaced by an ordinary no-writer startup in already-
 The distinct `prepare_recovery` operation requires fresh evidence and a new explicitly frozen seed.
 The implemented failure state is uncertain; a partial batch never establishes a confirmed stop.
 Private virtual CAN simulates firmware and ECHO, and cannot resolve those physical questions.
+
+## Stationary recovery and ordinary ROS attachment, 2026-12-04
+
+A separate explicit `prepare_recovery` operation on the physical CAN interface passed preparation,
+fixed-output settling/holding and native controller transfer. The independent 7.3-second trace
+contained 1,238 MIT frames per joint, one firmware query, no mode/enable/reset/gripper commands,
+no reported receive overflow and no measured velocity during that window. The previous failed
+cold-start operation remains failed; this result validates stationary reseeding, not cold startup.
+The readonly native publisher was retired only after Ready; the persistent controller remains alive.
+
+A later observation found a fifth-axis velocity excursion with the source friction/adaptive settings.
+The existing temporary configuration service disabled both compensation terms without changing
+nominal targets or stored configuration. A subsequent five-second independent trace had zero
+reported velocity on all joints and exactly 1,000 MIT frames per joint. Fifth-axis measured position
+retained a roughly 0.00265-rad error relative to its nominal target. This is not TCP accuracy evidence.
+The source profile must not be mistaken for the applied temporary settings.
+
+An ordinary Python ROS service then attached in a separate namespace, retaining the native target
+and gains. A 20-second independent CAN check covered lease acquisition, owned stop and release:
+no mode/enable commands, no target changes, no reported receive overflow, and maximum observed
+speed 0.005 rad/s. These checks do not establish calibration, intentional travel or board contact.
+
+For plain hardware without a tracking profile, `--monitor-motor-velocity` now optionally opens the
+existing passive encoder receiver. It exposes the same leased `motion.motor_velocity_guard` setting
+and latched stop event as tracking, without coordinate mapping or tracking compensation. Opening
+the receiver does not arm it; the default CLI remains unchanged. This option requires local CAN
+access and is rejected with simulation or an already monitored tracking profile. A latched event
+stops advancing the target; it is a software observation/stop mechanism, not a physical speed limiter.
+
+The plain-monitor constructor/stop regressions and existing related tests pass (85 targeted cases).
+The full Python suite passes 652 tests with 7 conditional skips using the installed native overlay;
+these simulated/memory/isolated ROS cases are software evidence, not physical motion validation.

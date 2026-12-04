@@ -246,3 +246,53 @@ def test_committed_startup_retains_target_and_later_native_failure_blocks_readin
         assert 'controlled startup handoff' in state['errors'][0]
     finally:
         backend.close()
+
+
+def test_plain_backend_monitor_is_passive_and_closes_with_backend(startup, monkeypatch):
+    from piper_control.backends import motor_feedback
+    receiver = MagicMock()
+    receiver.velocity_guard_status.return_value = dict(available=True, armed=False,
+                                                       limit_rad_s=None, event=None)
+    factory = MagicMock(return_value=receiver)
+    monkeypatch.setattr(motor_feedback, 'MotorFeedbackReceiver', factory)
+    backend = startup.Backend(startup.workspace, monitor_motor_velocity=True)
+    assert backend.initial_target == startup.nominal
+    assert startup.commands == [] and startup.services == []
+    assert backend.velocity_guard_available and backend.motor_velocity_guard_limit is None
+    factory.assert_called_once_with('fake_initialization')
+    receiver.configure_velocity_guard.assert_not_called()
+    backend.configure_velocity_guard(.05)
+    receiver.configure_velocity_guard.assert_called_once_with(.05)
+    assert startup.commands == [] and startup.services == []
+    backend.close()
+    backend.close()
+    receiver.close.assert_called_once()
+
+
+def test_plain_backend_default_never_opens_motor_receiver(startup, monkeypatch):
+    from piper_control.backends import motor_feedback
+    factory = MagicMock(side_effect=AssertionError('unexpected CAN receiver'))
+    monkeypatch.setattr(motor_feedback, 'MotorFeedbackReceiver', factory)
+    with pytest.raises(ValueError, match='boolean'):
+        startup.Backend(startup.workspace, monitor_motor_velocity=1)
+    backend = startup.Backend(startup.workspace)
+    try:
+        assert not backend.velocity_guard_available
+        assert backend.motor_velocity_guard_limit is None
+        with pytest.raises(RuntimeError, match='explicitly enabled'):
+            backend.configure_velocity_guard(.05)
+        factory.assert_not_called()
+    finally:
+        backend.close()
+
+
+def test_monitor_is_closed_after_control_handoff_refusal(startup, monkeypatch):
+    from piper_control.backends import motor_feedback
+    receiver = MagicMock()
+    monkeypatch.setattr(motor_feedback, 'MotorFeedbackReceiver', lambda _: receiver)
+    startup.Backend.problem = 'read_only'
+    startup.Backend.repair_at = float('inf')
+    with pytest.raises(TimeoutError):
+        startup.Backend(startup.workspace, monitor_motor_velocity=True, timeout=.1)
+    receiver.close.assert_called_once()
+    assert startup.commands == [] and startup.services == []

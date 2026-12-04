@@ -39,7 +39,10 @@ class HardwareBackend:
     name = "hardware"
 
     def __init__(self, workspace, arm_id="arm_2", launch_driver=False, timeout=12.0,
-                 kp=None, kd=None, friction_scale=None, gravity_scale=None):
+                 kp=None, kd=None, friction_scale=None, gravity_scale=None,
+                 monitor_motor_velocity=False):
+        if type(monitor_motor_velocity) is not bool:
+            raise ValueError("monitor_motor_velocity must be boolean")
         self.workspace = Path(workspace).expanduser().resolve()
         self.arm_id = arm_id
         config_path = self.workspace / "config" / "arms" / f"{arm_id}.yaml"
@@ -93,6 +96,7 @@ class HardwareBackend:
         self._thread = None
         self._last_target = None
         self.initial_target = None
+        self._motor_monitor = None
         try:
             self._connect_ros()
             lock_path = Path(f"/tmp/piper_control_{self.config['can_port']}.lock")
@@ -101,6 +105,11 @@ class HardwareBackend:
                 fcntl.flock(self._writer_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RuntimeError(f"Another piper_control owns {self.config['can_port']}") from exc
+            if monitor_motor_velocity:
+                # This receiver only observes CAN. It neither maps coordinates
+                # nor changes gains, compensation, or the native held target.
+                from .motor_feedback import MotorFeedbackReceiver
+                self._motor_monitor = MotorFeedbackReceiver(self.config['can_port'])
             if launch_driver:
                 # Discover before launch so restarting the API reconnects to its
                 # persistent driver instead of opening a second CAN writer.
@@ -817,10 +826,30 @@ class HardwareBackend:
     def step(self, dt):
         pass
 
+    @property
+    def velocity_guard_available(self):
+        return getattr(self, '_motor_monitor', None) is not None
+
+    @property
+    def motor_velocity_guard_limit(self):
+        return self.velocity_guard_status()['limit_rad_s']
+
+    def configure_velocity_guard(self, limit):
+        if not self.velocity_guard_available:
+            raise RuntimeError('Motor velocity observation was not explicitly enabled')
+        self._motor_monitor.configure_velocity_guard(limit)
+
+    def velocity_guard_status(self):
+        if not self.velocity_guard_available:
+            return dict(available=False, armed=False, limit_rad_s=None, event=None)
+        return self._motor_monitor.velocity_guard_status()
+
     def close(self):
         if self._closed:
             return
         self._closed = True
+        if self._motor_monitor is not None:
+            self._motor_monitor.close()
         if self._thread:
             self._thread.join(timeout=1.0)
         if self._executor:

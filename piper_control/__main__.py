@@ -38,6 +38,8 @@ def main():
     parser.add_argument("--arm", default="arm_2")
     parser.add_argument("--arm-config", help="simulation: reuse arm YAML gains and fitted gravity/friction models")
     parser.add_argument("--launch-driver", action="store_true", help="explicitly launch existing ROS CAN driver (auto-enables)")
+    parser.add_argument("--monitor-motor-velocity", action="store_true",
+                        help="hardware without tracking: expose a passive per-frame CAN velocity monitor; arming requires a lease")
     parser.add_argument("--ros", action="store_true", help="expose standard ROS2 interfaces in /robot")
     parser.add_argument("--ros-namespace", default="/robot", help="independent unified ROS namespace")
     parser.add_argument("--tcp-offset", type=float, nargs=3, default=(0.,0.,.16), metavar=("X", "Y", "Z"))
@@ -76,6 +78,8 @@ def main():
                      if args.backend == "hardware" else args.arm_config)
     gains = load_control_profile(args.control_profile, source_config)
     tracking = gains.pop('tracking', None)
+    if args.monitor_motor_velocity and (args.backend != 'hardware' or tracking is not None):
+        parser.error("--monitor-motor-velocity requires hardware without a tracking profile (tracking already provides it)")
     end_effector = args.end_effector or "gripper_with_wrench"
     if args.arm_config and args.end_effector is None:
         import yaml
@@ -95,7 +99,8 @@ def main():
                                     gain_ramp_rate=2. if tracking is None else tracking.get('gain_ramp_rate', 2.), **gains)
     else:
         from .backends.hardware import HardwareBackend
-        backend = HardwareBackend(workspace=args.workspace, arm_id=args.arm, launch_driver=args.launch_driver, **gains)
+        backend = HardwareBackend(workspace=args.workspace, arm_id=args.arm, launch_driver=args.launch_driver,
+                                  monitor_motor_velocity=args.monitor_motor_velocity, **gains)
         if tracking is not None:
             from .backends.tracking import TrackingBackend
             try:

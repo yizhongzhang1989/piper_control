@@ -293,3 +293,49 @@ def test_http_status_and_owned_explicit_clear_keep_failure_evidence(controller, 
         state = client.get('/api/state').json()
         assert not state['motor_velocity_guard']['armed'] and state['motor_velocity_guard']['event'] is not None
         assert client.post('/api/control/release', headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize('fault', ['spike', 'silence'])
+def test_plain_hardware_monitor_stops_trajectory_without_mapping_or_gain_changes(receiver, tmp_path, fault):
+    from piper_control.backends.hardware import HardwareBackend
+
+    class MonitoredRaw(Raw):
+        name = 'hardware'
+        velocity_guard_available = HardwareBackend.velocity_guard_available
+        motor_velocity_guard_limit = HardwareBackend.motor_velocity_guard_limit
+        configure_velocity_guard = HardwareBackend.configure_velocity_guard
+        velocity_guard_status = HardwareBackend.velocity_guard_status
+
+        def command(self, q, dq=None, torque=None):
+            super().command(q, dq, [0.]*6 if torque is None else torque)
+
+    r, clock = receiver
+    b = MonitoredRaw()
+    b._motor_monitor = r
+    c = RobotController(b, RobotModel())
+    c._settings = RuntimeSettings(c, tmp_path/'plain-settings')
+    initial = c.state()['target_positions']
+    gains = copy.deepcopy((b.kp, b.kd))
+    lease = c.acquire_control('plain-monitor-test', 3.)
+    with control_scope(lease['token']):
+        c.configure_settings({'motion.motor_velocity_guard': .05})
+        clock.now += .001
+        r.refresh(clock.now)
+        motion = c.movej((np.array(initial)+[.002,0,0,0,0,0]).tolist(), duration=.2)
+        refresh_tick(c, r, clock, c._start+.005)
+        held = b.sent[-1][0]
+        if fault == 'spike':
+            r.feed(clock.now+.001, .051)
+            clock.now += .003
+            r.refresh(clock.now)
+        else:
+            clock.now += .04
+        c._tick(clock.now, .005)
+        assert c.state()['mode'] == 'fault'
+        assert b.sent[-1] == (held, (0.,)*6, (0.,)*6)
+        assert (b.kp, b.kd) == gains
+        assert c.motion(motion['id'])['status'] == 'aborted'
+        c.stop()
+        with pytest.raises(RuntimeError, match='Motor velocity guard'):
+            c.movej(initial, duration=.2)
+        assert c.state()['target_positions'] == list(held)
