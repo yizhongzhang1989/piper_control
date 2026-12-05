@@ -1,6 +1,7 @@
 """Injected native retention tests; no physical stopping claim is made."""
 import copy
 import json
+import math
 import os
 
 import pytest
@@ -139,6 +140,49 @@ def test_explicit_reverse_restores_original_pair_without_rebasing(rig):
     assert not e.c._holding_damping.locked
 
 
+@pytest.mark.parametrize('joint',[1,4])
+def test_late_velocity_fault_requires_explicit_endpoint_recovery_without_replaying_pairs(rig,joint):
+    e=rig;token=e.c.acquire_control('late-fault-test',30)['token']
+    frames=encode_supported_hold(e.raw.kp,e.raw.kd,e.b._actuator,e.raw.driver['gravity_torque'])
+    initial=equivalent_effort(frames,e.raw.q,[0.]*6)[joint-1]
+    target=initial-math.copysign(.075,initial)
+    with control_scope(token):
+        result=e.c.holding_effort_reduction(joint,target,IDENTITY,EFFORT,frames)
+    e.tick(650)
+    operation=e.c._holding_damping
+    assert not operation.active and operation.locked and operation.error is None
+    held=e.b.paired_hold_checkpoint();sent=len(e.raw.sent)
+    generation=e.c.state()['motor_velocity_guard']['generation']
+
+    # A later pulse must still latch even though the transition has completed.
+    e.raw.velocity[joint-1]=.067;e.tick()
+    e.raw.velocity[joint-1]=0.;e.tick(20)
+    assert e.c.state()['mode']=='fault'
+    assert e.c.state()['motor_velocity_guard']['event']['velocity_rad_s']==.067
+    assert e.b.paired_hold_checkpoint()==held and len(e.raw.sent)==sent
+    with control_scope(token),pytest.raises(RuntimeError,match='faulted velocity monitor'):
+        e.c.holding_gains_accept(result['id'],e.raw.kp,e.raw.kd,IDENTITY)
+    with control_scope(token):e.c.release_control()
+    e.tick(20)
+    assert operation.locked and len(e.raw.sent)==sent
+
+    token=e.c.acquire_control('explicit-endpoint-recovery',30)['token']
+    with control_scope(token):
+        resumed=e.c.holding_effort_reduction(joint,target,IDENTITY,EFFORT,resume_id=result['id'])
+    assert resumed['status']=='observing_paired_baseline'
+    assert e.c.state()['motor_velocity_guard']['generation']>generation
+    e.tick(150)
+    assert not operation.active and operation.error is None and operation.locked
+    assert e.b.paired_hold_checkpoint()==held and len(e.raw.sent)==sent
+    with control_scope(token):e.c.holding_gains_accept(result['id'],e.raw.kp,e.raw.kd,IDENTITY)
+    e.tick(550)
+    assert e.c.state()['holding_damping']['status']=='accepted'
+    assert e.b.paired_hold_checkpoint()==held
+    # Normal idle publication resumes only with the identical terminal hold.
+    assert all(command['q']==held['actuator_target'] and command['dq']==command['torque']==[0.]*6
+               and command['kp']==e.raw.kp and command['kd']==e.raw.kd for command in e.raw.sent[sent:])
+
+
 def test_resume_cannot_change_operation_or_endpoint(rig):
     e=rig;token,result,target=begin(e);e.tick(250);e.c.stop()
     with pytest.raises(RuntimeError,match='operation or effort endpoint'):
@@ -202,6 +246,15 @@ def test_real_dds_routes_the_leased_transaction_and_acceptance_without_http(rig,
         state=client.query_state()['holding_damping']
         assert state['kind']=='fixed_gain_effort_reduction' and state['requires_restore']
         assert not state['active'] and state['error'] is None
+        held=e.b.paired_hold_checkpoint();sent=len(e.raw.sent)
+        e.raw.velocity[0]=.067;e.tick();e.raw.velocity[0]=0.;e.tick(20)
+        assert client.query_state()['mode']=='fault'
+        with pytest.raises(RuntimeError,match='faulted velocity monitor'):
+            client.holding_gains_accept(result['id'],e.raw.kp,e.raw.kd,IDENTITY)
+        client.release_control();client.acquire_control('dds-explicit-endpoint-recovery',30)
+        client.holding_effort_reduction(1,target,IDENTITY,EFFORT,resume_id=result['id'])
+        e.tick(150)
+        assert e.b.paired_hold_checkpoint()==held and len(e.raw.sent)==sent
         client.holding_gains_accept(result['id'],e.raw.kp,e.raw.kd,IDENTITY)
         e.tick(550)
         assert client.query_state()['holding_damping']['status']=='accepted'
