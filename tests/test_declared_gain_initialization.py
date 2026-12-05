@@ -10,8 +10,8 @@ from test_declared_holding_damping import witness,IDENTITY
 from test_holding_damping import KP,KD,WANTED
 
 
-@pytest.fixture
-def recovery(startup,witness,tmp_path,monkeypatch):
+@pytest.fixture(params=[2,9])
+def recovery(startup,witness,tmp_path,monkeypatch,request):
     e=startup;candidates=damping_candidates(KP,KD,WANTED);held=candidates[83]['kd']
     config=dict(adaptive_stiffness_b=.08,adaptive_stiffness_power=3.)
     factors=[_core.adaptive_stiffness_scale(t-q,2.,.08,3.) for t,q in zip(e.nominal,e.actual)]
@@ -29,10 +29,11 @@ def recovery(startup,witness,tmp_path,monkeypatch):
     path=folder/'tracking_fake_initialization_holding_damping.json'
     anchor=dict(nominal=e.nominal,actuator=e.nominal,offset=[0.]*6,bias=[0.]*6,kp=KP,
                 driver_configuration=config,scales=[.89,0.,2.],frames={})
-    record=dict(schema_version=2,id='a'*32,identity=dict(namespace='/fake_init',can_port='fake_initialization'),
+    record=dict(schema_version=request.param,id='a'*32,identity=dict(namespace='/fake_init',can_port='fake_initialization'),
         requires_restore=True,original_kd=KD,kp=KP,anchor=anchor,
         gain_observation=dict(kind='declared_native_output',native_identity=IDENTITY,
                               duration_s=4.,target_kd=WANTED,candidates=candidates))
+    if request.param==9:record['motor_velocity_limit']=.02
     path.write_text(json.dumps(record))
     e.record=record;e.path=path;e.held=held
     return e
