@@ -8,10 +8,14 @@ from .motor_feedback import _six
 class PositionIntegral:
     def __init__(self, gains=(0.,)*6, limit=.02, rate=.005, deadband=.001, bias=(0.,)*6,
                  max_velocity=None, motor_lead_limit=0., motor_lead_time=.5,
-                 unwind_gains=(0.,)*6, unwind_rate=.05, unwind_lead_time=0., settling_unwind=False):
+                 unwind_gains=(0.,)*6, unwind_rate=.05, unwind_lead_time=0., settling_unwind=False,
+                 reference_unwind=False):
         if type(settling_unwind) is not bool:
             raise ValueError("settling_unwind must be boolean")
         self.settling_unwind = settling_unwind
+        if type(reference_unwind) is not bool:
+            raise ValueError("reference_unwind must be boolean")
+        self.reference_unwind = reference_unwind
         self.gains, self.bias = _six(gains), _six(bias)
         self.limit, self.rate, self.deadband = map(float, (limit, rate, deadband))
         self.max_velocity = None if max_velocity is None else float(max_velocity)
@@ -36,10 +40,14 @@ class PositionIntegral:
                 or not 0 <= self.unwind_lead_time <= .1):
             raise ValueError('Invalid bounded position integral configuration')
 
-    def advance(self, desired, measured, dt, velocity=None, motor=None, motor_velocity=None, *, integrate=True):
+    def advance(self, desired, measured, dt, velocity=None, motor=None, motor_velocity=None, *,
+                integrate=True, retained_support=(0.,)*6):
         if type(integrate) is not bool:
             raise ValueError("integrate must be boolean")
         desired, measured = _six(desired), _six(measured)
+        support = _six(retained_support)
+        if max(map(abs, support)) > .2:
+            raise ValueError('Retained support exceeds the hold reference bound')
         if not math.isfinite(dt) or dt <= 0:
             raise ValueError('Integral timestep must be positive and finite')
         dt = min(dt, .02)
@@ -88,22 +96,27 @@ class PositionIntegral:
         for j, (b, k, e) in enumerate(zip(self.bias, self.gains, residual)):
             change = max(-step, min(step, k*e*dt)) if integrate else 0.
             active = False
-            if unwind_enabled and k > 0 and self.unwind_gains[j] > 0 and b != 0:
-                # Only release existing bias when measured motion outruns the
-                # reference in the bias direction near/past the target.
-                # The additional release cannot create opposite bias or
-                # unfreeze an axis whose integral gain is zero.
-                sign = math.copysign(1., b)
+            total = b + support[j] if self.reference_unwind else b
+            if unwind_enabled and k > 0 and self.unwind_gains[j] > 0 and total != 0:
+                # Opt-in reference release also sees compensation previously
+                # transferred out of the residual integral. It changes only
+                # this bounded residual, never the captured reference, mapping,
+                # measurement, or a frozen axis. A counter-bias can therefore
+                # release support even when the residual started at zero.
+                sign = math.copysign(1., total)
                 excess = max(0., sign*(motor_velocity[j]-velocity[j]))
                 # Optional short look-ahead releases bias during breakaway
                 # before the output crosses the target. It predicts only this
                 # release condition, never a public position or goal result.
                 crossing = sign*e < self.unwind_lead_time*excess
                 if crossing and sign*motor_velocity[j] > 0 and excess > 0:
-                    release = min(abs(b), self.unwind_rate*dt,
+                    release = min(abs(total), self.unwind_rate*dt,
                                   self.unwind_gains[j]*excess*dt)
-                    if release > abs(change):
-                        change = -sign*release
+                    released = -sign*release
+                    if self.reference_unwind and support[j] != 0:
+                        released = max(-self.limit, min(self.limit, b+released))-b
+                    if abs(released) > abs(change):
+                        change = released
                         active = True
             updated.append(max(-self.limit, min(self.limit, b+change)))
             unwinding.append(active)

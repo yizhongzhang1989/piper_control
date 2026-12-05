@@ -88,6 +88,8 @@ class RuntimeSettings:
         if integral is not None:
             self._add('integral.settling_unwind', '到位等待期间只回退积分', '跟踪修正',
                       integral, 'settling_unwind', boolean=True)
+            self._add('integral.reference_unwind', '回退时计入保持参考补偿', '跟踪修正',
+                      integral, 'reference_unwind', boolean=True)
             for attr, label, lo, hi, unit in [
                 ('gains','积分增益',0.,2.,'1/s'), ('limit','积分偏置上限',.00001,.03,'rad'),
                 ('rate','积分变化速率',.00001,.01,'rad/s'), ('deadband','积分死区',.0001,.01,'rad'),

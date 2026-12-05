@@ -678,7 +678,9 @@ class TrackingBackend(PairedHoldBackend):
                         and state.get('command_ready', False) and state.get('connected', True) and state['enabled'])
         if active or release_only:
             self.integral.advance(q, sample.joints, self._dt, dq, sample.motor, sample.velocity,
-                                  integrate=active)
+                                  integrate=active,
+                                  retained_support=(self._hold_reference.compensation
+                                                    if self._hold_reference else (0.,)*6))
         target = (self._hold_reference.apply(q, self.mapper.offset, self.integral.bias)
                   if self._hold_reference else self.integral.apply(self.mapper.to_motor(q)))
         if (self._hold_reference_revision and not self._tracking_active and q == tuple(self._nominal)
@@ -750,6 +752,7 @@ class TrackingBackend(PairedHoldBackend):
                                                   unwind_gains=self.integral.unwind_gains,
                                                   unwind_rate=self.integral.unwind_rate,
                                                   unwind_lead_time=self.integral.unwind_lead_time,
+                                                  reference_unwind=self.integral.reference_unwind,
                                                   settling_unwind=self.integral.settling_unwind,
                                                   settling_unwind_active=(self.integral.settling_unwind
                                                                          and self._settling_integral_active

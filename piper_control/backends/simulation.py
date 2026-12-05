@@ -402,6 +402,7 @@ class SimulationBackend(BulletModel):
                 "position_integral_unwind_gains": self._integral.unwind_gains,
                 "position_integral_unwind_rate": self._integral.unwind_rate,
                 "position_integral_unwind_lead_time": self._integral.unwind_lead_time,
+                "position_integral_reference_unwind": self._integral.reference_unwind,
                 "position_integral_settling_unwind": self._integral.settling_unwind,
                 "position_integral_settling_unwind_active": (self._integral.settling_unwind
                     and self._settling_integral_active and not self._tracking_active),
