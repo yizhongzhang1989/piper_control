@@ -118,13 +118,19 @@ class RecoverableHoldingDamping(HoldingDamping):
         return self.derating or super().monitored_recovery
 
     @property
+    def bounded_monitoring(self):
+        # The observation contract belongs to the durable transaction, not to
+        # this controller object's lifetime or an earlier accepted experiment.
+        return bool(self.record and self.record['schema_version'] == 11)
+
+    @property
     def monitor_limit(self):
-        if getattr(self,'bounded_monitoring',False):return .18
+        if self.bounded_monitoring:return .18
         return .9 if self.derating else .02
 
     @property
     def observation_velocity_limit(self):
-        if getattr(self,'bounded_monitoring',False):return .18
+        if self.bounded_monitoring:return .18
         return .9 if self.derating and not self.accepting else .02
 
     def _observe(self):
@@ -294,7 +300,6 @@ class RecoverableHoldingDamping(HoldingDamping):
             self.started=self.last_advance=self.clock()
             self.baseline_started=None;self.baseline_samples=0;self.baseline_tx=None
             self.active=True;self.status='observing_derating_baseline';self.error=None
-            self.bounded_monitoring=False
             try:
                 if resume_id is not None:self.b.configure_velocity_guard(None)
                 self.b.configure_velocity_guard(.9)

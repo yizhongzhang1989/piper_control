@@ -118,6 +118,43 @@ def test_atomic_pairs_preserve_measurements_and_require_acceptance(rig):
     assert not read_intent(e.raw.path,e.c._holding_damping.identity())['requires_restore']
 
 
+@pytest.mark.parametrize('fault', [None, 'speed'])
+def test_paired_hold_after_bounded_adoption_uses_its_own_monitor(rig, fault):
+    from test_bounded_derating_adoption import window
+
+    e = rig
+    e.token = e.c.acquire_control('prior-bounded-adoption', 30)['token']
+    kd = list(e.raw.kd)
+    kd[3] -= .1
+    with control_scope(e.token):
+        previous = e.c.derate_holding_damping(kd, IDENTITY, EFFORT, duration_s=2.)
+    e.tick(800)
+    with control_scope(e.token):
+        e.c.holding_derating_adopt(previous['id'], e.raw.kp, kd, IDENTITY)
+    window(e, 301)
+    assert e.c.state()['holding_damping']['status'] == 'adopted_bounded_hold'
+    with control_scope(e.token):
+        e.c.release_control()
+
+    token, result, target = begin(e)
+    assert e.c.state()['motor_velocity_guard']['limit_rad_s'] == .02
+    e.tick(650)
+    assert e.c.state()['holding_damping']['status'] == 'held_requires_restore'
+    with control_scope(token):
+        e.c.holding_gains_accept(result['id'], target, kd, IDENTITY)
+    if fault == 'speed':
+        e.raw.velocity[2] = .025  # Below the previous .18 bound, above this .02 bound.
+        e.tick(2)
+        state = e.c.state()
+        assert state['holding_damping']['requires_restore']
+        assert state['holding_damping']['status'] != 'accepted'
+        assert state['motor_velocity_guard']['event'] is not None
+    else:
+        e.tick(550)
+        assert e.c.state()['holding_damping']['status'] == 'accepted'
+        assert not e.c.state()['motor_velocity_guard']['armed']
+
+
 def test_explicit_reverse_returns_the_whole_pair_and_original_checkpoint(rig):
     e=rig;before=e.b.paired_hold_checkpoint()
     token,result,target=begin(e);e.tick(650);e.c.stop()

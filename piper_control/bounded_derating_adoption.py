@@ -264,7 +264,6 @@ def start(owner, experiment_id, target_kp, target_kd, native_identity, observati
     owner.acceptance_witness = witness
     owner.acceptance_requested_at = owner.clock()
     owner.active = owner.accepting = True
-    owner.bounded_monitoring = True
     owner.status, owner.error = "verifying_bounded_hold", None
     try:
         if monitor["armed"]:
