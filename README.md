@@ -24,6 +24,12 @@ Dashboard 按运行控制、工具与坐标、控制参数、标定工作台和�
 
 工位自动任务的控制权与新增共享包依赖见 [控制权租约](docs/control-lease.md)。当前开发安装需先执行 `uv pip install --python .venv/bin/python -e ../robot_application_toolkit/ros2/robot_application_toolkit`。
 
+Python 进程可显式添加 `--freeze-startup-heap`，在开放 ROS 命令服务和启动控制循环前
+收集并冻结初始化对象，减少后续循环垃圾回收的遍历量。默认关闭，导入不改变 GC；
+自动垃圾回收、阈值和所有反馈保护保持原样。冻结的启动期循环对象保留到进程退出，
+之后创建的对象仍正常回收；这项内存取舍不保证实时调度，也不授予机器人使能或运动。
+实现复用工具库 `process_gc.freeze_startup_heap()`，启动输出实际冻结数量。
+
 无现有 MIT 写入者时的[显式受控启动](docs/controlled-startup.md)已实现原生事务、
 SocketCAN 传输、ROS 生命周期与生产控制器交接，主动真机验证尚未完成。该入口须
 显式选择 `startup_mode:=controlled` 并提供操作所有者；下述普通启动方式保持原行为，

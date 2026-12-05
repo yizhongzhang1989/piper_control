@@ -193,13 +193,14 @@ def create_app(controller, ros_bridge=None):
     async def lifespan(app):
         controller.start()
         yield
-        if ros_bridge:
-            ros_bridge.close()
+        if app.state.ros_bridge:
+            app.state.ros_bridge.close()
         controller.close()
 
     app = FastAPI(title="Common Robot Control", version="1.0.0", lifespan=lifespan,
                   description="SI units; quaternion xyzw; pose in base_link; common sim/hardware contract.")
     app.state.controller = controller
+    app.state.ros_bridge = ros_bridge
 
     @app.middleware("http")
     async def control_identity(request, call_next):

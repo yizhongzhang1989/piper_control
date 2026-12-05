@@ -14,7 +14,9 @@ from robot_runtime_common.serialization import json_scalar
 
 
 class RosBridge:
-    def __init__(self, controller, namespace="/robot", rate_hz=200.0):
+    def __init__(self, controller, namespace="/robot", rate_hz=200.0, *, autostart=True):
+        if type(autostart) is not bool:
+            raise ValueError("autostart must be boolean")
         import rclpy
         from control_msgs.action import FollowJointTrajectory
         from geometry_msgs.msg import PoseStamped, TwistStamped
@@ -30,6 +32,8 @@ class RosBridge:
 
         self.controller = controller
         self._closed = False
+        self._started = False
+        self._lifecycle_lock = threading.Lock()
         self._action_lock = threading.Lock()
         self._action_busy = False
         self._FollowJointTrajectory = FollowJointTrajectory
@@ -70,7 +74,17 @@ class RosBridge:
         self._executor = MultiThreadedExecutor(num_threads=3, context=self._context)
         self._executor.add_node(self.node)
         self._thread = threading.Thread(target=self._executor.spin, name="robot-ros", daemon=True)
-        self._thread.start()
+        if autostart:
+            self.start()
+
+    def start(self):
+        """Begin processing callbacks after optional process-startup preparation."""
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("ROS bridge is closed")
+            if not self._started:
+                self._thread.start()
+                self._started = True
 
     def _invoke(self, callback, *args, **kwargs):
         try:
@@ -253,11 +267,14 @@ class RosBridge:
             self.node.get_logger().warning(f"Invalid robot state: {error}")
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            started = self._started
         self._executor.shutdown(timeout_sec=2.0)
-        self._thread.join(timeout=2.0)
+        if started:
+            self._thread.join(timeout=2.0)
         self._server.destroy()
         self._control_server.close()
         if self._state_mirror:

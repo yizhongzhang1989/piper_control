@@ -42,6 +42,8 @@ def main():
                         help="hardware without tracking: expose a passive per-frame CAN velocity monitor; arming requires a lease")
     parser.add_argument("--ros", action="store_true", help="expose standard ROS2 interfaces in /robot")
     parser.add_argument("--ros-namespace", default="/robot", help="independent unified ROS namespace")
+    parser.add_argument("--freeze-startup-heap", action="store_true",
+                        help="opt in to freezing initialized Python objects before command services; automatic GC and feedback guards remain enabled")
     parser.add_argument("--tcp-offset", type=float, nargs=3, default=(0.,0.,.16), metavar=("X", "Y", "Z"))
     parser.add_argument("--tcp-orientation", type=float, nargs=4, default=(0.,0.,0.,1.), metavar=("QX", "QY", "QZ", "QW"))
     parser.add_argument("--end-effector", choices=("bare", "gripper", "gripper_with_wrench", "teaching_handle"), default=None)
@@ -124,9 +126,18 @@ def main():
     try:
         if args.ros:
             from .ros_bridge import RosBridge
-            bridge = RosBridge(controller, namespace=args.ros_namespace)
         import uvicorn
-        uvicorn.run(create_app(controller, bridge), host=args.host, port=args.port)
+        app = create_app(controller)
+        if args.ros:
+            bridge = RosBridge(controller, namespace=args.ros_namespace, autostart=False)
+            app.state.ros_bridge = bridge
+        if args.freeze_startup_heap:
+            import json
+            from robot_application_toolkit.process_gc import freeze_startup_heap
+            print(json.dumps({"process_gc": freeze_startup_heap()}), flush=True)
+        if bridge:
+            bridge.start()
+        uvicorn.run(app, host=args.host, port=args.port)
     finally:
         if bridge:
             bridge.close()
