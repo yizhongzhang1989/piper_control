@@ -27,7 +27,7 @@ def near(a, b, tolerance=1e-8):
 def read_intent(path, identity):
     """Validate durable recovery metadata before trusting even a completed flag."""
     record = json.loads(path.read_text())
-    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7)
+    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7,8)
             or record['identity'] != identity or type(record['requires_restore']) is not bool):
         raise ValueError('Damping intent schema or identity does not match this backend')
     uuid.UUID(record['id'])
@@ -41,11 +41,11 @@ def read_intent(path, identity):
             or not isinstance(anchor['frames'],dict) or len(anchor['scales']) != 3
             or any(type(v) not in (int,float) or not math.isfinite(v) for v in anchor['scales'])):
         raise ValueError('Invalid damping hold anchor')
-    if record['schema_version'] in (2,3,4,5,6,7):
+    if record['schema_version'] in (2,3,4,5,6,7,8):
         evidence=record['gain_observation']
         if evidence['kind']!='declared_native_output':raise ValueError('Unknown gain observation kind')
         validate_native_identity(evidence['native_identity'])
-        if record['schema_version'] == 7:
+        if record['schema_version'] in (7,8):
             from .paired_holding_stiffness import validate_paired_intent
             expected=validate_paired_intent(record)
         elif record['schema_version'] in (5,6):
@@ -391,6 +391,10 @@ class HoldingDamping:
         if status=='restored_disabled':self.confirmed,self.confirmed_kp,self.pending_since=None,None,None
         self._invalidate_settings()
 
+    def _acceptance_evidence(self):
+        """Additional identity required by operations with unchanged gains."""
+        return {}
+
     def accept(self, experiment_id, target_kp, target_kd, native_identity, observation_s=5.):
         """Explicitly adopt a completed trial; no new gain/position command is issued.
 
@@ -423,6 +427,7 @@ class HoldingDamping:
         request = dict(experiment_id=experiment_id,**selected,native_identity=copy.deepcopy(native_identity),
                        observation_s=float(observation_s),requested_unix=time.time(),
                        scope='runtime gain acceptance; not physical accuracy or collision validation')
+        request.update(self._acceptance_evidence())
         record = dict(self.record,acceptance_requested=request)
         self._persist(record)
         self.record = record
@@ -459,6 +464,8 @@ class HoldingDamping:
                     raise RuntimeError('Gain acceptance feedback acknowledgement timed out')
                 return
             value = self._observe()
+            if any(self.acceptance.get(k)!=v for k,v in self._acceptance_evidence().items()):
+                raise RuntimeError('Acceptance endpoint identity changed')
             if (self._anchor(value) != self.record['anchor'] or not self._acknowledged(value)
                     or not near(self.b.raw.kp,self.acceptance['kp'])
                     or not near(self.b.raw.kd,self.acceptance['kd'])):

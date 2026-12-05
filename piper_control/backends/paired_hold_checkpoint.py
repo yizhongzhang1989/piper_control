@@ -104,6 +104,9 @@ def prepare_checkpoint_set(inputs, checkpoint, native_identity, transaction_id, 
 
 def validate_checkpoint_set(record):
     """Recompute the complete finite set; reject edited, omitted or extra pairs."""
+    if type(record.get('version')) is int and record['version'] == 2:
+        from .hold_effort_checkpoint import validate_effort_checkpoint_set
+        return validate_effort_checkpoint_set(record)
     if type(record.get('version')) is not int or record['version'] != 1:
         raise ValueError('Unsupported paired checkpoint set')
     expected = prepare_checkpoint_set(record['inputs'], record['checkpoint_before'],
@@ -120,6 +123,9 @@ def identify_pair(record, native_kp, native_kd, native_actuator):
     The caller must first validate the record, freshness, process identity and
     exclusive ownership. A match is command retention evidence only.
     """
+    if type(record.get('version')) is int and record['version'] == 2:
+        from .hold_effort_checkpoint import identify_effort_pair
+        return identify_effort_pair(record, native_kp, native_kd, native_actuator)
     kp, kd, actuator = map(_six, (native_kp, native_kd, native_actuator))
     # A validated set is a uniformly spaced, one-axis positive gain sequence.
     # Identify in constant time: repeated full scans would consume the control

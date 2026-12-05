@@ -16,7 +16,7 @@ def recover_pending_pair(backend, saved):
         preliminary = json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return saved  # Existing controller recovery handles other intent errors.
-    if not isinstance(preliminary, dict) or preliminary.get('schema_version') != 7:
+    if not isinstance(preliminary, dict) or preliminary.get('schema_version') not in (7,8):
         return saved
     try:return _recover_pending_pair(backend, saved, path)
     except Exception as exc:
@@ -125,7 +125,7 @@ class PairedHoldBackend:
         path=self.holding_damping_path()
         try:header=json.loads(path.read_text())
         except (FileNotFoundError,json.JSONDecodeError):return False
-        if not isinstance(header,dict) or header.get('schema_version')!=7 or not header.get('requires_restore'):
+        if not isinstance(header,dict) or header.get('schema_version') not in (7,8) or not header.get('requires_restore'):
             return False
         from piper_control.holding_damping import read_intent
         record=read_intent(path,dict(namespace=self.raw.namespace,can_port=self.raw.config['can_port']))

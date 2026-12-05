@@ -20,18 +20,7 @@ def prepare_checkpoint_set_isolated(inputs, checkpoint, native_identity, transac
     inputs['candidate_limit']=201
     request=dict(inputs=inputs,checkpoint=copy.deepcopy(checkpoint),native_identity=copy.deepcopy(native_identity),
                  transaction_id=transaction_id,integral_limit=integral_limit)
-    payload=json.dumps(request,allow_nan=False)
-    if len(payload)>128_000:raise ValueError('Paired planning input exceeds its finite budget')
-    try:
-        completed=subprocess.run([sys.executable,'-m','piper_control.backends.paired_hold_worker'],
-                                 input=payload,text=True,capture_output=True,timeout=1.,check=False,close_fds=True)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError('Isolated paired planning timed out; no command was sent') from exc
-    if completed.returncode:
-        raise ValueError('Isolated paired planning rejected the input: '+completed.stderr[-1000:])
-    if len(completed.stdout)>2_000_000:
-        raise RuntimeError('Isolated paired planning returned an oversized result')
-    result=json.loads(completed.stdout)
+    result=run_planning_worker('piper_control.backends.paired_hold_worker',request)
     # The deterministic child performs full numerical validation. Confirm its
     # input identity here without repeating CPU work in the feedback process.
     if (result.get('version')!=1 or result.get('inputs')!=inputs
@@ -41,6 +30,25 @@ def prepare_checkpoint_set_isolated(inputs, checkpoint, native_identity, transac
             or not 2<=len(result.get('candidates',[]))<=201):
         raise RuntimeError('Isolated paired planning result does not match its request')
     return result
+
+
+def run_planning_worker(module, request):
+    """Internal bounded transport; public wrappers select the fixed pure worker."""
+    if module not in ('piper_control.backends.paired_hold_worker',
+                      'piper_control.backends.hold_effort_worker'):
+        raise ValueError('Unknown pure holding planner')
+    payload=json.dumps(request,allow_nan=False)
+    if len(payload)>128_000:raise ValueError('Paired planning input exceeds its finite budget')
+    try:
+        completed=subprocess.run([sys.executable,'-m',module],
+                                 input=payload,text=True,capture_output=True,timeout=1.,check=False,close_fds=True)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('Isolated paired planning timed out; no command was sent') from exc
+    if completed.returncode:
+        raise ValueError('Isolated paired planning rejected the input: '+completed.stderr[-1000:])
+    if len(completed.stdout)>2_000_000:
+        raise RuntimeError('Isolated paired planning returned an oversized result')
+    return json.loads(completed.stdout)
 
 
 def main():
