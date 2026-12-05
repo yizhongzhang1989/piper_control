@@ -19,7 +19,9 @@ from .motor_feedback import CoordinateMapper, MotorFeedbackReceiver, MotorPhaseE
 from .position_integral import PositionIntegral
 from .settling_brake import SettlingBrake
 from .reference_friction import (attenuate_reference_friction, reference_friction,
-                                 validate_velocity_feedback, velocity_epsilons, velocity_margins)
+                                 validate_velocity_feedback, velocity_epsilons, velocity_margins,
+                                 position_margins, validate_position_feedback,
+                                 attenuate_reference_friction_position)
 from .paired_hold_backend import PairedHoldBackend, recover_pending_pair
 
 
@@ -34,13 +36,14 @@ class ReferenceFeedforward:
 
         allowed = {"friction_scale", "friction_factors", "velocity_remainder", "spatial_harmonics",
                    "spatial_prediction", "spatial_decay", "torque_limits", "phase_filter_hz", "dynamics",
-                   "stiction_velocity_epsilon", "friction_velocity_margin"}
+                   "stiction_velocity_epsilon", "friction_velocity_margin", "friction_position_margin"}
         if set(settings) - allowed:
             raise ValueError(f"Unknown tracking settings: {sorted(set(settings)-allowed)}")
         self.scale = float(settings.get("friction_scale", .88))
         self.friction_factors = _six(settings.get('friction_factors', [1.]*6))
         self.stiction_velocity_epsilon = velocity_epsilons(settings.get('stiction_velocity_epsilon'))
         self.friction_velocity_margin = velocity_margins(settings.get('friction_velocity_margin'))
+        self.friction_position_margin = position_margins(settings.get('friction_position_margin'))
         self.prediction = float(settings.get("spatial_prediction", .005))
         self.decay = float(settings.get("spatial_decay", .2))
         self.remainder = settings.get("velocity_remainder", True)
@@ -85,6 +88,8 @@ class ReferenceFeedforward:
     def evaluate(self, target, velocity, state, sample, kp, kd, dt=.005, reference=None):
         target, velocity, kp, kd = map(_six, (target, velocity, kp, kd))
         validate_velocity_feedback(sample, velocity, self.friction_velocity_margin)
+        margins = getattr(self, 'friction_position_margin', (0.,)*6)
+        validate_position_feedback(sample, velocity, margins, reference)
         phase = self.phase.update(sample, dt) if self.phase else None
         desired = [v if abs(v) > 1e-6 else 0. for v in velocity]
         gravity = _six(state["extra"]["driver"]["gravity_torque"])
@@ -97,6 +102,8 @@ class ReferenceFeedforward:
         raw_friction = ff[:]
         ff, velocity_gain = attenuate_reference_friction(ff, desired, sample.velocity,
                                                        self.friction_velocity_margin)
+        ff, position_gain = attenuate_reference_friction_position(
+            ff, desired, reference, sample.joints, margins)
         friction = [f if v else 0. for f, v in zip(ff, desired)]
         if self.remainder:
             # Use the vendor's encoder as a pure calculation, never to transmit.
@@ -130,6 +137,8 @@ class ReferenceFeedforward:
                      "stiction_velocity_epsilon": list(self.stiction_velocity_epsilon),
                      "friction_velocity_margin": list(self.friction_velocity_margin),
                      "friction_velocity_gain": velocity_gain,
+                     "friction_position_margin": list(margins),
+                     "friction_position_gain": position_gain,
                      "raw_friction_torque": [f if v else 0. for f, v in zip(raw_friction, desired)],
                      "clipped": [a != b for a, b in zip(requested, torque)],
                      "motor_phase": phase, "phase_filter_hz": self.phase.cutoff_hz if self.phase else 0.}
@@ -641,10 +650,11 @@ class TrackingBackend(PairedHoldBackend):
             return
         sample = self.receiver.sample()
         validate_velocity_feedback(sample, dq, getattr(self.feedforward, 'friction_velocity_margin', ()))
+        validate_position_feedback(sample, dq, getattr(self.feedforward, 'friction_position_margin', ()), q)
         if self._reconstruction:
             sample = self._reconstruction.correct(sample, self.mapper.offset)
         state = self.raw.read()
-        # The optional tighter velocity-age gate must run before any integral
+        # Optional tighter feedback-age gates must run before any integral
         # or gain mutation; a rejected sample cannot alter the next held target.
         self.validate_reference_target(q)
         active = (self._tracking_active and time.monotonic() >= self._freeze_until

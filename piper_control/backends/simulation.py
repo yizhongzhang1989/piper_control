@@ -16,7 +16,8 @@ from .settling_brake import SettlingBrake
 from .motor_feedback import EncoderSample
 from .dynamics import BulletModel, DynamicsFeedforward
 from .reference_friction import (attenuate_reference_friction, reference_friction,
-                                 velocity_epsilons, velocity_margins)
+                                 velocity_epsilons, velocity_margins, position_margins,
+                                 attenuate_reference_friction_position)
 
 
 class SimulationBackend(BulletModel):
@@ -35,7 +36,8 @@ class SimulationBackend(BulletModel):
                  kp=None, kd=None, friction_scale=None, gravity_scale=None, reference_friction_scale=None,
                  moving_kd=None, gain_ramp_rate=2., position_integral=None, reference_friction_factors=None,
                  dynamics=None, reference_torque_limits=None, settling_brake=None, settling_kd_increment=None,
-                 reference_stiction_velocity_epsilon=None, reference_friction_velocity_margin=None):
+                 reference_stiction_velocity_epsilon=None, reference_friction_velocity_margin=None,
+                 reference_friction_position_margin=None):
         import pybullet as bullet
 
         self._p = bullet
@@ -71,6 +73,8 @@ class SimulationBackend(BulletModel):
         self._reference_stiction_velocity_epsilon = velocity_epsilons(reference_stiction_velocity_epsilon)
         self._reference_friction_velocity_margin = velocity_margins(reference_friction_velocity_margin)
         self._reference_friction_velocity_gain = [1.]*6
+        self._reference_friction_position_margin = position_margins(reference_friction_position_margin)
+        self._reference_friction_position_gain = [1.]*6
         self._reference_limits = (finite_vector(reference_torque_limits, 6, 'reference_torque_limits')
                                   if reference_torque_limits is not None else None)
         if self._reference_limits is not None and (np.any(self._reference_limits <= 0) or np.any(self._reference_limits > 4)):
@@ -299,6 +303,8 @@ class SimulationBackend(BulletModel):
                         self._friction_model, arm_q, desired, self._reference_stiction_velocity_epsilon, **common)
                     reference, self._reference_friction_velocity_gain = attenuate_reference_friction(
                         reference, desired, arm_dq, self._reference_friction_velocity_margin)
+                    reference, self._reference_friction_position_gain = attenuate_reference_friction_position(
+                        reference, desired, self._target, arm_q, self._reference_friction_position_margin)
                     self._friction_efforts += (self._reference_friction_scale * self._reference_friction_factors
                                                * np.where(desired != 0, reference, 0.))
             reference_effort = self._friction_efforts + self._dynamic_efforts
@@ -377,6 +383,8 @@ class SimulationBackend(BulletModel):
                 "reference_friction_scale": self._reference_friction_scale,
                 "reference_stiction_velocity_epsilon": list(self._reference_stiction_velocity_epsilon),
                 "reference_friction_velocity_margin": list(self._reference_friction_velocity_margin),
+                "reference_friction_position_margin": list(self._reference_friction_position_margin),
+                "reference_friction_position_gain": list(self._reference_friction_position_gain),
                 "reference_friction_velocity_gain": self._reference_friction_velocity_gain[:],
                 "hold_kd": self._hold_kd.tolist(),
                 "moving_kd": self._moving_kd.tolist(),

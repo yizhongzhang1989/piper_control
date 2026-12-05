@@ -77,7 +77,9 @@ def make(tmp_path,raw=None,tracking_settings=None):
     controller._holding_damping.clock=lambda:now[0]
     def tick(n=1,dt=.005):
         for _ in range(n):
-            now[0]+=dt
+            # Round the injected clock forward: a nominal interval must not
+            # lose a whole simulated tick when host uptime changes its ULP.
+            now[0]=math.nextafter(now[0]+dt, math.inf)
             controller._tick(now[0],dt)
     return SimpleNamespace(c=controller,b=backend,raw=raw,tick=tick,now=now)
 

@@ -1,6 +1,7 @@
 """Leased paired publication with injected native retention and failure points."""
 import copy
 import json
+import math
 import struct
 
 import pytest
@@ -59,7 +60,7 @@ def build(tmp_path,raw=None,capture=True):
     e.receiver=GuardedReceiver(e.now,e.raw);e.b.receiver=e.receiver
     def tick(n=1,dt=.01,refresh=True):
         for _ in range(n):
-            e.now[0]+=dt
+            e.now[0]=math.nextafter(e.now[0]+dt, math.inf)
             e.raw.driver['can_tx_frames']+=6
             if refresh:e.receiver.refresh()
             e.c._tick(e.now[0],dt)

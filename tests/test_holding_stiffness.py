@@ -57,7 +57,7 @@ def build(tmp_path,raw=None):
     e.b.receiver=e.receiver
     def tick(n=1,dt=.005,refresh=True):
         for _ in range(n):
-            e.now[0]+=dt
+            e.now[0]=math.nextafter(e.now[0]+dt, math.inf)
             if refresh:e.receiver.refresh()
             e.c._tick(e.now[0],dt)
     e.tick=tick
