@@ -76,17 +76,21 @@ class EncoderCache:
             return False
         if can_id in MOTOR_IDS:
             i = can_id - MOTOR_IDS[0]
-            velocity, _current, position = struct.unpack(">hhi", payload)
+            velocity, current, position = struct.unpack(">hhi", payload)
             self.motor[i], self.velocity[i] = position * .001, velocity * .001
             self.stamps[i] = stamp
             self.history[i].append((stamp, self.motor[i], self.velocity[i]))
             self.velocity_guard.observe(i, self.velocity[i], stamp,
-                                        stamp if received_at is None else received_at)
+                                        stamp if received_at is None else received_at,
+                                        self.motor[i], current * .001)
         else:
             i = can_id - JOINT_IDS[0]
             self.joints[2*i:2*i+2] = [math.radians(v * .001) for v in struct.unpack(">ii", payload)]
             self.stamps[6+i] = stamp
             self.history[6+i].append((stamp, *self.joints[2*i:2*i+2]))
+            for j in (2*i, 2*i+1):
+                self.velocity_guard.observe_output(j, self.joints[j], stamp,
+                                                   stamp if received_at is None else received_at)
         return True
 
     def sample(self, now, error=None):

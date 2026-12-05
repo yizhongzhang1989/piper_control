@@ -104,6 +104,10 @@ class AcceptHoldingGains(Request):
     observation_s: Annotated[float, Field(ge=5, le=20, allow_inf_nan=False)] = 5.
 
 
+class AdoptBoundedDerating(AcceptHoldingGains):
+    observation_s: Annotated[float, Field(strict=True, ge=300, le=360, allow_inf_nan=False)] = 300.
+
+
 class HoldingEffortReduction(Request):
     joint: Annotated[int, Field(strict=True,ge=1,le=6)]
     target_equivalent_nm: Annotated[float, Field(strict=True,allow_inf_nan=False)]
@@ -318,6 +322,10 @@ def create_app(controller, ros_bridge=None):
     @app.post('/api/experimental/holding-gains/accept')
     def holding_gains_accept(req: AcceptHoldingGains):
         return controller.holding_gains_accept(**req.model_dump())
+
+    @app.post('/api/experimental/holding-damping/adopt-bounded')
+    def holding_derating_adopt(req: AdoptBoundedDerating):
+        return controller.holding_derating_adopt(**req.model_dump())
 
     @app.post("/api/movej")
     def movej(req: MoveJ):

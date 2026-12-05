@@ -480,6 +480,19 @@ class RobotController:
             self._mode,self._error = 'gain_hold',None
             return result
 
+    def holding_derating_adopt(self, experiment_id, target_kp, target_kd, native_identity, observation_s=300.):
+        with self._lock:
+            self.control_lease.require()
+            if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                raise RuntimeError('Bounded adoption requires an exclusive lease with 1.5 seconds remaining')
+            self._require_idle('adopting a bounded derating hold',allow_damping=True)
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no bounded derating adoption')
+            self._tracking(False)
+            result=self._holding_damping.adopt_bounded(experiment_id,target_kp,target_kd,native_identity,observation_s)
+            self._mode,self._error='gain_hold',None
+            return result
+
     def start_calibration(self, **config):
         from .calibration import CalibrationJob
         with self._lock:
@@ -592,6 +605,7 @@ class RobotController:
             data['capabilities'].append('experimental_holding_gains_accept')
             data['capabilities'].append('experimental_damping_derating')
             data['capabilities'].append('experimental_damping_derating_extension')
+            data['capabilities'].append('experimental_bounded_derating_adoption')
             data['capabilities'].append('experimental_paired_holding_stiffness')
             data['capabilities'].append('experimental_holding_effort_reduction')
         if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):

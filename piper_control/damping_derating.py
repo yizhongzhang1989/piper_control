@@ -50,6 +50,10 @@ def record_velocity_limits(record):
 
 
 def validate_derating_intent(record,depth=0):
+    if record['schema_version'] == 11:
+        from .bounded_derating_adoption import validate_record
+        validate_record(record)
+        return validate_derating_intent(record['bounded_source'], depth)
     evidence=record['gain_observation'];limits=record['derating_limits']
     candidates=derating_candidates(record['kp'],record['original_kd'],
                                    evidence['target_kd'],evidence['duration_s'])
@@ -107,7 +111,7 @@ class RecoverableHoldingDamping(HoldingDamping):
     @property
     def derating(self):
         return bool(getattr(self,'_starting_derating',False) or
-                    self.record and self.record['schema_version'] in (5,6,10))
+                    self.record and self.record['schema_version'] in (5,6,10,11))
 
     @property
     def monitored_recovery(self):
@@ -115,10 +119,12 @@ class RecoverableHoldingDamping(HoldingDamping):
 
     @property
     def monitor_limit(self):
+        if getattr(self,'bounded_monitoring',False):return .18
         return .9 if self.derating else .02
 
     @property
     def observation_velocity_limit(self):
+        if getattr(self,'bounded_monitoring',False):return .18
         return .9 if self.derating and not self.accepting else .02
 
     def _observe(self):
@@ -132,7 +138,7 @@ class RecoverableHoldingDamping(HoldingDamping):
                     # the separately qualified process on every observation.
                     or value['state']['extra'].get('driver_pid') not in (None,self.gain_observation['native_identity']['pid'])):
                 raise RuntimeError('Derating requires retained native gains, zero adaptive scale and raw feedback')
-            if self.record and self.record['schema_version'] in (5,6,10):
+            if self.record and self.record['schema_version'] in (5,6,10,11):
                 self._check_physical_bounds(value)
         return value
 
@@ -178,6 +184,8 @@ class RecoverableHoldingDamping(HoldingDamping):
                 or resume_id != self.record['id']):
             raise RuntimeError('Extension requires this inactive locked derating transaction')
         previous=copy.deepcopy(self.record)
+        if previous['schema_version'] == 11:
+            raise RuntimeError('A bounded adoption request must finish before another damping extension')
         completed=previous.get('completed_transition')
         if (not isinstance(completed,dict) or completed.get('restoring') is not False
                 or completed['kd'] != list(self.b.raw.kd)):
@@ -220,6 +228,8 @@ class RecoverableHoldingDamping(HoldingDamping):
 
     def start_derating(self,target_kd,duration_s,native_identity,effort_limits,resume_id=None,velocity_limits=None):
         if self.active:raise RuntimeError('Derating is already active')
+        if self.record and self.record['schema_version'] == 11 and self.locked:
+            raise RuntimeError('Use a fresh explicit bounded adoption observation for this completed endpoint')
         if not self.b.velocity_guard_available:raise RuntimeError('Derating requires received-frame velocity monitoring')
         saved=self.record
         if resume_id is None:
@@ -284,6 +294,7 @@ class RecoverableHoldingDamping(HoldingDamping):
             self.started=self.last_advance=self.clock()
             self.baseline_started=None;self.baseline_samples=0;self.baseline_tx=None
             self.active=True;self.status='observing_derating_baseline';self.error=None
+            self.bounded_monitoring=False
             try:
                 if resume_id is not None:self.b.configure_velocity_guard(None)
                 self.b.configure_velocity_guard(.9)
@@ -306,12 +317,24 @@ class RecoverableHoldingDamping(HoldingDamping):
         return super().restore(*args,**kwargs)
 
     def accept(self,*args,**kwargs):
+        if self.record and self.record['schema_version'] == 11:
+            raise RuntimeError('Use explicit bounded adoption for this saved observation contract')
         if self.derating:
             value=self._observe()
             self._check_anchor(value)
             if max(map(abs,value['state']['velocities'])) > .005:
                 raise RuntimeError('Derating acceptance requires a stationary output baseline')
         return super().accept(*args,**kwargs)
+
+    def adopt_bounded(self,experiment_id,target_kp,target_kd,native_identity,observation_s=300.):
+        from .bounded_derating_adoption import start
+        return start(self,experiment_id,target_kp,target_kd,native_identity,observation_s)
+
+    def _acceptance_tick(self,now):
+        if self.record and self.record['schema_version'] == 11:
+            from .bounded_derating_adoption import tick
+            return tick(self,now)
+        return super()._acceptance_tick(now)
 
     def _output_change_guard(self,value,previous,candidate,original):
         if not self.derating:return super()._output_change_guard(value,previous,candidate,original)

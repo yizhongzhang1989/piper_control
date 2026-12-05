@@ -18,6 +18,40 @@ class VelocityGuard:
         self.counts = [0] * 6
         self.peaks = [0.] * 6
         self.event = None
+        self._reset_statistics()
+
+    def _reset_statistics(self):
+        self.speed_squared = [0.] * 6
+        self.current_mean = [0.] * 6
+        self.current_m2 = [0.] * 6
+        self.motor_min = [None] * 6
+        self.motor_max = [None] * 6
+        self.motor_first = [None] * 6
+        self.output_counts = [0] * 6
+        self.output_min = [None] * 6
+        self.output_max = [None] * 6
+        self.output_first = [None] * 6
+        self.output_last = [None] * 6
+        self.statistics_error = None
+
+    def observe_output(self, index, position, stamp, now):
+        """Unfiltered output encoder samples, separate from motor feedback."""
+        if self.limit is None or stamp <= self.armed_at:
+            return
+        previous = self.output_last[index]
+        if previous is not None and stamp <= previous:
+            return
+        if (not math.isfinite(now) or not 0 <= now-stamp <= self.timeout
+                or stamp-(self.armed_at if previous is None else previous) > self.timeout):
+            self.statistics_error = self.statistics_error or 'Output encoder timestamp or gap invalid'
+        if previous is None:
+            self.output_first[index] = stamp
+            self.output_min[index] = self.output_max[index] = position
+        else:
+            self.output_min[index] = min(self.output_min[index], position)
+            self.output_max[index] = max(self.output_max[index], position)
+        self.output_last[index] = stamp
+        self.output_counts[index] += 1
 
     def configure(self, limit, now, stamps, velocities):
         if limit is None:
@@ -38,6 +72,7 @@ class VelocityGuard:
         self.counts = [0] * 6
         self.peaks = [abs(v) for v in velocities]
         self.event = None
+        self._reset_statistics()
 
     def _trip(self, reason, now, index=None, stamp=None, velocity=None):
         if self.event is None:
@@ -46,7 +81,7 @@ class VelocityGuard:
                               received_monotonic=stamp, velocity_rad_s=velocity,
                               limit_rad_s=self.limit)
 
-    def observe(self, index, velocity, stamp, now):
+    def observe(self, index, velocity, stamp, now, position=None, current=None):
         """Called only for complete, accepted, monotonically ordered motor frames."""
         if self.limit is None or stamp <= self.armed_at or stamp <= self.stamps[index]:
             return
@@ -54,6 +89,19 @@ class VelocityGuard:
         self.stamps[index] = stamp
         self.counts[index] += 1
         self.peaks[index] = max(self.peaks[index], abs(velocity))
+        self.speed_squared[index] += velocity * velocity
+        if position is None or current is None:
+            self.statistics_error = self.statistics_error or 'Motor position/current statistics unavailable'
+        else:
+            if self.motor_first[index] is None:
+                self.motor_first[index] = stamp
+                self.motor_min[index] = self.motor_max[index] = position
+            else:
+                self.motor_min[index] = min(self.motor_min[index], position)
+                self.motor_max[index] = max(self.motor_max[index], position)
+            delta = current-self.current_mean[index]
+            self.current_mean[index] += delta/self.counts[index]
+            self.current_m2[index] += delta*(current-self.current_mean[index])
         if not math.isfinite(now) or not 0 <= now-stamp <= self.timeout:
             self._trip('motor frame timestamp is stale or in the future', now, index, stamp, velocity)
         elif stamp-previous > self.timeout:
@@ -73,4 +121,12 @@ class VelocityGuard:
                     generation=self.generation, armed_monotonic=self.armed_at,
                     feedback_timeout_s=self.timeout, received_counts=list(self.counts),
                     peak_abs_velocity_rad_s=list(self.peaks), event=copy.deepcopy(self.event),
+                    statistics=dict(version=1, error=self.statistics_error,
+                        speed_rms_rad_s=[math.sqrt(s/n) if n else None for s,n in zip(self.speed_squared,self.counts)],
+                        current_ac_rms_a=[math.sqrt(max(0.,s/n)) if n else None for s,n in zip(self.current_m2,self.counts)],
+                        motor_min_rad=list(self.motor_min), motor_max_rad=list(self.motor_max),
+                        motor_first_monotonic=list(self.motor_first), motor_last_monotonic=list(self.stamps),
+                        output_counts=list(self.output_counts), output_min_rad=list(self.output_min),
+                        output_max_rad=list(self.output_max), output_first_monotonic=list(self.output_first),
+                        output_last_monotonic=list(self.output_last)),
                     scope='Received motor frames; software stop, not a hard velocity limit')

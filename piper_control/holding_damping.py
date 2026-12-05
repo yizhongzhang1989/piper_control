@@ -33,7 +33,7 @@ def validate_intent_record(record, identity, depth=0):
     """Validate a record and the bounded ancestry of downward extensions."""
     if depth > 8:
         raise ValueError('Derating ancestry exceeds eight downward extensions')
-    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7,8,9,10)
+    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7,8,9,10,11)
             or record['identity'] != identity or type(record['requires_restore']) is not bool):
         raise ValueError('Damping intent schema or identity does not match this backend')
     uuid.UUID(record['id'])
@@ -47,14 +47,14 @@ def validate_intent_record(record, identity, depth=0):
             or not isinstance(anchor['frames'],dict) or len(anchor['scales']) != 3
             or any(type(v) not in (int,float) or not math.isfinite(v) for v in anchor['scales'])):
         raise ValueError('Invalid damping hold anchor')
-    if record['schema_version'] in (2,3,4,5,6,7,8,9,10):
+    if record['schema_version'] in (2,3,4,5,6,7,8,9,10,11):
         evidence=record['gain_observation']
         if evidence['kind']!='declared_native_output':raise ValueError('Unknown gain observation kind')
         validate_native_identity(evidence['native_identity'])
         if record['schema_version'] in (7,8):
             from .paired_holding_stiffness import validate_paired_intent
             expected=validate_paired_intent(record)
-        elif record['schema_version'] in (5,6,10):
+        elif record['schema_version'] in (5,6,10,11):
             from .damping_derating import validate_derating_intent
             expected=validate_derating_intent(record,depth)
         elif record['schema_version'] in (3,4):
@@ -104,6 +104,9 @@ def validate_intent_record(record, identity, depth=0):
         if (monitor.get('armed') is not True or monitor.get('ready') is not True
                 or monitor.get('limit_rad_s') != .02 or monitor.get('event') is not None):
             raise ValueError('Accepted gain monitoring evidence is inconsistent')
+    if record['schema_version'] == 11:
+        from .bounded_derating_adoption import validate_record
+        validate_record(record)
     return record
 
 
@@ -127,6 +130,7 @@ class HoldingDamping:
                 self.gain_observation = record.get('gain_observation')
                 self.locked = record['requires_restore'] is not False
                 self.status = ('recovery_required' if self.locked else
+                               'adopted_bounded_hold' if record.get('bounded_adoption') else
                                'accepted' if record.get('accepted') else 'restored')
             except Exception as exc:
                 self.locked = True
@@ -167,6 +171,7 @@ class HoldingDamping:
     def snapshot(self):
         return dict(available=True, active=self.active, requires_restore=self.locked,
                     accepting=self.accepting, acceptance=copy.deepcopy(self.acceptance),
+                    bounded_adoption=None if self.record is None else copy.deepcopy(self.record.get('bounded_adoption')),
                     kind='damping_derating' if self.derating else 'stiffness' if self.varying_stiffness else 'damping',
                     original_kp=None if self.record is None else self.record['kp'],
                     requested_kp=list(self.b.raw.kp), confirmed_kp=getattr(self,'confirmed_kp',None),
@@ -542,6 +547,7 @@ class HoldingDamping:
         if proposed_kp is None:
             baseline=self.record
             # A downward extension retains the first trial's intercept bound.
+            if baseline['schema_version']==11:baseline=baseline['bounded_source']
             while baseline['schema_version']==10:baseline=baseline['predecessor']
             previous, candidate, original = [encode(k) for k in (self.b.raw.kd,proposed,baseline['original_kd'])]
         else:
