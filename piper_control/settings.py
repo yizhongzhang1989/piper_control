@@ -66,10 +66,10 @@ class RuntimeSettings:
         self.fields['motion.joint_velocity']['element_max']=c.model.velocity.tolist()
         for attr, label, lo, hi, unit in [
             ('stream_timeout', '实时指令超时', .02, 1., 's'),
-            ('goal_timeout', '到位等待超时', .1, 120., 's'),
+            ('goal_timeout', '到位等待超时', .1, 900., 's'),
             ('goal_velocity_tolerance', '到位速度容差', .0001, .2, 'rad/s'),
             ('goal_velocity_window', '到位速度 RMS 窗口', 0., 5., 's'),
-            ('goal_settle_time', '连续稳定时间', .01, 30., 's'),
+            ('goal_settle_time', '连续稳定时间', .01, 360., 's'),
             ('joint_goal_tolerances', '逐轴到位容差', .00001, .1, 'rad'),
             ('tcp_position_tolerance', 'TCP 到位容差', .00001, .05, 'm')]:
             self._add('motion.'+attr, label, '运动与到位', c, attr, lo, hi, unit=unit,
