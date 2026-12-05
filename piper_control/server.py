@@ -74,6 +74,7 @@ class DerateDamping(Request):
     duration_s: Annotated[float, Field(ge=2, le=30, allow_inf_nan=False)] = 30.
     resume_id: str | None = None
     velocity_limits: Annotated[list[Positive], Field(min_length=6, max_length=6)] | None = None
+    extend: StrictBool = False
 
 
 class HoldingStiffness(Request):

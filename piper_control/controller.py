@@ -397,9 +397,11 @@ class RobotController:
                           ('idle' if self.backend.read()['enabled'] else 'disabled'))
             return result
 
-    def derate_holding_damping(self, target_kd, native_identity, effort_limits, duration_s=30., resume_id=None, velocity_limits=None):
+    def derate_holding_damping(self, target_kd, native_identity, effort_limits, duration_s=30., resume_id=None, velocity_limits=None, extend=False):
         """Explicit frozen-hold recovery; an existing reference is pinned unchanged."""
         with self._lock:
+            if type(extend) is not bool or extend and resume_id is None:
+                raise ValueError('Explicit downward extension requires a saved transaction id')
             self.control_lease.require()
             if self.control_lease.snapshot()['remaining_s'] < 1.5:
                 raise RuntimeError('Derating requires an exclusive lease with 1.5 seconds remaining')
@@ -408,7 +410,8 @@ class RobotController:
                 raise RuntimeError('This backend has no damping derating recovery')
             if resume_id is None:self._require_velocity_guard_disabled()
             self._tracking(False)
-            result=self._holding_damping.start_derating(target_kd,duration_s,native_identity,effort_limits,resume_id,velocity_limits)
+            operation=(self._holding_damping.extend_derating if extend else self._holding_damping.start_derating)
+            result=operation(target_kd,duration_s,native_identity,effort_limits,resume_id,velocity_limits)
             self._mode,self._error='gain_hold',None
             return result
 
@@ -588,6 +591,7 @@ class RobotController:
             data['capabilities'].append('experimental_holding_stiffness_reduction')
             data['capabilities'].append('experimental_holding_gains_accept')
             data['capabilities'].append('experimental_damping_derating')
+            data['capabilities'].append('experimental_damping_derating_extension')
             data['capabilities'].append('experimental_paired_holding_stiffness')
             data['capabilities'].append('experimental_holding_effort_reduction')
         if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):

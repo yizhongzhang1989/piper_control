@@ -26,8 +26,14 @@ def near(a, b, tolerance=1e-8):
 
 def read_intent(path, identity):
     """Validate durable recovery metadata before trusting even a completed flag."""
-    record = json.loads(path.read_text())
-    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7,8,9)
+    return validate_intent_record(json.loads(path.read_text()),identity)
+
+
+def validate_intent_record(record, identity, depth=0):
+    """Validate a record and the bounded ancestry of downward extensions."""
+    if depth > 8:
+        raise ValueError('Derating ancestry exceeds eight downward extensions')
+    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7,8,9,10)
             or record['identity'] != identity or type(record['requires_restore']) is not bool):
         raise ValueError('Damping intent schema or identity does not match this backend')
     uuid.UUID(record['id'])
@@ -41,16 +47,16 @@ def read_intent(path, identity):
             or not isinstance(anchor['frames'],dict) or len(anchor['scales']) != 3
             or any(type(v) not in (int,float) or not math.isfinite(v) for v in anchor['scales'])):
         raise ValueError('Invalid damping hold anchor')
-    if record['schema_version'] in (2,3,4,5,6,7,8,9):
+    if record['schema_version'] in (2,3,4,5,6,7,8,9,10):
         evidence=record['gain_observation']
         if evidence['kind']!='declared_native_output':raise ValueError('Unknown gain observation kind')
         validate_native_identity(evidence['native_identity'])
         if record['schema_version'] in (7,8):
             from .paired_holding_stiffness import validate_paired_intent
             expected=validate_paired_intent(record)
-        elif record['schema_version'] in (5,6):
+        elif record['schema_version'] in (5,6,10):
             from .damping_derating import validate_derating_intent
-            expected=validate_derating_intent(record)
+            expected=validate_derating_intent(record,depth)
         elif record['schema_version'] in (3,4):
             if record['motor_velocity_limit'] != .02 or evidence['target_kd'] != list(kd):
                 raise ValueError('Stiffness intent requires fixed damping and 0.02 rad/s monitoring')
@@ -534,7 +540,10 @@ class HoldingDamping:
                 raise RuntimeError('Damping would cross the active-impedance quantization boundary')
             return _core.encode_mit_command(target,[0.]*6,list(kp),applied,[0.]*6,offset)
         if proposed_kp is None:
-            previous, candidate, original = [encode(k) for k in (self.b.raw.kd,proposed,self.record['original_kd'])]
+            baseline=self.record
+            # A downward extension retains the first trial's intercept bound.
+            while baseline['schema_version']==10:baseline=baseline['predecessor']
+            previous, candidate, original = [encode(k) for k in (self.b.raw.kd,proposed,baseline['original_kd'])]
         else:
             config=d['configuration']
             q=value['state']['positions']

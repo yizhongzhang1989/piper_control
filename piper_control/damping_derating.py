@@ -49,7 +49,7 @@ def record_velocity_limits(record):
     return bounded_velocity_limits(limits['axis'],limits.get('velocity_rad_s'))
 
 
-def validate_derating_intent(record):
+def validate_derating_intent(record,depth=0):
     evidence=record['gain_observation'];limits=record['derating_limits']
     candidates=derating_candidates(record['kp'],record['original_kd'],
                                    evidence['target_kd'],evidence['duration_s'])
@@ -67,6 +67,21 @@ def validate_derating_intent(record):
         raise ValueError('Schema 6 requires explicit per-axis velocity limits')
     record_velocity_limits(record)
     for key in ('motor_positions','output_positions'):_six(record['physical_anchor'][key])
+    if record['schema_version']==10:
+        from .holding_damping import validate_intent_record
+        previous=validate_intent_record(record['predecessor'],record['identity'],depth+1)
+        completed=previous.get('completed_transition')
+        if (previous['schema_version'] not in (5,6,10) or not previous['requires_restore']
+                or previous['id']==record['id'] or not isinstance(completed,dict)
+                or record['original_kd'] != completed['kd']
+                or any(record[k] != previous[k] for k in ('anchor','physical_anchor','kp'))
+                or record_velocity_limits(record) != record_velocity_limits(previous)
+                or limits['axis'] != previous['derating_limits']['axis']
+                or limits['effort_nm'] != previous['derating_limits']['effort_nm']
+                or evidence['native_identity'] != previous['gain_observation']['native_identity']):
+            raise ValueError('Downward extension changed the original frozen hold or recovery limits')
+    elif 'predecessor' in record:
+        raise ValueError('Derating ancestry requires schema 10')
     baseline=record.get('baseline_confirmation')
     if baseline is not None:
         if (type(baseline['observed_s']) not in (int,float)
@@ -92,7 +107,7 @@ class RecoverableHoldingDamping(HoldingDamping):
     @property
     def derating(self):
         return bool(getattr(self,'_starting_derating',False) or
-                    self.record and self.record['schema_version'] in (5,6))
+                    self.record and self.record['schema_version'] in (5,6,10))
 
     @property
     def monitored_recovery(self):
@@ -117,7 +132,7 @@ class RecoverableHoldingDamping(HoldingDamping):
                     # the separately qualified process on every observation.
                     or value['state']['extra'].get('driver_pid') not in (None,self.gain_observation['native_identity']['pid'])):
                 raise RuntimeError('Derating requires retained native gains, zero adaptive scale and raw feedback')
-            if self.record and self.record['schema_version'] in (5,6):
+            if self.record and self.record['schema_version'] in (5,6,10):
                 self._check_physical_bounds(value)
         return value
 
@@ -156,6 +171,52 @@ class RecoverableHoldingDamping(HoldingDamping):
         if self._anchor(value) != self.record['anchor']:
             raise RuntimeError('Derating frozen target, reference, compensation, frames or native settings changed')
         self._check_physical_bounds(value)
+
+    def extend_derating(self,target_kd,duration_s,native_identity,effort_limits,resume_id,velocity_limits):
+        """Continue below an unaccepted endpoint without unlocking or reanchoring."""
+        if (self.active or not self.locked or not self.derating or self.record is None
+                or resume_id != self.record['id']):
+            raise RuntimeError('Extension requires this inactive locked derating transaction')
+        previous=copy.deepcopy(self.record)
+        completed=previous.get('completed_transition')
+        if (not isinstance(completed,dict) or completed.get('restoring') is not False
+                or completed['kd'] != list(self.b.raw.kd)):
+            raise RuntimeError('Extension requires the exact completed unaccepted endpoint')
+        limits=previous['derating_limits']
+        if (native_identity != previous['gain_observation']['native_identity']
+                or list(effort_limits) != limits['effort_nm']
+                or bounded_velocity_limits(limits['axis'],velocity_limits) != record_velocity_limits(previous)):
+            raise RuntimeError('Extension cannot change native identity or recovery limits')
+        candidates=derating_candidates(previous['kp'],self.b.raw.kd,target_kd,duration_s)
+        axis=next(i for i,(a,b) in enumerate(zip(self.b.raw.kd,target_kd)) if a!=b)
+        if axis != limits['axis']:
+            raise RuntimeError('Extension must reduce damping on the original selected axis')
+        value=self._observe()
+        self._check_anchor(value)
+        if not self._acknowledged(value):
+            raise RuntimeError('Extension requires confirmed native endpoint gains')
+        record=dict(schema_version=10,id=uuid.uuid4().hex,identity=self.identity(),
+                    original_kd=list(self.b.raw.kd),kp=copy.deepcopy(previous['kp']),
+                    anchor=copy.deepcopy(previous['anchor']),requires_restore=True,created_unix=time.time(),
+                    gain_observation=dict(kind='declared_native_output',native_identity=copy.deepcopy(native_identity),
+                        duration_s=duration_s,target_kd=list(target_kd),candidates=candidates),
+                    motor_velocity_limit=.9,derating_limits=copy.deepcopy(limits),
+                    physical_anchor=copy.deepcopy(previous['physical_anchor']),predecessor=previous)
+        record['derating_limits'].pop('other_velocity_rad_s',None)
+        record['derating_limits']['velocity_rad_s']=record_velocity_limits(previous)
+        # Retain the original displacement anchor and every failed predecessor;
+        # a new endpoint is never represented as acceptance of the old one.
+        validate_derating_intent(record)
+        self.record=record
+        self.gain_observation=copy.deepcopy(record['gain_observation'])
+        self.witness=None
+        self.status,self.error='recovery_required',None
+        try:self._persist(record)
+        except Exception as exc:
+            self.error=str(exc)
+            raise
+        return self.start_derating(target_kd,duration_s,native_identity,effort_limits,
+                                   record['id'],velocity_limits)
 
     def start_derating(self,target_kd,duration_s,native_identity,effort_limits,resume_id=None,velocity_limits=None):
         if self.active:raise RuntimeError('Derating is already active')

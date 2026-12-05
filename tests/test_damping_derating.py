@@ -41,7 +41,7 @@ class DeratingRaw(Raw):
         if self.path is not None and self.path.exists() and self.kd!=self.last_checked_gain:
             record=json.loads(self.path.read_text())
             self.last_checked_gain=list(self.kd)
-            if record['requires_restore'] and record['schema_version'] in (5,6):
+            if record['requires_restore'] and record['schema_version'] in (5,6,10):
                 assert dict(kp=self.kp,kd=self.kd) in record['gain_observation']['candidates']
         super().command(q,dq,torque)
         self.driver['can_tx_frames']+=6
@@ -283,3 +283,126 @@ def test_attach_only_pid_metadata_keeps_the_explicit_process_witness(rig,monkeyp
     assert e.c._holding_damping.active and e.raw.kd[3]<KD[3]
     held=list(e.raw.kd);witness.valid=False;e.tick()
     assert not e.c._holding_damping.active and e.c._holding_damping.locked and e.raw.kd==held
+
+
+def finish_unaccepted(e):
+    token,result=begin(e)
+    run(e,token,35)
+    assert e.c._holding_damping.locked and not e.c._holding_damping.active
+    return token,result
+
+
+def test_extension_retains_original_anchor_and_failed_parent_until_stationary_acceptance(rig):
+    e=rig;token,previous=finish_unaccepted(e)
+    parent=read_intent(e.raw.path,e.c._holding_damping.identity())
+    lower=TARGET[:3]+[.3]+TARGET[4:]
+    with control_scope(token):
+        extended=e.c.derate_holding_damping(lower,IDENTITY,EFFORT,duration_s=4.,resume_id=previous['id'],extend=True)
+    record=read_intent(e.raw.path,e.c._holding_damping.identity())
+    assert record['schema_version']==10 and record['predecessor']==parent
+    assert record['anchor']==parent['anchor'] and record['physical_anchor']==parent['physical_anchor']
+    assert record['id']!=parent['id'] and record['requires_restore'] and e.raw.kd==TARGET
+    run(e,token,7)
+    assert e.raw.kd==lower and e.c._holding_damping.locked
+    with control_scope(token),pytest.raises(RuntimeError):e.c.movej(Q)
+    with control_scope(token),pytest.raises(RuntimeError):e.c.holding_damping(restore=True)
+    e.raw.velocity=[0.]*6;e.tick()
+    with control_scope(token):e.c.holding_gains_accept(extended['id'],e.raw.kp,lower,IDENTITY)
+    run(e,token,6)
+    accepted=read_intent(e.raw.path,e.c._holding_damping.identity())
+    assert accepted['accepted']['kd']==lower and accepted['predecessor']==parent
+    assert accepted['predecessor']['requires_restore'] and not accepted['requires_restore']
+    assert all(v['q']==Q for v in e.raw.sent)
+
+
+@pytest.mark.parametrize('invalid',['missing_id','active','id','increase','other_axis','effort','velocity','displacement','identity','not_completed','implicit'])
+def test_extension_rejects_changed_or_unqualified_recovery_before_writes(rig,invalid):
+    e=rig
+    if invalid=='active':token,previous=begin(e);run(e,token,2)
+    else:token,previous=finish_unaccepted(e)
+    lower=TARGET[:3]+[.3]+TARGET[4:]
+    kwargs=dict(target_kd=lower,native_identity=IDENTITY,effort_limits=EFFORT,duration_s=4.,resume_id=previous['id'],extend=True)
+    if invalid=='missing_id':kwargs['resume_id']=None
+    elif invalid=='id':kwargs['resume_id']='unrelated'
+    elif invalid=='increase':kwargs['target_kd']=TARGET[:3]+[.7]+TARGET[4:]
+    elif invalid=='other_axis':kwargs['target_kd']=TARGET[:4]+[.2]+TARGET[5:]
+    elif invalid=='effort':kwargs['effort_limits']=[20.]*6
+    elif invalid=='velocity':kwargs['velocity_limits']=[.02,.02,.02,.9,.15,.02]
+    elif invalid=='displacement':e.raw.q[3]+=.006;e.receiver.refresh()
+    elif invalid=='identity':kwargs['native_identity']=dict(IDENTITY,pid=999)
+    elif invalid=='not_completed':e.c._holding_damping.record.pop('completed_transition')
+    elif invalid=='implicit':kwargs['extend']=False
+    held=list(e.raw.kd);sent=len(e.raw.sent);saved=e.raw.path.read_bytes()
+    with control_scope(token),pytest.raises((ValueError,RuntimeError)):
+        e.c.derate_holding_damping(**kwargs)
+    assert e.raw.kd==held and len(e.raw.sent)==sent and e.raw.path.read_bytes()==saved
+
+
+def test_extension_disk_failure_keeps_locked_endpoint_and_sends_no_gain(rig,monkeypatch):
+    e=rig;token,previous=finish_unaccepted(e);sent=len(e.raw.sent)
+    monkeypatch.setattr(e.c._holding_damping,'_persist',lambda r:(_ for _ in ()).throw(OSError('disk')))
+    with control_scope(token),pytest.raises(OSError):
+        e.c.derate_holding_damping(TARGET[:3]+[.3]+TARGET[4:],IDENTITY,EFFORT,4.,previous['id'],extend=True)
+    assert e.raw.kd==TARGET and len(e.raw.sent)==sent and e.c._holding_damping.locked
+    with control_scope(token),pytest.raises(RuntimeError):e.c.movej(Q)
+
+
+def test_extension_restart_preserves_ancestry_and_original_displacement_bound(rig,tmp_path):
+    e=rig;token,previous=finish_unaccepted(e);lower=TARGET[:3]+[.3]+TARGET[4:]
+    with control_scope(token):extended=e.c.derate_holding_damping(lower,IDENTITY,EFFORT,4.,previous['id'],extend=True)
+    run(e,token,2);held=list(e.raw.kd);e.c.close();restored=build(tmp_path,e.raw)
+    try:
+        assert restored.c._holding_damping.locked and restored.c._holding_damping.derating
+        token=restored.c.acquire_control('restart',30)['token']
+        with control_scope(token):restored.c.derate_holding_damping(lower,IDENTITY,EFFORT,4.,extended['id'])
+        run(restored,token,7)
+        assert restored.raw.kd==lower and lower[3]<held[3]<TARGET[3]
+        restored.raw.q[3]+=.006;restored.receiver.refresh()
+        with control_scope(token),pytest.raises(RuntimeError,match='original'):
+            restored.c.derate_holding_damping(lower,IDENTITY,EFFORT,4.,extended['id'])
+    finally:restored.c.close()
+
+
+def test_tampered_extension_ancestry_cannot_be_loaded(rig):
+    e=rig;token,previous=finish_unaccepted(e)
+    with control_scope(token):e.c.derate_holding_damping(TARGET[:3]+[.3]+TARGET[4:],IDENTITY,EFFORT,4.,previous['id'],extend=True)
+    original=json.loads(e.raw.path.read_text())
+    for mutate in (lambda r:r['predecessor'].update(requires_restore=False),
+                   lambda r:r['predecessor']['physical_anchor']['motor_positions'].__setitem__(3,1.),
+                   lambda r:r['predecessor']['gain_observation']['candidates'].pop(),
+                   lambda r:r['derating_limits']['effort_nm'].__setitem__(3,10.)):
+        record=copy.deepcopy(original);mutate(record);e.raw.path.write_text(json.dumps(record))
+        with pytest.raises(ValueError):read_intent(e.raw.path,e.c._holding_damping.identity())
+
+
+def test_http_extension_requires_strict_flag_lease_and_matching_saved_id(rig):
+    e=rig;token,previous=finish_unaccepted(e);client=TestClient(create_app(e.c))
+    payload=dict(target_kd=TARGET[:3]+[.3]+TARGET[4:],native_identity=IDENTITY,
+                 effort_limits=EFFORT,duration_s=4.,resume_id=previous['id'],extend=True)
+    assert client.post('/api/experimental/holding-damping/derate',json=payload).status_code==409
+    from test_holding_damping import KP
+    assert e.raw.kp==KP and e.raw.kd==TARGET
+    with control_scope(token):e.c.release_control()
+    lease=client.post('/api/control/acquire',json=dict(owner='extension-http',ttl_s=30))
+    assert lease.status_code==200
+    headers={'X-Control-Token':lease.json()['token']}
+    bad=dict(payload,extend=1)
+    assert client.post('/api/experimental/holding-damping/derate',json=bad,headers=headers).status_code==422
+    response=client.post('/api/experimental/holding-damping/derate',json=payload,headers=headers)
+    assert response.status_code==200,response.text
+    assert response.json()['requires_restore'] and response.json()['id']!=previous['id']
+    assert e.raw.kd==TARGET
+
+
+def test_extension_wire_intercept_remains_relative_to_first_trial(rig):
+    from piper_control.backends.hold_gain_preflight import equivalent_effort
+    from piper_control.backends.load_preserving_stiffness import encode_supported_hold
+    e=rig;token,previous=finish_unaccepted(e);lower=TARGET[:3]+[.3]+TARGET[4:]
+    with control_scope(token):e.c.derate_holding_damping(lower,IDENTITY,EFFORT,4.,previous['id'],extend=True)
+    run(e,token,7)
+    value=e.b.holding_damping_observation();gravity=value['state']['extra']['driver']['gravity_torque']
+    original=encode_supported_hold(e.raw.kp,KD,value['actuator'],gravity)
+    endpoint=encode_supported_hold(e.raw.kp,lower,value['actuator'],gravity)
+    a,b=[equivalent_effort(f,value['motor_positions'],[0.]*6) for f in (original,endpoint)]
+    expected=max(abs(x-y)for x,y in zip(a,b))
+    assert e.c._holding_damping.guard_metrics['max_zero_velocity_intercept_nm']==pytest.approx(expected)
