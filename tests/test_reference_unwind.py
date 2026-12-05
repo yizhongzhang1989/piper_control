@@ -54,6 +54,26 @@ def test_saturated_counter_bias_does_not_report_additional_release():
                   motor_velocity=[.2]*6, retained_support=[.088]*6, integrate=False)
     assert value.bias == (-.03,)*6
     assert value.unwinding == (False,)*6
+    assert value.unwind_updates == (0,)*6 and value.unwind_travel == (0.,)*6
+
+
+def test_brief_release_remains_observable_after_instantaneous_flag_clears():
+    value = integral(reference_unwind=True)
+    value.advance([0.]*6, [0.]*6, .005, [0.]*6,
+                  motor_velocity=[-.02]*6, retained_support=[-.088]*6)
+    assert value.unwind_updates == (1,)*6
+    assert value.unwind_travel == pytest.approx([.0001]*6)
+    value.advance([0.]*6, [0.]*6, .005, [0.]*6,
+                  motor_velocity=[0.]*6, retained_support=[-.088]*6)
+    assert value.unwinding == (False,)*6
+    assert value.unwind_updates == (1,)*6
+    assert value.unwind_travel == pytest.approx([.0001]*6)
+    # A reference recenter is not a new integrator observation lifetime.
+    transferred = value.recentered([True]*6)
+    assert transferred.unwind_updates == value.unwind_updates
+    assert transferred.unwind_travel == value.unwind_travel
+    value.reset()
+    assert value.unwind_updates == (0,)*6 and value.unwind_travel == (0.,)*6
 
 
 @pytest.mark.parametrize('case', ['stationary', 'returning', 'behind', 'matching', 'frozen', 'fast'])
@@ -129,6 +149,8 @@ def test_tracking_uses_retained_support_and_keeps_reference_and_measurements(rig
     assert e.b.hold_reference_status() == e.reference
     assert e.c.state()['positions'] == before
     assert e.b.read()['extra']['position_integral']['reference_unwind'] is True
+    assert e.b.read()['extra']['position_integral']['unwind_updates'][1] > 0
+    assert e.b.read()['extra']['position_integral']['unwind_travel_rad'][1] > 0
     assert e.c.motion(e.motion['id'])['status'] == 'running'
     assert e.raw.sent[-1]['q'][1] == pytest.approx(.5002+e.b.integral.bias[1])
 
@@ -150,6 +172,7 @@ def test_terminal_boundaries_preserve_last_counter_bias_and_actuator(rig, bounda
     assert e.b.integral.bias == bias and e.raw.sent[-1]['q'] == target
     assert e.b.hold_reference_status() == e.reference
     assert not any(e.b.read()['extra']['position_integral']['unwinding'])
+    assert e.b.read()['extra']['position_integral']['unwind_updates'][1] > 0
 
 
 def test_runtime_option_is_idle_only_boolean_atomic_and_keeps_hold(tmp_path):

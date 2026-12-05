@@ -27,6 +27,8 @@ class PositionIntegral:
         self.unwind_rate = float(unwind_rate)
         self.unwind_lead_time = float(unwind_lead_time)
         self.unwinding = (False,)*6
+        self.unwind_updates = (0,)*6
+        self.unwind_travel = (0.,)*6
         self._anchors = [None]*6
         if (any(not 0 <= k <= 2 for k in self.gains)
                 or not 0 < self.limit <= .03 or not 0 < self.rate <= .01
@@ -120,6 +122,13 @@ class PositionIntegral:
                         active = True
             updated.append(max(-self.limit, min(self.limit, b+change)))
             unwinding.append(active)
+        # Publication can be slower than this loop. Retain counts and absolute
+        # applied travel so a brief release is not hidden by the next inactive
+        # sample. These diagnostics never feed back into the correction.
+        self.unwind_updates = tuple(n+int(active) for n, active in zip(self.unwind_updates, unwinding))
+        self.unwind_travel = tuple(total+(abs(after-before) if active else 0.)
+                                   for total, before, after, active in zip(
+                                       self.unwind_travel, self.bias, updated, unwinding))
         self.bias, self.unwinding = tuple(updated), tuple(unwinding)
 
     def reset(self):
@@ -128,6 +137,8 @@ class PositionIntegral:
         self._anchors = [None]*6
         self.velocity_gated = False
         self.unwinding = (False,)*6
+        self.unwind_updates = (0,)*6
+        self.unwind_travel = (0.,)*6
 
     def recentered(self, axes):
         """Return a detached copy with selected residual state cleared.

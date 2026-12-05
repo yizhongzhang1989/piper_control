@@ -753,6 +753,9 @@ class TrackingBackend(PairedHoldBackend):
                                                   unwind_rate=self.integral.unwind_rate,
                                                   unwind_lead_time=self.integral.unwind_lead_time,
                                                   reference_unwind=self.integral.reference_unwind,
+                                                  unwind_updates=self.integral.unwind_updates,
+                                                  unwind_travel_rad=self.integral.unwind_travel,
+                                                  unwind_counter_scope='integrator lifetime since construction or explicit reset; not persisted or physical motion',
                                                   settling_unwind=self.integral.settling_unwind,
                                                   settling_unwind_active=(self.integral.settling_unwind
                                                                          and self._settling_integral_active
