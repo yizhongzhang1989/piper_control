@@ -117,6 +117,7 @@ class VelocityGuard:
                 if not math.isfinite(now) or not 0 <= now-stamp <= self.timeout:
                     self._trip('motor feedback age exceeds 30 ms or is in the future', now, index, stamp)
         return dict(available=True, armed=self.limit is not None, limit_rad_s=self.limit,
+                    sampled_monotonic=now,
                     ready=self.limit is not None and all(self.counts) and self.event is None,
                     generation=self.generation, armed_monotonic=self.armed_at,
                     feedback_timeout_s=self.timeout, received_counts=list(self.counts),

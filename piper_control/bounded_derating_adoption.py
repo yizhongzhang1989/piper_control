@@ -33,7 +33,7 @@ def limits(axis):
     )
 
 
-def check_statistics(monitor, request, *, complete=False, now=None):
+def check_statistics(monitor, request, *, complete=False):
     """Validate every frame's accumulated extrema; RMS uses the entire window."""
     if (
         monitor.get("armed") is not True
@@ -47,6 +47,11 @@ def check_statistics(monitor, request, *, complete=False, now=None):
     if s.get("version") != 1 or s.get("error") is not None:
         raise RuntimeError("Bounded adoption requires complete raw motor/output statistics")
     bound = request["limits"]
+    # Capture time and frame extrema share the receiver lock. The controller's
+    # cycle start can precede newly received frames and is not their age clock.
+    sampled = monitor.get("sampled_monotonic")
+    if type(sampled) not in (int, float) or not math.isfinite(sampled):
+        raise RuntimeError("Bounded adoption requires the receiver snapshot time")
     if (
         type(monitor.get("generation")) is not int
         or monitor["generation"] < 1
@@ -87,7 +92,7 @@ def check_statistics(monitor, request, *, complete=False, now=None):
                 raise RuntimeError("Bounded adoption " + name + " position envelope exceeded")
             if start <= monitor["armed_monotonic"] or end < start:
                 raise RuntimeError("Bounded adoption frame timestamps invalid")
-            if now is not None and not 0 <= now - end <= 0.03:
+            if not 0 <= sampled - end <= 0.03:
                 raise RuntimeError("Bounded adoption raw feedback stale")
             span = end - start
             spans.append(span)
@@ -303,11 +308,12 @@ def tick(owner, now):
             or not holding.near(value["state"]["efforts"], owner.acceptance["efforts"], 0.3)
         ):
             raise RuntimeError("Bounded adoption held endpoint or measured output/effort changed")
-        elapsed = check_statistics(monitor, owner.acceptance, now=now)
+        monitor = owner.b.velocity_guard_status()
+        elapsed = check_statistics(monitor, owner.acceptance)
         owner.acceptance["observed_s"] = elapsed
         if elapsed < owner.acceptance["observation_s"]:
             return
-        check_statistics(monitor, owner.acceptance, complete=True, now=now)
+        check_statistics(monitor, owner.acceptance, complete=True)
         adopted = dict(
             owner.record["bounded_adoption_request"],
             observed_s=elapsed,

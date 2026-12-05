@@ -283,3 +283,31 @@ def test_http_stays_explicit_and_standard_stationary_acceptance_is_unchanged(end
     adopt(e)
     with control_scope(e.token), pytest.raises(RuntimeError):
         e.c.movej(list(e.raw.q))
+
+
+def test_received_frames_after_cycle_start_use_the_atomic_receiver_snapshot(endpoint):
+    e = endpoint
+    adopt(e)
+    cycle_start = e.now[0]
+    e.now[0] += 0.01
+    e.receiver.refresh()
+    # The RX thread can advance between the controller's initial timestamp and
+    # its locked statistics read. Fresh frames must not become "future" data.
+    e.c._holding_damping._acceptance_tick(cycle_start)
+    assert e.c._holding_damping.active and e.c._holding_damping.error is None
+    monitor = e.b.velocity_guard_status()
+    assert monitor["sampled_monotonic"] == e.now[0]
+    assert min(monitor["statistics"]["motor_last_monotonic"]) > cycle_start
+
+
+@pytest.mark.parametrize("offset", [-0.001, 0.031])
+def test_statistics_still_reject_genuinely_future_or_stale_snapshot_frames(endpoint, offset):
+    from piper_control.bounded_derating_adoption import check_statistics
+
+    e = endpoint
+    adopt(e)
+    window(e, 0.1)
+    monitor = e.b.velocity_guard_status()
+    monitor["sampled_monotonic"] = max(monitor["statistics"]["motor_last_monotonic"]) + offset
+    with pytest.raises(RuntimeError, match="raw feedback stale"):
+        check_statistics(monitor, e.c._holding_damping.acceptance)
