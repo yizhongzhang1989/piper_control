@@ -16,7 +16,7 @@ def recover_pending_pair(backend, saved):
         preliminary = json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return saved  # Existing controller recovery handles other intent errors.
-    if not isinstance(preliminary, dict) or preliminary.get('schema_version') not in (7,8):
+    if not isinstance(preliminary, dict) or preliminary.get('schema_version') not in (7,8,12):
         return saved
     try:return _recover_pending_pair(backend, saved, path)
     except Exception as exc:
@@ -56,7 +56,7 @@ class PairedHoldBackend:
             _validate_checkpoint(result)
             return result
 
-    def _adopt_paired_checkpoint(self, row, *, durable):
+    def _adopt_paired_checkpoint(self, row, *, durable, damping=False):
         saved = row['checkpoint']
         reference = _validate_checkpoint(saved)
         for key, value in self._identity.items():
@@ -64,9 +64,11 @@ class PairedHoldBackend:
                 raise RuntimeError('Paired checkpoint identity changed')
         if (saved['nominal_target'] != self._nominal or saved['offset'] != list(self.mapper.offset)
                 or saved['tracking_bias'] != list(self.integral.bias)
-                or list(row['kd']) != list(self._hold_kd)):
-            raise RuntimeError('Paired publication cannot change nominal, mapping, integral or damping')
+                or (list(row['kp']) != list(self.raw.kp) if damping
+                    else list(row['kd']) != list(self._hold_kd))):
+            raise RuntimeError('Paired publication cannot change nominal, mapping, integral or the fixed gain')
         with self._file_lock:
+            if damping:self._set_holding_damping(row['kd'])
             self.raw.kp = list(row['kp'])
             self._actuator = list(saved['actuator_target'])
             self._hold_reference = reference
@@ -88,7 +90,7 @@ class PairedHoldBackend:
         try:os.fsync(fd)
         finally:os.close(fd)
 
-    def command_paired_hold(self, row):
+    def command_paired_hold(self, row, *, damping=False):
         with self._command_lock:
             self.frozen_hold_observation()
             guard = self.velocity_guard_status()
@@ -97,7 +99,7 @@ class PairedHoldBackend:
             # Both local values are replaced under command ownership, before
             # one MitCommand is built. The durable finite intent covers a crash
             # on either side of publication and any ambiguous publish failure.
-            self._adopt_paired_checkpoint(row, durable=False)
+            self._adopt_paired_checkpoint(row, durable=False, damping=damping)
             self.raw.command(self._actuator, [0.]*6, torque=[0.]*6)
 
     def adopt_confirmed_pair(self, record, index):
@@ -109,7 +111,7 @@ class PairedHoldBackend:
             witness.check()
             if identify_pair(record, d['mit_target_kp'], d['mit_target_kd'], d['mit_target']) != index:
                 raise RuntimeError('Native pair changed before explicit adoption')
-            self._adopt_paired_checkpoint(record['candidates'][index], durable=True)
+            self._adopt_paired_checkpoint(record['candidates'][index], durable=True, damping=record['version']==3)
 
     def flush_paired_checkpoint(self):
         with self._command_lock, self._file_lock:
@@ -125,7 +127,7 @@ class PairedHoldBackend:
         path=self.holding_damping_path()
         try:header=json.loads(path.read_text())
         except (FileNotFoundError,json.JSONDecodeError):return False
-        if not isinstance(header,dict) or header.get('schema_version') not in (7,8) or not header.get('requires_restore'):
+        if not isinstance(header,dict) or header.get('schema_version') not in (7,8,12) or not header.get('requires_restore'):
             return False
         from piper_control.holding_damping import read_intent
         record=read_intent(path,dict(namespace=self.raw.namespace,can_port=self.raw.config['can_port']))

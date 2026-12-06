@@ -14,7 +14,10 @@ import uuid
 from .backends.hold_gain_preflight import _six, equivalent_effort
 from .backends.load_preserving_stiffness import encode_supported_hold
 from .backends.paired_hold_checkpoint import validate_checkpoint_set, identify_pair
-from .backends.paired_hold_worker import prepare_checkpoint_set_isolated as prepare_checkpoint_set
+from .backends.paired_hold_worker import (
+    prepare_checkpoint_set_isolated as prepare_checkpoint_set,
+    prepare_damping_checkpoint_set_isolated,
+)
 from .backends.hold_effort_worker import prepare_effort_checkpoint_set_isolated
 from .damping_derating import RecoverableHoldingDamping
 from .holding_damping import near
@@ -29,11 +32,13 @@ def validate_paired_intent(record, *, checkpoint_set_validated=False):
               else validate_checkpoint_set(record['paired_checkpoints']))
     before = paired['checkpoint_before']; inputs = paired['inputs']; evidence = record['gain_observation']
     effort = record['schema_version'] == 8
-    target_kp = inputs['kp'] if effort else inputs['target_kp']
-    if (record['schema_version'] not in (7,8) or paired['version'] != (2 if effort else 1)
+    damping = record['schema_version'] == 12
+    target_kp = inputs['kp'] if effort or damping else inputs['target_kp']
+    target_kd = inputs['target_kd'] if damping else inputs['kd']
+    if (record['schema_version'] not in (7,8,12) or paired['version'] != (3 if damping else 2 if effort else 1)
             or record['id'] != paired['transaction_id'] or record['motor_velocity_limit'] != .02
             or record['paired_limits'] != LIMITS or record['kp'] != inputs['kp']
-            or record['original_kd'] != inputs['kd'] or evidence['target_kd'] != inputs['kd']
+            or record['original_kd'] != inputs['kd'] or evidence['target_kd'] != target_kd
             or evidence['native_identity'] != paired['native_identity']
             or evidence['target_kp'] != target_kp or evidence['duration_s'] != inputs['duration_s']
             or any(record['identity'][k] != before[k] for k in ('namespace','can_port'))
@@ -55,7 +60,7 @@ def validate_paired_intent(record, *, checkpoint_set_validated=False):
         raise ValueError('Paired endpoint requires a confirmed baseline')
     if not record['requires_restore'] and record.get('accepted') is None and record.get('restored_unix') is None:
         raise ValueError('Paired lock can clear only after return or stationary acceptance')
-    if effort:
+    if effort or damping:
         endpoint = paired['candidates'][-1]
         for key in ('completed_transition','acceptance_requested','accepted'):
             saved = record.get(key)
@@ -63,23 +68,28 @@ def validate_paired_intent(record, *, checkpoint_set_validated=False):
                     or type(saved.get('pair_index')) is not int
                     or saved['pair_index'] != len(paired['candidates'])-1
                     or saved.get('actuator') != endpoint['checkpoint']['actuator_target']):
-                raise ValueError('Effort endpoint evidence must identify the complete native pair')
+                raise ValueError('Paired endpoint evidence must identify the complete native pair')
     return [dict(kp=row['kp'],kd=row['kd']) for row in paired['candidates']]
 
 
 class PairedHoldingStiffness(RecoverableHoldingDamping):
     @property
     def paired(self):
-        return bool(getattr(self,'_starting_paired',False) or self.record and self.record['schema_version'] in (7,8))
+        return bool(getattr(self,'_starting_paired',False) or self.record and self.record['schema_version'] in (7,8,12))
 
     @property
     def reducing_effort(self):
         return bool(self.record and self.record['schema_version']==8)
 
+    @property
+    def pairing_damping(self):
+        return bool(self.record and self.record['schema_version']==12)
+
     def snapshot(self):
         result = super().snapshot()
         if self.paired:
-            result.update(kind='fixed_gain_effort_reduction' if self.reducing_effort else 'load_preserving_stiffness',
+            result.update(kind=('load_preserving_damping' if self.pairing_damping else
+                                'fixed_gain_effort_reduction' if self.reducing_effort else 'load_preserving_stiffness'),
                           requested_pair=getattr(self,'sequence_index',None),
                           confirmed_pair=getattr(self,'confirmed_index',None),
                           physical_precision_verified=False, physical_stopping_verified=False)
@@ -89,13 +99,13 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
         if not self.paired:return super()._identify_gains(value)
         d = value['state']['extra']['driver']
         kp,kd = list(_six(d['mit_target_kp'])),list(_six(d['mit_target_kd']))
-        if self.record and self.record['schema_version'] in (7,8):
+        if self.record and self.record['schema_version'] in (7,8,12):
             index = identify_pair(self.record['paired_checkpoints'],kp,kd,d['mit_target'])
         else:index = 0
         return dict(kp=kp,kd=kd,index=index,source='native_retained_pair')
 
     def _owns_observed_target(self,value,driver):
-        if not self.paired or not self.record or self.record['schema_version'] not in (7,8):
+        if not self.paired or not self.record or self.record['schema_version'] not in (7,8,12):
             return super()._owns_observed_target(value,driver)
         observed = value['gain_observation']['index']
         requested = identify_pair(self.record['paired_checkpoints'],self.b.raw.kp,self.b.raw.kd,value['actuator'])
@@ -116,7 +126,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
             raise RuntimeError('Paired hold requires raw stationary feedback, fixed mapping and unscaled native gains')
         if not near(value['output_positions'],state['positions'],.0003):
             raise RuntimeError('Native and passive output feedback disagree')
-        if self.record and self.record['schema_version'] in (7,8):self._check_physical(value)
+        if self.record and self.record['schema_version'] in (7,8,12):self._check_physical(value)
         return value
 
     def _check_local_pair(self,value):
@@ -129,7 +139,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
     def _anchor(self,value):
         anchor=super()._anchor(value)
         if self.paired:
-            if self.record and self.record['schema_version'] in (7,8):
+            if self.record and self.record['schema_version'] in (7,8,12):
                 self._check_local_pair(value)
                 anchor['actuator']=self.record['anchor']['actuator']
                 anchor['hold_reference']=copy.deepcopy(self.record['anchor']['hold_reference'])
@@ -164,6 +174,11 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
         return self._start_pair(target_kp,native_identity,effort_limits,reference_frames,
                                 duration_s,resume_id,restore)
 
+    def start_paired_damping(self,target_kd,native_identity,effort_limits,reference_frames=None,
+                             duration_s=4.,resume_id=None,restore=False):
+        return self._start_pair(list(self.b.raw.kp),native_identity,effort_limits,reference_frames,
+                                duration_s,resume_id,restore,target_kd=list(_six(target_kd)))
+
     def start_effort(self,joint,target_equivalent_nm,native_identity,effort_limits,
                      reference_frames=None,duration_s=4.,resume_id=None,restore=False):
         if type(joint) is not int or not 1 <= joint <= 6:
@@ -175,7 +190,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                                 effort=dict(joint=joint,target_equivalent_nm=target_equivalent_nm))
 
     def _start_pair(self,target_kp,native_identity,effort_limits,reference_frames,
-                    duration_s,resume_id,restore,*,effort=None):
+                    duration_s,resume_id,restore,*,effort=None,target_kd=None):
         if type(restore) is not bool:raise ValueError('restore must be boolean')
         if self.active:raise RuntimeError('Paired hold is already active')
         if not self.b.velocity_guard_available:raise RuntimeError('Paired hold requires received-frame monitoring')
@@ -187,7 +202,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                     raise ValueError('A new paired transaction requires six observed native reference frames')
                 self.require_clear();self.record=None;self._starting_paired=True
                 self.gain_observation=dict(kind='declared_native_output',native_identity=copy.deepcopy(native_identity),
-                    target_kp=list(_six(target_kp)),target_kd=list(self.b.raw.kd),duration_s=duration_s,
+                    target_kp=list(_six(target_kp)),target_kd=list(self.b.raw.kd) if target_kd is None else target_kd,duration_s=duration_s,
                     candidates=[dict(kp=list(self.b.raw.kp),kd=list(self.b.raw.kd))])
                 self.witness=None
                 value=self._observe()
@@ -200,7 +215,10 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                 inputs=dict(kp=list(self.b.raw.kp),kd=list(self.b.raw.kd),actuator=value['actuator'],
                     gravity=value['state']['extra']['driver']['gravity_torque'],motor_positions=value['motor_positions'],
                     reference_frames=reference_frames,duration_s=duration_s)
-                if effort is None:
+                if target_kd is not None:
+                    inputs.update(target_kd=target_kd,candidate_limit=201)
+                    prepare=prepare_damping_checkpoint_set_isolated
+                elif effort is None:
                     inputs.update(target_kp=list(target_kp),candidate_limit=201)
                     prepare=prepare_checkpoint_set
                 else:
@@ -210,7 +228,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                 paired=prepare(inputs,self.b.paired_hold_checkpoint(),native_identity,
                                transaction_id,integral_limit=self.b.integral.limit)
                 self.gain_observation['candidates']=[dict(kp=r['kp'],kd=r['kd']) for r in paired['candidates']]
-                record=dict(schema_version=7 if effort is None else 8,id=transaction_id,identity=self.identity(),
+                record=dict(schema_version=12 if target_kd is not None else 7 if effort is None else 8,id=transaction_id,identity=self.identity(),
                     original_kd=list(self.b.raw.kd),kp=list(self.b.raw.kp),anchor=self._anchor(value),
                     requires_restore=True,created_unix=time.time(),gain_observation=copy.deepcopy(self.gain_observation),
                     paired_checkpoints=paired,motor_velocity_limit=.02,paired_limits=dict(LIMITS),effort_limits=limits,
@@ -232,12 +250,14 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
             else:
                 if not self.locked or not self.paired or not self.record or self.record['id']!=resume_id:
                     raise RuntimeError('Explicit recovery requires this saved paired transaction')
-                if (self.reducing_effort != (effort is not None)
+                if (self.pairing_damping != (target_kd is not None)
+                        or self.reducing_effort != (effort is not None)
                         or effort is not None and any(self.record['paired_checkpoints']['inputs'][k]!=v
                                                      for k,v in effort.items())):
                     raise RuntimeError('Recovery cannot change the saved operation or effort endpoint')
                 evidence=self.record['gain_observation']
-                if (list(target_kp)!=evidence['target_kp'] or native_identity!=evidence['native_identity']
+                if (list(target_kp)!=evidence['target_kp']
+                        or target_kd is not None and target_kd!=evidence['target_kd'] or native_identity!=evidence['native_identity']
                         or duration_s!=evidence['duration_s'] or list(effort_limits)!=self.record['effort_limits']
                         or reference_frames is not None):
                     raise RuntimeError('Recovery cannot change the saved pairs, native identity or limits')
@@ -249,7 +269,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                 self.b.adopt_confirmed_pair(self.record['paired_checkpoints'],index)
             self.sequence_index=self.confirmed_index=index
             self.confirmed_kp=list(self.b.raw.kp);self.confirmed=list(self.b.raw.kd)
-            self.target_kp=list(target_kp);self.target=list(self.b.raw.kd)
+            self.target_kp=list(target_kp);self.target=list(self.gain_observation['target_kd'])
             self.sequence_end=0 if restore else len(self.gain_observation['candidates'])-1
             self.sequence_interval=duration_s/(len(self.gain_observation['candidates'])-1)
             self.duration=duration_s;self.restoring=restore
@@ -278,7 +298,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
     def accept(self,*args,**kwargs):
         if self.paired:
             self._check_anchor(self._observe())
-            if self.reducing_effort:self._check_effort_endpoint()
+            if self.reducing_effort or self.pairing_damping:self._check_effort_endpoint()
             self.b.flush_paired_checkpoint()
         return super().accept(*args,**kwargs)
 
@@ -289,11 +309,11 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
         if (value['gain_observation']['index']!=endpoint
                 or not self._acknowledged(value)
                 or value['actuator']!=paired['candidates'][endpoint]['checkpoint']['actuator_target']):
-            raise RuntimeError('Effort acceptance requires the confirmed final native pair')
+            raise RuntimeError('Acceptance requires the confirmed final native pair')
         return dict(pair_index=endpoint,actuator=list(value['actuator']))
 
     def _acceptance_evidence(self):
-        return self._check_effort_endpoint() if self.reducing_effort else super()._acceptance_evidence()
+        return self._check_effort_endpoint() if self.reducing_effort or self.pairing_damping else super()._acceptance_evidence()
 
     def _paired_output_guard(self,value,index):
         candidates=self.record['paired_checkpoints']['candidates']
@@ -365,7 +385,7 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                 if self.restoring:self._finish_restore()
                 else:
                     completed=dict(restoring=False,kp=list(self.b.raw.kp),kd=list(self.b.raw.kd),completed_unix=time.time())
-                    if self.reducing_effort:completed.update(self._check_effort_endpoint())
+                    if self.reducing_effort or self.pairing_damping:completed.update(self._check_effort_endpoint())
                     record=dict(self.record,completed_transition=completed)
                     self._persist(record);self.record=record;self.active=False;self.status='held_requires_restore'
                 return True
@@ -374,7 +394,8 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
             self._paired_output_guard(value,index)
             self.pending_since=now;self.pending_tx=value['state']['extra']['driver']['can_tx_frames']
             self.sequence_index=index;self.last_advance=now
-            self.b.command_paired_hold(self.record['paired_checkpoints']['candidates'][index])
+            self.b.command_paired_hold(self.record['paired_checkpoints']['candidates'][index],
+                                       damping=self.pairing_damping)
             return True
         except Exception as exc:
             self.stop(str(exc));raise

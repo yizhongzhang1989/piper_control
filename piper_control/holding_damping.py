@@ -33,7 +33,7 @@ def validate_intent_record(record, identity, depth=0):
     """Validate a record and the bounded ancestry of downward extensions."""
     if depth > 8:
         raise ValueError('Derating ancestry exceeds eight downward extensions')
-    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7,8,9,10,11)
+    if (type(record['schema_version']) is not int or record['schema_version'] not in (1,2,3,4,5,6,7,8,9,10,11,12)
             or record['identity'] != identity or type(record['requires_restore']) is not bool):
         raise ValueError('Damping intent schema or identity does not match this backend')
     uuid.UUID(record['id'])
@@ -47,11 +47,11 @@ def validate_intent_record(record, identity, depth=0):
             or not isinstance(anchor['frames'],dict) or len(anchor['scales']) != 3
             or any(type(v) not in (int,float) or not math.isfinite(v) for v in anchor['scales'])):
         raise ValueError('Invalid damping hold anchor')
-    if record['schema_version'] in (2,3,4,5,6,7,8,9,10,11):
+    if record['schema_version'] in (2,3,4,5,6,7,8,9,10,11,12):
         evidence=record['gain_observation']
         if evidence['kind']!='declared_native_output':raise ValueError('Unknown gain observation kind')
         validate_native_identity(evidence['native_identity'])
-        if record['schema_version'] in (7,8):
+        if record['schema_version'] in (7,8,12):
             from .paired_holding_stiffness import validate_paired_intent
             expected=validate_paired_intent(record)
         elif record['schema_version'] in (5,6,10,11):

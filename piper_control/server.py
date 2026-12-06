@@ -96,6 +96,17 @@ class PairedHoldingStiffness(HoldingStiffness):
     restore: StrictBool = False
 
 
+class PairedHoldingDamping(Request):
+    target_kd: Annotated[list[Annotated[float, Field(strict=True,gt=0,allow_inf_nan=False)]], Field(min_length=6,max_length=6)]
+    effort_limits: Annotated[list[Annotated[float, Field(strict=True,gt=0,allow_inf_nan=False)]], Field(min_length=6,max_length=6)]
+    reference_frames: Annotated[list[NativeHoldFrame], Field(min_length=6,max_length=6)] | None = None
+    resume_id: str | None = None
+    restore: StrictBool = False
+
+    native_identity: dict
+    duration_s: Annotated[float, Field(ge=2, le=20, allow_inf_nan=False)] = 4.
+
+
 class AcceptHoldingGains(Request):
     experiment_id: str
     target_kp: Annotated[list[Positive], Field(min_length=6, max_length=6)]
@@ -302,6 +313,10 @@ def create_app(controller, ros_bridge=None):
     @app.post('/api/experimental/holding-stiffness/paired')
     def paired_stiffness(req: PairedHoldingStiffness):
         return controller.paired_holding_stiffness(**req.model_dump())
+
+    @app.post('/api/experimental/holding-damping/paired')
+    def paired_damping(req: PairedHoldingDamping):
+        return controller.paired_holding_damping(**req.model_dump())
 
     @app.post('/api/experimental/holding-effort-reduction')
     def holding_effort_reduction(req: HoldingEffortReduction):

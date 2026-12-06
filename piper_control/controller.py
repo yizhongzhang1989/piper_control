@@ -440,6 +440,24 @@ class RobotController:
             self._mode,self._error='gain_hold',None
             return result
 
+    def paired_holding_damping(self, target_kd, native_identity, effort_limits, reference_frames=None,
+                                 duration_s=4., resume_id=None, restore=False):
+        """Explicit small damping/reference pairs; no goal or measurement rebasing."""
+        with self._lock:
+            self.control_lease.require()
+            if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                raise RuntimeError('Paired damping requires an exclusive lease with 1.5 seconds remaining')
+            self._require_idle('starting paired holding damping',allow_damping=True)
+            if resume_id is None:self._ready()
+            if self._holding_damping is None:
+                raise RuntimeError('This backend has no paired holding damping')
+            if resume_id is None:self._require_velocity_guard_disabled()
+            self._tracking(False)
+            result=self._holding_damping.start_paired_damping(target_kd,native_identity,effort_limits,reference_frames,
+                                                       duration_s,resume_id,restore)
+            self._mode,self._error='gain_hold',None
+            return result
+
     def holding_effort_reduction(self, joint, target_equivalent_nm, native_identity, effort_limits,
                                  reference_frames=None, duration_s=4., resume_id=None, restore=False):
         """Explicit fixed-gain retained-effort recovery; never a contact-force command."""
@@ -607,6 +625,7 @@ class RobotController:
             data['capabilities'].append('experimental_damping_derating_extension')
             data['capabilities'].append('experimental_bounded_derating_adoption')
             data['capabilities'].append('experimental_paired_holding_stiffness')
+            data['capabilities'].append('experimental_paired_holding_damping')
             data['capabilities'].append('experimental_holding_effort_reduction')
         if self._holding_probe is not None and getattr(self.backend,'velocity_guard_available',False):
             data['capabilities'].append('experimental_holding_probe')

@@ -55,10 +55,25 @@ def prepare_checkpoint_set(inputs, checkpoint, native_identity, transaction_id, 
     leaves its actuator position unchanged. This does not recapture measured
     joints, recenter the integral, mark a goal reached, or verify physical force.
     """
+    return _prepare_gain_checkpoint_set(inputs, checkpoint, native_identity, transaction_id,
+                                        integral_limit=integral_limit, damping=False)
+
+
+def prepare_damping_checkpoint_set(inputs, checkpoint, native_identity, transaction_id, *, integral_limit):
+    """Version 3: fixed stiffness and paired damping/reference candidates."""
+    return _prepare_gain_checkpoint_set(inputs, checkpoint, native_identity, transaction_id,
+                                        integral_limit=integral_limit, damping=True)
+
+
+def _prepare_gain_checkpoint_set(inputs, checkpoint, native_identity, transaction_id, *, integral_limit, damping):
     uuid.UUID(transaction_id)
     validate_native_identity(native_identity)
     inputs = copy.deepcopy(inputs)
-    for key in ('kp', 'kd', 'actuator', 'gravity', 'motor_positions', 'target_kp'):
+    target_key = 'target_kd' if damping else 'target_kp'
+    if damping and set(inputs) - {'kp', 'kd', 'actuator', 'gravity', 'motor_positions',
+                                  'reference_frames', 'target_kd', 'duration_s', 'candidate_limit'}:
+        raise ValueError('Unknown paired damping input')
+    for key in ('kp', 'kd', 'actuator', 'gravity', 'motor_positions', target_key):
         inputs[key] = list(_six(inputs[key]))
     inputs['reference_frames'] = [dict(can_id=f['can_id'], data=list(f['data']))
                                   for f in inputs['reference_frames']]
@@ -71,7 +86,11 @@ def prepare_checkpoint_set(inputs, checkpoint, native_identity, transaction_id, 
         raise ValueError('Integral residual limit must be within 0..0.03 rad')
     if list(inputs['actuator']) != checkpoint['actuator_target']:
         raise ValueError('Plan and checkpoint actuator anchors disagree')
-    plan = plan_load_preserving_stiffness(**inputs)
+    if damping:
+        from .load_preserving_damping import plan_load_preserving_damping
+        plan = plan_load_preserving_damping(**inputs)
+    else:
+        plan = plan_load_preserving_stiffness(**inputs)
     if not plan['protocol_bounds_passed']:
         raise ValueError('Paired candidates exceed protocol effort bounds')
     candidates = []
@@ -89,14 +108,14 @@ def prepare_checkpoint_set(inputs, checkpoint, native_identity, transaction_id, 
                 raise ValueError('Paired reference plus residual integral exceeds 0.2 rad')
             saved.update(actuator_target=list(row['actuator']), hold_reference=reference,
                          hold_reference_revision=checkpoint['hold_reference_revision']+index)
-            saved['hold_reference_context']['paired_stiffness'] = dict(
+            saved['hold_reference_context']['paired_damping' if damping else 'paired_stiffness'] = dict(
                 transaction_id=transaction_id, candidate_index=index,
                 origin_revision=checkpoint['hold_reference_revision'],
                 actuator_delta_rad=list(b-a for a,b in zip(inputs['actuator'], row['actuator'])),
                 physical_precision_verified=False)
         _validate_checkpoint(saved)
         candidates.append(dict(kp=list(row['kp']), kd=list(row['kd']), checkpoint=saved))
-    return dict(version=1, transaction_id=transaction_id, native_identity=copy.deepcopy(native_identity),
+    return dict(version=3 if damping else 1, transaction_id=transaction_id, native_identity=copy.deepcopy(native_identity),
                 inputs=copy.deepcopy(inputs), integral_limit=integral_limit,
                 checkpoint_before=copy.deepcopy(checkpoint), candidates=candidates,
                 physical_precision_verified=False)
@@ -107,9 +126,10 @@ def validate_checkpoint_set(record):
     if type(record.get('version')) is int and record['version'] == 2:
         from .hold_effort_checkpoint import validate_effort_checkpoint_set
         return validate_effort_checkpoint_set(record)
-    if type(record.get('version')) is not int or record['version'] != 1:
+    if type(record.get('version')) is not int or record['version'] not in (1, 3):
         raise ValueError('Unsupported paired checkpoint set')
-    expected = prepare_checkpoint_set(record['inputs'], record['checkpoint_before'],
+    prepare = prepare_damping_checkpoint_set if record['version'] == 3 else prepare_checkpoint_set
+    expected = prepare(record['inputs'], record['checkpoint_before'],
                                       record['native_identity'], record['transaction_id'],
                                       integral_limit=record['integral_limit'])
     if record != expected:
@@ -131,11 +151,13 @@ def identify_pair(record, native_kp, native_kd, native_actuator):
     # Identify in constant time: repeated full scans would consume the control
     # loop budget while holding a 1001-candidate, 20-second transaction.
     first, last = record['candidates'][0], record['candidates'][-1]
-    joint = next(i for i,(a,b) in enumerate(zip(first['kp'],last['kp'])) if a != b)
-    low, high = first['kp'][joint], last['kp'][joint]
-    if not low-1e-8 <= kp[joint] <= high+1e-8:
+    gain = 'kd' if record['version'] == 3 else 'kp'
+    actual_gain = kd if gain == 'kd' else kp
+    joint = next(i for i,(a,b) in enumerate(zip(first[gain],last[gain])) if a != b)
+    low, high = first[gain][joint], last[gain][joint]
+    if not low-1e-8 <= actual_gain[joint] <= high+1e-8:
         raise ValueError('Native gains and actuator must match exactly one saved pair')
-    index = round((kp[joint]-low)/(high-low)*(len(record['candidates'])-1))
+    index = round((actual_gain[joint]-low)/(high-low)*(len(record['candidates'])-1))
     row = record['candidates'][index]
     expected = (row['kp'], row['kd'], row['checkpoint']['actuator_target'])
     if not all(max(abs(a-b) for a,b in zip(actual, wanted)) <= 1e-8
