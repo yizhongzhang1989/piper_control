@@ -68,7 +68,10 @@ def test_ros_observation_has_feedback_only_and_never_owns_commands(tmp_path, mon
         env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         deadline = time.monotonic()+15.
-        while time.monotonic() < deadline and not received:
+        # The observer may publish its initial disconnected state before all
+        # independently delivered feedback topics arrive. Wait for readiness,
+        # while continuing to publish fresh inputs, rather than for one message.
+        while time.monotonic() < deadline and not (received and received[-1]['connected']):
             assert process.poll() is None
             joints = JointState()
             joints.name = [f'joint{i}' for i in range(1, 7)]
