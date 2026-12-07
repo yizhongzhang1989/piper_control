@@ -95,6 +95,7 @@ def main():
                                     reference_stiction_velocity_epsilon=None if tracking is None else tracking.get('stiction_velocity_epsilon'),
                                     reference_friction_velocity_margin=None if tracking is None else tracking.get('friction_velocity_margin'),
                                     reference_friction_position_margin=None if tracking is None else tracking.get('friction_position_margin'),
+                                    reference_friction_rise_rate=None if tracking is None else tracking.get('friction_rise_rate'),
                                     moving_kd=None if tracking is None else tracking.get('moving_kd'),
                                     settling_kd_increment=None if tracking is None else tracking.get('settling_kd_increment'),
                                     position_integral=None if tracking is None else tracking.get('position_integral'),

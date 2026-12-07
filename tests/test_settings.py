@@ -60,6 +60,28 @@ def test_disabled_gain_update_and_integral_bias_guard(robot):
     assert result['revision']==1
 
 
+def test_friction_rise_setting_is_atomic_idle_only_and_retains_hold(robot):
+    key = 'compensation.friction_rise_rate'
+    robot.enable()
+    before = robot.state()
+    original = robot.settings()
+    assert original['values'][key] == [0.]*6
+    for bad in [[.009]*6, [4.001]*6, [True]*6, [float('nan')]*6, [.1]*5]:
+        with pytest.raises(ValueError):
+            robot.configure_settings({key: bad, 'compensation.reference_friction_scale': .5})
+        assert robot.settings()['values'] == original['values']
+    rates = [.1, 0., 0., 0., 0., 0.]
+    result = robot.configure_settings({key: rates}, revision=original['revision'])
+    assert result['values'][key] == rates
+    assert robot.state()['target_positions'] == before['target_positions']
+    robot.save_settings('rise')
+    robot.configure_settings({key: [0.]*6})
+    assert robot.restore_settings('rise')['values'][key] == rates
+    robot.movej(np.array(before['positions'])+[.01, 0, 0, 0, 0, 0], duration=1)
+    with pytest.raises(RuntimeError, match='Stop motion'):
+        robot.configure_settings({key: [0.]*6})
+
+
 def test_save_restore_is_explicit_robot_scoped_and_validates_frames_first(robot,tmp_path):
     robot.enable()
     original=robot.settings()

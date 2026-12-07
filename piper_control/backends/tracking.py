@@ -18,6 +18,7 @@ import time
 from .motor_feedback import CoordinateMapper, MotorFeedbackReceiver, MotorPhaseEstimator, ZeroBandReconstructor, _six
 from .position_integral import PositionIntegral
 from .settling_brake import SettlingBrake
+from .friction_rise import FrictionRiseLimiter, friction_rise_rates
 from .reference_friction import (attenuate_reference_friction, reference_friction,
                                  validate_velocity_feedback, velocity_epsilons, velocity_margins,
                                  position_margins, validate_position_feedback,
@@ -36,7 +37,8 @@ class ReferenceFeedforward:
 
         allowed = {"friction_scale", "friction_factors", "velocity_remainder", "spatial_harmonics",
                    "spatial_prediction", "spatial_decay", "torque_limits", "phase_filter_hz", "dynamics",
-                   "stiction_velocity_epsilon", "friction_velocity_margin", "friction_position_margin"}
+                   "stiction_velocity_epsilon", "friction_velocity_margin", "friction_position_margin",
+                   "friction_rise_rate"}
         if set(settings) - allowed:
             raise ValueError(f"Unknown tracking settings: {sorted(set(settings)-allowed)}")
         self.scale = float(settings.get("friction_scale", .88))
@@ -44,6 +46,8 @@ class ReferenceFeedforward:
         self.stiction_velocity_epsilon = velocity_epsilons(settings.get('stiction_velocity_epsilon'))
         self.friction_velocity_margin = velocity_margins(settings.get('friction_velocity_margin'))
         self.friction_position_margin = position_margins(settings.get('friction_position_margin'))
+        self.friction_rise_rate = friction_rise_rates(settings.get('friction_rise_rate'))
+        self._friction_rise = FrictionRiseLimiter()
         self.prediction = float(settings.get("spatial_prediction", .005))
         self.decay = float(settings.get("spatial_decay", .2))
         self.remainder = settings.get("velocity_remainder", True)
@@ -104,6 +108,8 @@ class ReferenceFeedforward:
                                                        self.friction_velocity_margin)
         ff, position_gain = attenuate_reference_friction_position(
             ff, desired, reference, sample.joints, margins)
+        gated_friction = [f if v else 0. for f, v in zip(ff, desired)]
+        ff = self._friction_rise.evaluate(ff, desired, self.friction_rise_rate, dt)
         friction = [f if v else 0. for f, v in zip(ff, desired)]
         if self.remainder:
             # Use the vendor's encoder as a pure calculation, never to transmit.
@@ -139,6 +145,9 @@ class ReferenceFeedforward:
                      "friction_velocity_gain": velocity_gain,
                      "friction_position_margin": list(margins),
                      "friction_position_gain": position_gain,
+                     "friction_rise_rate": list(self.friction_rise_rate),
+                     "gated_friction_torque": gated_friction,
+                     "friction_rise_limited": [a != b for a, b in zip(gated_friction, friction)],
                      "raw_friction_torque": [f if v else 0. for f, v in zip(raw_friction, desired)],
                      "clipped": [a != b for a, b in zip(requested, torque)],
                      "motor_phase": phase, "phase_filter_hz": self.phase.cutoff_hz if self.phase else 0.}
@@ -146,7 +155,11 @@ class ReferenceFeedforward:
             self.last['dynamics'] = self.dynamics.last.copy()
         return torque
 
+    def reset_friction_rise(self):
+        self._friction_rise.reset()
+
     def close(self):
+        self.reset_friction_rise()
         if self.dynamics:
             self.dynamics.close()
 
@@ -406,6 +419,9 @@ class TrackingBackend(PairedHoldBackend):
                 self._settling_integral_active = False
                 self._last_velocity = (0.,)*6
                 self.settling_brake.reset()
+                reset = getattr(self.feedforward, 'reset_friction_rise', None)
+                if reset:
+                    reset()
 
     def set_settling_damping_active(self, active):
         with self._command_lock:

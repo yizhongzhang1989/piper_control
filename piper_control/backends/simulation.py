@@ -13,6 +13,7 @@ import yaml
 from piper_control.model import RobotModel, finite_vector
 from .position_integral import PositionIntegral
 from .settling_brake import SettlingBrake
+from .friction_rise import FrictionRiseLimiter, friction_rise_rates
 from .motor_feedback import EncoderSample
 from .dynamics import BulletModel, DynamicsFeedforward
 from .reference_friction import (attenuate_reference_friction, reference_friction,
@@ -37,7 +38,7 @@ class SimulationBackend(BulletModel):
                  moving_kd=None, gain_ramp_rate=2., position_integral=None, reference_friction_factors=None,
                  dynamics=None, reference_torque_limits=None, settling_brake=None, settling_kd_increment=None,
                  reference_stiction_velocity_epsilon=None, reference_friction_velocity_margin=None,
-                 reference_friction_position_margin=None):
+                 reference_friction_position_margin=None, reference_friction_rise_rate=None):
         import pybullet as bullet
 
         self._p = bullet
@@ -75,6 +76,8 @@ class SimulationBackend(BulletModel):
         self._reference_friction_velocity_gain = [1.]*6
         self._reference_friction_position_margin = position_margins(reference_friction_position_margin)
         self._reference_friction_position_gain = [1.]*6
+        self._reference_friction_rise_rate = friction_rise_rates(reference_friction_rise_rate)
+        self._reference_friction_rise = FrictionRiseLimiter()
         self._reference_limits = (finite_vector(reference_torque_limits, 6, 'reference_torque_limits')
                                   if reference_torque_limits is not None else None)
         if self._reference_limits is not None and (np.any(self._reference_limits <= 0) or np.any(self._reference_limits > 4)):
@@ -186,6 +189,7 @@ class SimulationBackend(BulletModel):
         if not self._connected:
             raise RuntimeError("simulation is closed")
         if enabled and not self._enabled:
+            self._reference_friction_rise.reset()
             self.kd = self._hold_kd.copy()
             self._integral.bias = (0.,)*6
             if self._dynamics:
@@ -194,6 +198,7 @@ class SimulationBackend(BulletModel):
             self._target_velocity = np.zeros(6)
             self._adaptive_applied = 0.0 if self._offset_ramp_s > 0 else self._adaptive_amount
         if not enabled:
+            self._reference_friction_rise.reset()
             # Disabled simulation is paused; discard stored kinetic energy too.
             states = self._p.getJointStates(self._body, self._movable, physicsClientId=self._client)
             for index, state in zip(self._movable, states):
@@ -208,6 +213,7 @@ class SimulationBackend(BulletModel):
             self._settling_integral_active = False
             self._target_velocity = np.zeros(6)
             self.settling_brake.reset()
+            self._reference_friction_rise.reset()
 
     def set_settling_damping_active(self, active):
         self._settling_damping_active = bool(active)
@@ -305,8 +311,10 @@ class SimulationBackend(BulletModel):
                         reference, desired, arm_dq, self._reference_friction_velocity_margin)
                     reference, self._reference_friction_position_gain = attenuate_reference_friction_position(
                         reference, desired, self._target, arm_q, self._reference_friction_position_margin)
-                    self._friction_efforts += (self._reference_friction_scale * self._reference_friction_factors
-                                               * np.where(desired != 0, reference, 0.))
+                    reference = (self._reference_friction_scale * self._reference_friction_factors
+                                 * np.where(desired != 0, reference, 0.))
+                    self._friction_efforts += self._reference_friction_rise.evaluate(
+                        reference, desired, self._reference_friction_rise_rate, dt)
             reference_effort = self._friction_efforts + self._dynamic_efforts
             if self._reference_limits is not None:
                 reference_effort = np.clip(reference_effort, -self._reference_limits, self._reference_limits)
@@ -384,6 +392,7 @@ class SimulationBackend(BulletModel):
                 "reference_stiction_velocity_epsilon": list(self._reference_stiction_velocity_epsilon),
                 "reference_friction_velocity_margin": list(self._reference_friction_velocity_margin),
                 "reference_friction_position_margin": list(self._reference_friction_position_margin),
+                "reference_friction_rise_rate": list(self._reference_friction_rise_rate),
                 "reference_friction_position_gain": list(self._reference_friction_position_gain),
                 "reference_friction_velocity_gain": self._reference_friction_velocity_gain[:],
                 "hold_kd": self._hold_kd.tolist(),
