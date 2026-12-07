@@ -97,6 +97,7 @@ class HardwareBackend:
         self._last_target = None
         self.initial_target = None
         self._motor_monitor = None
+        self._command_generation = 0
         try:
             self._connect_ros()
             lock_path = Path(f"/tmp/piper_control_{self.config['can_port']}.lock")
@@ -132,6 +133,7 @@ class HardwareBackend:
                     # Establish the original target before any guardian command
                     # or configuration-service keepalive can publish a frame.
                     self.initial_target = target
+                    self._command_generation = state.get('physical_teach', {}).get('generation', 0)
                     retained = state['extra']['driver']
                     if (state['enabled'] and retained.get('mode') == 'mit'
                             and 'mit_target_kp' in retained):
@@ -418,6 +420,12 @@ class HardwareBackend:
                     errors.append(problem or 'controlled startup state is stale')
                 elif not self._control.get('mit_ready'):
                     command_ready = False
+            physical = dict(self._control.get('physical_teach') or {})
+            physical['active'] = bool(physical.get('active') or (status and status.teach_status in (1, 3, 4, 5)))
+            physical['pending'] = bool(physical.get('pending') or physical['active'])
+            if physical['pending']:
+                command_ready = False
+                errors = [e for e in errors if not e.startswith('Physical teaching')]
             grip_ages = list(status.feedback_age) if status is not None else []
             gripper_fresh = len(grip_ages) > 3 and 0 <= grip_ages[3] and grip_ages[3]+status_age < .2
             grip = dict(getattr(self, '_gripper_feedback', None) or {})
@@ -430,6 +438,7 @@ class HardwareBackend:
                 "efforts": list(self._efforts), "enabled": enabled, "connected": connected,
                 "feedback_age": age if math.isfinite(age) else None, "errors": errors,
                 "command_ready": command_ready,
+                "physical_teach": physical,
                 "freedrive_confirmed": bool(connected and now-self._control_received < .2
                     and self._control.get('mode') == 'mit'
                     and self._control.get('applied_kp') == [0.]*6),
@@ -517,7 +526,11 @@ class HardwareBackend:
         if not all(math.isfinite(v) for v in (width, effort)) or not 0 <= width <= .07 or not 0 <= effort <= 5:
             raise ValueError('Gripper command is outside device limits')
         message = self._GripperCommand()
+        if state.get('physical_teach', {}).get('pending'):
+            raise RuntimeError('Physical teaching button owns control')
         message.width, message.effort = float(width), float(effort)
+        if hasattr(message, 'physical_teach_generation'):
+            message.physical_teach_generation = getattr(self, '_command_generation', 0)
         self._gripper_publisher.publish(message)
         self._gripper_target = dict(width=width, effort=effort)
 
@@ -556,6 +569,10 @@ class HardwareBackend:
         message.position, message.velocity = values, velocity
         message.kp, message.kd = self.kp if kp_override is None else kp_override, self.kd
         message.torque = effort
+        if hasattr(message, 'physical_teach_generation'):
+            message.physical_teach_generation = getattr(self, '_command_generation', 0)
+        if getattr(self, '_control', {}).get('physical_teach', {}).get('pending'):
+            raise RuntimeError('Physical teaching button owns control')
         self._publisher.publish(message)
         self._last_target = values
 
@@ -583,6 +600,8 @@ class HardwareBackend:
             raise RuntimeError('Firmware mode service unavailable')
         request = self._SetMode.Request()
         request.mode = mode
+        if hasattr(request, 'physical_teach_generation'):
+            request.physical_teach_generation = getattr(self, '_command_generation', 0)
         return self._mode_client.call_async(request)
 
     def firmware_send_joints(self, target, speed_percent):
@@ -590,6 +609,8 @@ class HardwareBackend:
             raise RuntimeError('Hardware backend is closed')
         message = self._JointCommand()
         message.position, message.speed_percent = list(target), speed_percent
+        if hasattr(message, 'physical_teach_generation'):
+            message.physical_teach_generation = getattr(self, '_command_generation', 0)
         self._joint_publisher.publish(message)
 
     @staticmethod
@@ -745,9 +766,38 @@ class HardwareBackend:
                 f"Enabled but external MIT mode did not remain ready for 100 ms within 2 s: {firmware}"
             )
 
+    def resume_physical_teach(self):
+        state = self.read()
+        physical = state.get('physical_teach', {})
+        if (not state['connected'] or physical.get('active') or not physical.get('pending')
+                or type(physical.get('generation')) is not int):
+            raise RuntimeError('End physical teaching with the hardware button before controlling the arm')
+        generation = physical['generation']
+        request = self._SetMode.Request()
+        request.mode = 'resume_physical_teach'
+        request.physical_teach_generation = generation
+        response = self._call(self._mode_client, request)
+        if not response.success:
+            raise RuntimeError(response.message)
+        deadline = time.monotonic() + 2.
+        while time.monotonic() < deadline:
+            state = self.read()
+            observed = state.get('physical_teach', {})
+            if observed.get('generation') != generation or observed.get('active'):
+                raise RuntimeError('Physical button interrupted control recovery')
+            if state['command_ready'] and not observed.get('pending'):
+                target = list(state['extra']['driver']['mit_target'])
+                self._command_generation = generation
+                self._last_target = self.initial_target = target
+                return target
+            time.sleep(.005)
+        raise RuntimeError('Physical teaching recovery result is unconfirmed; inspect current state')
+
     def _set_mode(self, mode):
         request = self._SetMode.Request()
         request.mode = mode
+        if hasattr(request, 'physical_teach_generation'):
+            request.physical_teach_generation = getattr(self, '_command_generation', 0)
         response = self._call(self._mode_client, request)
         if not response.success:
             raise RuntimeError(response.message)
@@ -755,6 +805,8 @@ class HardwareBackend:
     def hold(self):
         """Hand off a fixed MIT target without changing firmware modes."""
         state = self.read()
+        if state.get('physical_teach', {}).get('pending'):
+            return  # The physical controller owns the hold; do not publish or start a guardian.
         if not state["enabled"]:
             return
         if not state["connected"]:
@@ -777,7 +829,8 @@ class HardwareBackend:
         session.mkdir(parents=True)
         spec_path = session / "spec.json"
         spec_path.write_text(json.dumps({"namespace": self.namespace, "can_port": self.config["can_port"],
-                                        "positions": target, "kp": self.kp, "kd": self.kd}))
+                                        "positions": target, "kp": self.kp, "kd": self.kd,
+                                        "physical_teach_generation": getattr(self, '_command_generation', 0)}))
         with (session / "guardian.log").open("a") as output:
             process = subprocess.Popen([sys.executable, "-m", "piper_control.hold_guardian", "--spec", str(spec_path)],
                                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,

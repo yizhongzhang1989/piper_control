@@ -122,6 +122,11 @@ public:
   // The node must keep watchdog dispatch blocked until transport transfer.
   void initialize_verified_startup_hold();
   bool startup_faulted() const noexcept { return startup_control_fault_; }
+  bool observe_physical_teach(const Feedback & sample);
+  void require_no_physical_teach();
+  void resume_physical_teach(uint64_t generation);
+  uint64_t physical_teach_generation{0};
+  bool physical_teach_active{false}, physical_teach_pending{false};
   void set_mode(const std::string & next_mode, bool preload_mit = false);
   Feedback require_mode(const std::string & m1, const std::string & m2 = "");
 

@@ -517,6 +517,15 @@ class HoldingDamping:
             self.stop(str(exc))
             raise
 
+    def physical_teach_interrupted(self, generation):
+        # Preserve the old recovery record, but never restore it across a physical takeover.
+        if self.path.exists():
+            archive = self.path.with_name(self.path.name + '.physical-teach-' + str(time.time_ns()))
+            self.path.replace(archive)
+        self.active = self.accepting = self.locked = False
+        self.status, self.error = 'interrupted_by_physical_teach', 'Physical teaching button took control'
+        self._invalidate_settings()
+
     def stop(self, reason='stopped'):
         if self.active:
             self.active = False

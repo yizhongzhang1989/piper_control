@@ -46,7 +46,8 @@ bool DriverNode::controlled_commands_blocked() const {
   if (controlled_uncommitted() || (control_ && control_->startup_faulted())) return true;
   return startup_socket_->controlled_startup_status().phase == Phase::Uncertain;
 }
-void DriverNode::require_control_available() const {
+void DriverNode::require_control_available() {
+  control_->require_no_physical_teach();
   if (controlled_commands_blocked()) throw std::runtime_error("Controlled startup is uncommitted or faulted");
 }
 

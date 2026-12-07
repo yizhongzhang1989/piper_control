@@ -1192,61 +1192,92 @@ TEST(PiperXDriverCppTest, ReadOnlyDriverPublishesFeedbackWithoutControlInterface
   EXPECT_TRUE(arm->calls.empty());
 }
 
-TEST(PiperXDriverCppTest, MitReadyClearsOnFeedbackLossAndServiceReenters) {
-  MockArm arm;
-  double now = 0.0;
-  const Vec6 kp{{17.0, 16.0, 15.0, 4.0, 3.0, 3.0}};
-  const Vec6 kd{{6.0, 6.0, 3.0, 0.6, 0.4, 0.1}};
-  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1.0, std::nullopt,
-                  0.0, std::nullopt, 0.05, 0.02, 5.0, 0.0, 0.08, 3.0, 0.0, kp, kd);
-  ctrl.start_mit();
+TEST(PiperXDriverCppTest, PhysicalButtonPreemptsAndNewRequestCapturesMovedPose) {
+  MockArm arm; arm.motor_ages_.fill(0.);
+  double now = 0.;
+  const Vec6 kp{{17,16,15,4,3,3}}, kd{{6,6,3,.6,.4,.1}};
+  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1., std::nullopt,
+                  0., std::nullopt, .05, .02, 5., 0., .08, 3., 0., kp, kd);
+  ctrl.start_mit(); ctrl.watchdog(false); ASSERT_TRUE(ctrl.mit_ready);
+  arm.status_.ctrl_mode=2; arm.status_.teach_status=1; arm.calls.clear();
+  ctrl.watchdog(false); ctrl.watchdog(false);
+  EXPECT_FALSE(ctrl.mit_ready); EXPECT_FALSE(ctrl.startup_faulted());
+  EXPECT_TRUE(ctrl.physical_teach_active); EXPECT_FALSE(ctrl.mit_target.has_value());
+  EXPECT_THROW(ctrl.set_mode("mit",true), std::invalid_argument);
+  EXPECT_THROW(ctrl.power(true), std::invalid_argument);
+  EXPECT_THROW(ctrl.power(false), std::invalid_argument);
+  EXPECT_THROW(ctrl.gripper(.01,1.), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  arm.pos_[0]+=.2; arm.status_.teach_status=2;
   ctrl.watchdog(false);
-  ASSERT_TRUE(ctrl.mit_ready);
-  arm.status_.ctrl_mode = 2;
-  arm.status_.teach_status = 1;
-  now += .01;
-  ctrl.watchdog(false);  // Recovery's early return must not leave stale readiness.
-  EXPECT_FALSE(ctrl.mit_ready);
+  EXPECT_TRUE(ctrl.physical_teach_pending); EXPECT_TRUE(arm.calls.empty());
+  EXPECT_THROW(ctrl.resume_physical_teach(0), std::runtime_error);
+  ctrl.resume_physical_teach(ctrl.physical_teach_generation);
+  ASSERT_TRUE(ctrl.mit_target); EXPECT_DOUBLE_EQ(ctrl.mit_target->position[0],arm.pos_[0]);
+  EXPECT_TRUE(ctrl.mit_ready); EXPECT_FALSE(ctrl.physical_teach_pending);
   ctrl.watchdog(false);
-  ctrl.watchdog(false);
-  ASSERT_TRUE(ctrl.mit_ready);
-  arm.status_.err_code = 1;
+  arm.status_.err_code=1;
   EXPECT_THROW(ctrl.watchdog(false), std::invalid_argument);
   EXPECT_FALSE(ctrl.mit_ready);
+}
 
+TEST(PiperXDriverCppTest, ControlledHoldYieldsToButtonWithoutLatchingModeLoss) {
+  MockArm arm;arm.enabled_.fill(true);arm.motor_ages_.fill(0.);
+  arm.status_=ArmStatusFields{2,0,6,2,0,0,0};double now=1.;
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1.,std::nullopt,
+    0.,std::nullopt,.05,.02,5.,0.,.08,3.,0.,Vec6{{17,16,15,4,3,3}},Vec6{{6,6,3,.6,.4,.1}});
+  arm.mit_out_=ctrl.prepare_startup_hold();arm.status_.ctrl_mode=1;
+  ctrl.initialize_verified_startup_hold();
+  arm.status_.ctrl_mode=2;arm.status_.teach_status=1;arm.calls.clear();
+  ctrl.watchdog(false);
+  EXPECT_FALSE(ctrl.startup_faulted());EXPECT_TRUE(arm.calls.empty());
+  arm.status_.teach_status=2;arm.pos_[0]+=.1;
+  ctrl.resume_physical_teach(ctrl.physical_teach_generation);
+  EXPECT_TRUE(ctrl.mit_ready);EXPECT_FALSE(ctrl.startup_faulted());
+  EXPECT_DOUBLE_EQ(ctrl.mit_target->position[0],arm.pos_[0]);
+}
+
+TEST(PiperXDriverCppTest, RosModeServiceCannotOverridePhysicalButton) {
   require_isolated_ros();
-  if (!rclcpp::ok()) rclcpp::init(0, nullptr);
-  auto mock = std::make_unique<MockArm>();
-  auto * raw = mock.get();
-  rclcpp::NodeOptions options;
-  options.arguments({"--ros-args", "-r", "__ns:=/arm_1"});
-  auto driver = std::make_shared<DriverNode>(options, std::move(mock), false);
-  auto client_node = std::make_shared<rclcpp::Node>("mit_ready_test_client");
-  auto client = client_node->create_client<piper_x_interfaces::srv::SetMode>("/arm_1/set_mode");
+  if (!rclcpp::ok()) rclcpp::init(0,nullptr);
+  auto mock=std::make_unique<MockArm>(); auto * raw=mock.get();
+  raw->motor_ages_.fill(0.);
+  rclcpp::NodeOptions options;options.arguments({"--ros-args","-r","__ns:=/arm_1"});
+  auto driver=std::make_shared<DriverNode>(options,std::move(mock),false);
+  auto client_node=std::make_shared<rclcpp::Node>("physical_button_service_test");
+  auto client=client_node->create_client<piper_x_interfaces::srv::SetMode>("/arm_1/set_mode");
   rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(driver);
-  executor.add_node(client_node);
+  executor.add_node(driver);executor.add_node(client_node);
   ASSERT_TRUE(client->wait_for_service(std::chrono::seconds(2)));
-  driver->controller().mit_ready = true;  // Simulate status loss before the next tick.
-  raw->status_.ctrl_mode = 2;
-  raw->status_.teach_status = 1;
-  raw->calls.clear();
-  auto request = std::make_shared<piper_x_interfaces::srv::SetMode::Request>();
-  request->mode = "mit";
-  auto future = client->async_send_request(request);
-  ASSERT_EQ(executor.spin_until_future_complete(future, std::chrono::seconds(2)),
-            rclcpp::FutureReturnCode::SUCCESS);
-  EXPECT_TRUE(future.get()->success);
-  EXPECT_EQ(raw->status_.ctrl_mode, 1);
-  EXPECT_EQ(raw->status_.mode_feedback, 6);
-  EXPECT_NE(std::find(raw->calls.begin(), raw->calls.end(), "mode:mit"), raw->calls.end());
-  driver->controller().mit_ready = true;
-  raw->status_.err_code = 1;
-  auto failed = client->async_send_request(request);
-  ASSERT_EQ(executor.spin_until_future_complete(failed, std::chrono::seconds(2)),
-            rclcpp::FutureReturnCode::SUCCESS);
-  EXPECT_FALSE(failed.get()->success);
-  EXPECT_FALSE(driver->controller().mit_ready);
+  raw->status_.ctrl_mode=2;raw->status_.teach_status=1;raw->calls.clear();
+  auto request=std::make_shared<piper_x_interfaces::srv::SetMode::Request>();request->mode="mit";
+  auto future=client->async_send_request(request);
+  ASSERT_EQ(executor.spin_until_future_complete(future,std::chrono::seconds(2)),rclcpp::FutureReturnCode::SUCCESS);
+  EXPECT_FALSE(future.get()->success);EXPECT_TRUE(raw->calls.empty());
+  raw->status_.teach_status=2;raw->pos_[0]+=.2;
+  request->mode="resume_physical_teach";
+  request->physical_teach_generation=driver->controller().physical_teach_generation;
+  auto resume=client->async_send_request(request);
+  ASSERT_EQ(executor.spin_until_future_complete(resume,std::chrono::seconds(2)),rclcpp::FutureReturnCode::SUCCESS);
+  ASSERT_TRUE(resume.get()->success);ASSERT_TRUE(driver->controller().mit_ready);
+  EXPECT_DOUBLE_EQ(driver->controller().mit_target->position[0],raw->pos_[0]);
+  auto publisher=client_node->create_publisher<piper_x_interfaces::msg::MitCommand>(
+    "/arm_1/command/mit",rclcpp::QoS(1).best_effort());
+  piper_x_interfaces::msg::MitCommand message;
+  message.position=driver->controller().mit_target->position;message.position[0]+=.01;
+  message.kp=driver->controller().mit_target->kp;message.kd=driver->controller().mit_target->kd;
+  const auto pump=[&] {
+    for (int i=0;i<30;++i) {
+      publisher->publish(message);executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  };
+  raw->calls.clear();pump();
+  EXPECT_TRUE(raw->calls.empty());
+  EXPECT_DOUBLE_EQ(driver->controller().mit_target->position[0],raw->pos_[0]);
+  message.physical_teach_generation=request->physical_teach_generation;
+  pump();
+  EXPECT_DOUBLE_EQ(driver->controller().mit_target->position[0],message.position[0]);
 }
 
 TEST(PiperXDriverCppTest, InverseKinematicsAndFeedbackAgeSkewHandling) {

@@ -61,11 +61,17 @@ def run(spec_path):
     message.velocity = [0.0] * 6
     message.kp, message.kd = list(map(float, spec["kp"])), list(map(float, spec["kd"]))
     message.torque = [0.0] * 6
+    generation = spec.get('physical_teach_generation', 0)
+    if hasattr(message, 'physical_teach_generation'):
+        message.physical_teach_generation = generation
     confirmed = False
+    interrupted = False
 
     def feedback(msg):
-        nonlocal confirmed
+        nonlocal confirmed, interrupted
         data = json.loads(msg.data)
+        physical = data.get('physical_teach', {})
+        interrupted |= bool(physical.get('pending') or physical.get('generation', 0) != generation)
         target = data.get("mit_target")
         confirmed = bool(data.get("mode") == "mit" and target and len(target) == 6
                          and all(abs(a - b) < 1e-8 for a, b in zip(target, message.position)))
@@ -81,6 +87,8 @@ def run(spec_path):
     try:
         while not (session / "stop").exists():
             executor.spin_once(timeout_sec=0.0)
+            if interrupted:
+                break  # Physical takeover permanently invalidates this saved hold target.
             publisher.publish(message)
             if confirmed and not (session / "ready").exists():
                 (session / "ready").write_text(json.dumps({"pid": os.getpid(), "confirmed": True}))

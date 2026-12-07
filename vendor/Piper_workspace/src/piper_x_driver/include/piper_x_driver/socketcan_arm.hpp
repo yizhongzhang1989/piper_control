@@ -81,6 +81,9 @@ public:
   virtual void retain_mit() = 0;
   virtual void grip(double width, double effort, bool interpolate = true) = 0;
   virtual void close() = 0;
+  virtual void recover_physical_teach(uint64_t, const std::function<void()> & recovery) {
+    recovery();  // Injected backends; physical SocketCAN overrides ownership checks.
+  }
 };
 
 class SocketCanArm final : public ArmBackend {
@@ -144,6 +147,7 @@ public:
   void retain_mit() override;
   void grip(double width, double effort, bool interpolate = true) override;
   void close() override;
+  void recover_physical_teach(uint64_t generation, const std::function<void()> & recovery) override;
 
 private:
   // Defined only in the isolated native test executable; no runtime override
@@ -184,6 +188,9 @@ private:
   std::optional<MitTarget> startup_output_;
   std::atomic<bool> startup_transferred_{false};
   std::atomic<bool> startup_control_fault_{false};
+  std::atomic<uint64_t> physical_teach_generation_{0};
+  std::atomic<bool> physical_teach_active_{false}, physical_teach_pending_{false};
+  Vec6 motor_position_{};  // rx_mu_; same timestamps as motor velocity.
   struct StartupRxEvent { RawCanFrame frame; bool own; double monotonic_stamp; };
   std::deque<StartupRxEvent> startup_events_;  // rx_mu_
   bool startup_watch_{false}, startup_rx_fault_{false};  // rx_mu_

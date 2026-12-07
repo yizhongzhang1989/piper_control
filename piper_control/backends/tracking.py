@@ -350,6 +350,8 @@ class TrackingBackend(PairedHoldBackend):
                 self._checkpoint_error = str(exc)
 
     def step(self, dt):
+        if self.raw.read().get('physical_teach', {}).get('pending'):
+            return
         self.raw.step(dt)
         with self._command_lock:
             if self._firmware_phase != 'mit':
@@ -720,7 +722,7 @@ class TrackingBackend(PairedHoldBackend):
         state = self.raw.read()
         state['extra']['hold_reference'] = self.hold_reference_status()
         state['extra']['firmware_joint_session'] = self.firmware_session()
-        if self._firmware_phase != 'mit':
+        if state.get('physical_teach', {}).get('pending') or self._firmware_phase != 'mit':
             return state  # Keep raw output feedback, never reconstruct a zero-band value here.
         sample = self.receiver.sample()
         raw_joints = sample.joints
@@ -781,6 +783,54 @@ class TrackingBackend(PairedHoldBackend):
                                                                   for value in self.integral.unwinding),
                                                   velocity_gated=self._tracking_active and self.integral.velocity_gated)
         return state
+
+    def physical_teach_interrupted(self, generation):
+        with self._command_lock:
+            self._tracking_active = self._settling_damping_active = self._settling_integral_active = False
+            self._last_velocity = (0.,)*6
+            self._hold_reference = None
+            self._hold_reference_revision += 1
+            self._hold_reference_context = dict(action='physical_teach_interrupted', generation=generation,
+                                                captured_unix=time.time())
+            self.integral.reset()
+            if self.velocity_guard_available:
+                self.configure_velocity_guard(None)
+            if hasattr(self.feedforward, 'reset_friction_rise'):
+                self.feedforward.reset_friction_rise()
+            self._queue_checkpoint()
+            self._checkpoint()
+
+    def resume_physical_teach(self):
+        with self._command_lock:
+            # Resolve the prior service before recovery; a late response must not
+            # leave software bookkeeping half-recovered after the native handoff.
+            self._firmware_transport.clear_completed_request()
+            sample = self.receiver.sample()
+            sample.validate()
+            # Validate the new mapping before any mode request; retain its existing bound.
+            mapping = CoordinateMapper(tuple(m-q for m,q in zip(sample.motor, sample.joints)),
+                                       **self._mapping_options)
+            self.raw.resume_physical_teach()
+            sample = self.receiver.sample()
+            sample.validate()
+            mapping = CoordinateMapper(tuple(m-q for m,q in zip(sample.motor, sample.joints)),
+                                       **self._mapping_options)
+            self.mapper = mapping
+            self.integral.reset()
+            self._hold_reference = None
+            self._actuator = list(self.raw.initial_target)
+            self._nominal = list(mapping.to_joints(self._actuator))
+            self._last_velocity = (0.,)*6
+            self._freeze_until = time.monotonic()+6.
+            self._firmware_phase, self._firmware_error = 'mit', None
+            self._observer_frozen = True
+            self._mapping_active = (False,)*6
+            self._holding = False
+            if getattr(self.feedforward, 'dynamics', None):
+                self.feedforward.dynamics.reset()
+            self._queue_checkpoint()
+            self._checkpoint()
+            return list(self._nominal)
 
     def command_freedrive(self):
         with self._command_lock:
@@ -859,6 +909,8 @@ class TrackingBackend(PairedHoldBackend):
         self._queue_checkpoint()
 
     def hold(self):
+        if self.raw.read().get('physical_teach', {}).get('pending'):
+            return
         if self._firmware_phase != 'mit':
             raise RuntimeError('Return explicitly to MIT before closing the API; native joint hold remains active')
         if self.retain_native_pair_on_close():

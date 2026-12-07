@@ -65,6 +65,7 @@ protected:
   std::atomic<bool> answer_firmware_{true};
   std::atomic<bool> existing_mit_{false};
   std::atomic<int16_t> reported_speed_{0};
+  std::atomic<uint8_t> physical_teach_{2};
   std::atomic<bool> stream_ok_{true};
   std::mutex recorded_mu_;
   std::vector<can_frame> recorded_;
@@ -125,7 +126,7 @@ protected:
           bool ok = true;
           for (size_t i = 0; i < 3; ++i) ok = send(0x2a5 + i, positions[i].data) && ok;
           ok = send(0x2a8, {{0, 0, 0, 0, 0, 0, 64, 0}}) && ok;
-          ok = send(0x2a1, {{control, 0, motion, 2, 0, 0, 0, 0}}) && ok;
+          ok = send(0x2a1, {{physical_teach_.load() == 1 ? uint8_t(2) : control, 0, motion, physical_teach_.load(), 0, 0, 0, 0}}) && ok;
           for (size_t i = 0; i < 6; ++i) {
             const auto speed = static_cast<uint16_t>(i == 0 ? reported_speed_.load() : 0);
             ok = send(0x251 + i, {{static_cast<uint8_t>(speed >> 8), static_cast<uint8_t>(speed), 0, 0, 0, 0, 0, 0}}) && ok;
@@ -446,6 +447,48 @@ TEST_F(StartupTransport, InvalidReceiveEvidenceStopsProgress) {
   unchanged_after_failure();
   EXPECT_EQ(arm_->can_tx_frames(), 1u);
 }
+TEST_F(StartupTransport, PhysicalButtonBlocksEveryCommandAndLatchesBriefCycles) {
+  ready(); ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(eventually([&] { try { arm_->commit_controlled_startup(identity_); return true; } catch (...) { return false; } }));
+  ASSERT_TRUE(eventually([&] { try { arm_->transfer_controlled_startup(identity_,output_); return true; } catch (...) { return false; } }));
+  physical_teach_.store(1);
+  ASSERT_TRUE(eventually([&] { return arm_->snapshot().physical_teach_active; }));
+  const auto count=arm_->can_tx_frames();
+  EXPECT_THROW(arm_->mit(output_),std::runtime_error);
+  EXPECT_THROW(arm_->retain_mit(),std::runtime_error);
+  EXPECT_THROW(arm_->mode("mit"),std::runtime_error);
+  EXPECT_THROW(arm_->mode("hold"),std::runtime_error);
+  EXPECT_THROW(arm_->power(false),std::runtime_error);
+  EXPECT_THROW(arm_->grip(.01,1.),std::runtime_error);
+  EXPECT_EQ(arm_->can_tx_frames(),count);
+  physical_teach_.store(2);
+  ASSERT_TRUE(eventually([&] { return !arm_->snapshot().physical_teach_active; }));
+  EXPECT_TRUE(arm_->snapshot().physical_teach_pending);
+  EXPECT_THROW(arm_->mit(output_),std::runtime_error);
+  EXPECT_THROW(arm_->recover_physical_teach(0,[&] { arm_->mit(output_); }),std::runtime_error);
+  const auto generation=arm_->snapshot().physical_teach_generation;
+  arm_->recover_physical_teach(generation,[&] { arm_->mit(output_); });
+  EXPECT_FALSE(arm_->snapshot().physical_teach_pending);
+  EXPECT_EQ(arm_->can_tx_frames(),count+6);
+  physical_teach_.store(1);
+  ASSERT_TRUE(eventually([&] { return arm_->snapshot().physical_teach_generation==generation+1; }));
+  physical_teach_.store(2);
+  ASSERT_TRUE(eventually([&] { return !arm_->snapshot().physical_teach_active; }));
+  const auto before_close=arm_->can_tx_frames();
+  // Even a complete second cycle inside recovery invalidates its write permit.
+  EXPECT_THROW(arm_->recover_physical_teach(generation+1,[&] {
+    physical_teach_.store(1);
+    if (!eventually([&] { return arm_->snapshot().physical_teach_active; })) throw std::runtime_error("fixture timeout");
+    physical_teach_.store(2);
+    if (!eventually([&] { return !arm_->snapshot().physical_teach_active; })) throw std::runtime_error("fixture timeout");
+    arm_->mit(output_);
+  }),std::runtime_error);
+  EXPECT_EQ(arm_->can_tx_frames(),before_close);
+  EXPECT_TRUE(arm_->snapshot().physical_teach_pending);
+  arm_->close();
+  EXPECT_EQ(arm_->can_tx_frames(),before_close);
+}
+
 TEST_F(StartupTransport, CommitContinuesHoldUntilExactOutputTransfer) {
   ready(); ASSERT_FALSE(HasFatalFailure());
   ASSERT_TRUE(eventually([&] {

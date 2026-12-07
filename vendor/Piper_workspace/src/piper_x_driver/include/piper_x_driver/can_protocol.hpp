@@ -101,6 +101,11 @@ struct CartesianMitTarget {
 };
 
 struct Feedback {
+  // Latched by the receive thread, including a complete button cycle between ticks.
+  uint64_t physical_teach_generation{0};
+  bool physical_teach_active{false};
+  bool physical_teach_pending{false};
+  std::optional<Vec6> motor_position;
   std::optional<std::array<double, 7>> position;
   std::optional<ArmStatusFields> status;
   std::array<bool, 7> enabled{{false, false, false, false, false, false, false}};

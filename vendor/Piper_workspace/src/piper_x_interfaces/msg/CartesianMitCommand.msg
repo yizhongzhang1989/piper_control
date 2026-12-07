@@ -5,3 +5,6 @@ float64[3] position
 float64[4] quat_wxyz
 float64[3] tool_offset
 float64[6] kp
+
+# Physical-button generation from control_state; pre-button commands are rejected.
+uint64 physical_teach_generation

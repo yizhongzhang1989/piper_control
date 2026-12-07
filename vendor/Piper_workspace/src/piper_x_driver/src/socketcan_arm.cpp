@@ -21,6 +21,10 @@
 
 namespace piper_x_driver {
 namespace {
+thread_local const SocketCanArm * physical_recovery_owner = nullptr;
+thread_local uint64_t physical_recovery_generation = 0;
+}
+namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kDeg2Rad = kPi / 180.0;
@@ -94,9 +98,6 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
     open_and_configure_socket();
     rx_thread_ = std::thread(&SocketCanArm::rx_loop, this);
 
-    // Exit native Leader mode if left from a previous session so 200Hz CAN push resumes.
-    if (access_ == Access::Control) send_frame(encode_leader_follower_config(0xFC));
-
     // Wait for receive stream to become active (up to 2.0 s).
     const double stream_deadline = mono_now() + 2.0;
     {
@@ -121,6 +122,16 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
       }
       return;
     }
+
+    // Observe physical ownership before the legacy control path's first write.
+    // Never end a native teaching session as an initialization side effect.
+    const double status_deadline = mono_now() + 1.5;
+    while (!snapshot().status.has_value()) {
+      if (mono_now() >= status_deadline) throw std::runtime_error("Fresh status required before control initialization");
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    require_control();
+    send_frame(encode_leader_follower_config(0xFC));
 
     // Query and verify firmware (S-V1.9-0 / S-V1.9-1), up to 4 attempts.
     std::string sw_version;
@@ -156,15 +167,12 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
         channel_ + ": expected ('S-V1.9-0', 'S-V1.9-1'), received '" + sw_version + "'");
     }
 
-    // Wait up to 1.5 s for complete fresh feedback; exit residual drag-recording if teach_status == 1.
+    // Wait up to 1.5 s for complete fresh feedback, without reclaiming teaching.
     const double wait_until = mono_now() + 1.5;
     while (mono_now() < wait_until) {
       const Feedback sample = snapshot();
       if (sample.status.has_value() && sample.position.has_value() && fresh(sample.age)) {
-        if (sample.status->teach_status == 1) {
-          send_frame(encode_motion_ctrl(0, 0, 2));
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        require_control();
         break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -459,6 +467,13 @@ void SocketCanArm::parse_frame(
       status_.arm_status = d[1];
       status_.mode_feedback = d[2];
       status_.teach_status = d[3];
+      const bool teaching = d[3] == 1 || d[3] == 3 || d[3] == 4 || d[3] == 5;
+      if (teaching && !physical_teach_active_.exchange(true)) {
+        physical_teach_generation_.fetch_add(1);
+        physical_teach_pending_.store(true);
+      } else if (!teaching) {
+        physical_teach_active_.store(false);
+      }
       status_.motion_status = d[4];
       status_.trajectory_num = d[5];
       status_.err_code = static_cast<int>((static_cast<uint16_t>(d[6]) << 8) | d[7]);
@@ -498,6 +513,7 @@ void SocketCanArm::parse_frame(
     case 0x256: {
       if (dlc < 8) return;
       const int j = static_cast<int>(can_id - 0x251);
+      motor_position_[j] = static_cast<double>(get_be_i32(d + 4)) * 1e-3;
       motor_vel_[j] = static_cast<double>(get_be_i16(d)) * 1e-3;
       const double current = static_cast<double>(get_be_i16(d + 2)) * 1e-3;
       motor_torque_[j] = current * HIGH_SPD_TORQUE_SCALE[j];
@@ -565,6 +581,9 @@ Feedback SocketCanArm::snapshot() {
     return normalize_feedback_age(now, stamp);
   };
   Feedback out;
+  out.physical_teach_generation = physical_teach_generation_.load();
+  out.physical_teach_active = physical_teach_active_.load();
+  out.physical_teach_pending = physical_teach_pending_.load();
   double stamps[11] = {
     has_joint_pair_[0] ? joint_pair_stamp_[0] : -1.0,
     has_joint_pair_[1] ? joint_pair_stamp_[1] : -1.0,
@@ -642,6 +661,7 @@ Feedback SocketCanArm::snapshot() {
     }
   }
   if (motors_fresh) {
+    out.motor_position = motor_position_;
     out.has_velocity_torque = true;
     out.velocity = motor_vel_;
     out.torque = motor_torque_;
@@ -691,6 +711,11 @@ Feedback SocketCanArm::snapshot() {
 }
 
 void SocketCanArm::require_control() const {
+  if (physical_teach_active_.load() ||
+      (physical_teach_pending_.load() && (physical_recovery_owner != this ||
+        physical_recovery_generation != physical_teach_generation_.load()))) {
+    throw std::runtime_error("Physical teaching button owns control; a new post-button command is required");
+  }
   if (read_only()) throw std::runtime_error("Read-only CAN observer cannot send commands");
   if (access_ == Access::Prepared && adoption_.load() != Adoption::Committed) {
     throw std::runtime_error("Prepared CAN control has not completed exclusive MIT adoption");
@@ -816,6 +841,7 @@ void SocketCanArm::send_adopted_hold(const std::array<RawCanFrame, 6> & frames) 
     }
     detail::require_static_mit_feedback(snapshot());
     std::lock_guard<std::mutex> lock(rx_mu_);
+    if (physical_teach_pending_.load()) throw std::runtime_error("Physical teaching button interrupted adoption");
     if (adoption_.load() != Adoption::Holding || !mit_output_ ||
         !detail::same_mit_frames(frames, *mit_output_) || !adoption_confirmation_ ||
         adoption_confirmation_->failed() || sock_ < 0) {
@@ -901,7 +927,7 @@ void SocketCanArm::send_frame(const RawCanFrame & frame) {
   cf.can_dlc = frame.dlc;
   std::memcpy(cf.data, frame.data.data(), frame.dlc);
   std::unique_lock<std::mutex> confirmation_lock(rx_mu_, std::defer_lock);
-  if (tx_confirmation_supported_) confirmation_lock.lock();
+  confirmation_lock.lock();
   require_control();
   const ssize_t sent = ::send(sock_, &cf, sizeof(cf), MSG_DONTWAIT);
   if (sent < 0) {
@@ -941,6 +967,8 @@ void SocketCanArm::send_frames_batch(const RawCanFrame * frames, size_t count, b
         tx_confirmation_.accepted(queued, n);
       });
   } else {
+    std::lock_guard<std::mutex> lock(rx_mu_);
+    require_control();
     (void)detail::send_can_batch(sock_, frames, count, require_all,
       [this](const RawCanFrame *, size_t n) { tx_frames_.fetch_add(n, std::memory_order_relaxed); });
   }
@@ -1388,6 +1416,39 @@ void SocketCanArm::grip(double width, double effort, bool interpolate) {
       send_grip(w_step, effort);
     }
     grip_cv_.notify_one();
+  }
+}
+
+void SocketCanArm::recover_physical_teach(uint64_t generation, const std::function<void()> & recovery) {
+  if (read_only() || (access_ == Access::Prepared && adoption_.load() != Adoption::Committed) ||
+      (access_ == Access::ControlledStartup && (!startup_transferred_.load() || startup_control_fault_.load()))) {
+    throw std::runtime_error("Physical teaching recovery cannot clear an unrelated ownership fault");
+  }
+  {
+    std::lock_guard<std::mutex> lock(rx_mu_);
+    if (!physical_teach_pending_.load() || physical_teach_active_.load() ||
+        generation != physical_teach_generation_.load() || !has_status_ ||
+        normalize_feedback_age(wall_now(), status_stamp_) > .025 ||
+        (status_.teach_status != 0 && status_.teach_status != 2 && status_.teach_status != 6)) {
+      throw std::runtime_error("Physical teaching has not ended with fresh matching feedback");
+    }
+  }
+  // Stop interpolation before allowing this thread alone to establish the new hold.
+  { std::lock_guard<std::mutex> lock(grip_mu_); grip_interp_active_ = false; grip_cmd_pos_.reset(); }
+  { std::lock_guard<std::mutex> lock(tx_mu_); mit_output_.reset(); }
+  physical_recovery_owner = this;
+  physical_recovery_generation = generation;
+  try {
+    recovery();
+    std::lock_guard<std::mutex> lock(rx_mu_);
+    if (physical_teach_active_.load() || generation != physical_teach_generation_.load()) {
+      throw std::runtime_error("Physical button interrupted control recovery");
+    }
+    physical_teach_pending_.store(false);
+    physical_recovery_owner = nullptr;
+  } catch (...) {
+    physical_recovery_owner = nullptr;
+    throw;
   }
 }
 

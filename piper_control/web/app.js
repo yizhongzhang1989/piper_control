@@ -108,10 +108,12 @@ function setConnected(value, text) {
   $('connection-dot').className = value ? 'online' : 'error';
   $('connection-text').textContent = text || (value ? '实时连接' : '连接中断');
   document.body.classList.toggle('disconnected', !value);
-  $('enable').disabled = !value || Boolean(state?.enabled) || Boolean(state?.operation?.active);
-  $('disable').disabled = !value || !state?.enabled;
+  const physical = state?.physical_teach || {};
+  $('enable').disabled = !value || physical.active || (Boolean(state?.enabled) && !physical.pending) || Boolean(state?.operation?.active);
+  $('enable').textContent = physical.pending ? '恢复控制' : '使能机械臂';
+  $('disable').disabled = !value || !state?.enabled || physical.pending;
   const free = Boolean(state?.freedrive?.active);
-  const moving = free || state?.motion?.status === 'running' || state?.mode?.startsWith('servo_') || state?.operation?.active;
+  const moving = physical.active || free || state?.motion?.status === 'running' || state?.mode?.startsWith('servo_') || state?.operation?.active;
   ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !state?.enabled || moving; });
   $('freedrive-toggle').disabled = !value || !state?.enabled || !state?.freedrive?.available || (!free && moving);
   $('freedrive-toggle').textContent = free ? '退出拖动并保持' : '零力拖动';
@@ -119,7 +121,7 @@ function setConnected(value, text) {
   $('freedrive-notice').hidden = !free;
   const ready = value && state?.enabled && !moving;
   $('control-readiness').dataset.ready = String(Boolean(ready));
-  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : free ? '零力拖动中 · 退出后可执行运动' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
+  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : physical.active ? '物理按钮接管中 · 请用机械臂按钮结束拖动' : physical.pending ? '物理拖动已结束 · 可恢复控制或重新进入零力拖动' : free ? '零力拖动中 · 退出后可执行运动' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
   ['copy-joints', 'copy-tcp', 'copy-arc'].forEach(id => { $(id).disabled = !value; });
 }
 
@@ -158,7 +160,7 @@ function updateState(next) {
   sampleTimes.push(lastReceived);
   sampleTimes = sampleTimes.filter(t => t > lastReceived - 2000);
   setConnected(next.connected !== false, next.connected === false ? '机器人离线' : undefined);
-  const modes = {freedrive:'零力拖动',idle:'等待指令', disabled:'已失能', fault:'故障', movej:'关节运动', trajectory:'轨迹执行', movel:'直线运动', movec:'圆弧运动', servo_joints:'关节实时控制', servo_pose:'TCP 实时控制', servo_twist:'TCP 速度控制'};
+  const modes = {physical_teach:'物理按钮拖动',physical_teach_released:'等待恢复控制',freedrive:'零力拖动',idle:'等待指令', disabled:'已失能', fault:'故障', movej:'关节运动', trajectory:'轨迹执行', movel:'直线运动', movec:'圆弧运动', servo_joints:'关节实时控制', servo_pose:'TCP 实时控制', servo_twist:'TCP 速度控制'};
   $('robot-mode').textContent = modes[next.mode] || next.mode || (next.enabled ? '已使能' : '待机');
   $('power-state').textContent = next.enabled ? '电机已使能' : '电机未使能';
   $('viewer-state').textContent = `${next.backend === 'hardware' ? 'HARDWARE' : next.backend === 'sim' ? 'SIMULATION' : (next.backend || '').toUpperCase()} · ${next.enabled ? 'ENABLED' : 'STANDBY'}`;
@@ -177,8 +179,8 @@ function updateState(next) {
   latestFault = motion.error || '';
   const errors = Array.isArray(next.errors) ? next.errors : next.errors ? [next.errors] : [];
   const notices = errors.map(e => typeof e === 'string' ? e : JSON.stringify(e));
-  if (next.backend === 'hardware' && next.command_ready === false && next.extra?.firmware?.teach_status === 1) {
-    notices.unshift('示教录制尚未结束：按钮绿灯常亮表示正在录制，松开按钮不会结束录制。请短按一次示教按钮，确认绿灯熄灭；不要双击，双击会回放轨迹。');
+  if (next.physical_teach?.active) {
+    notices.unshift('物理按钮拥有控制权，软件运动已中止。再次短按机械臂按钮结束拖动后，可恢复控制；旧运动不会继续。');
   }
   showNotice(notices.join(' · '));
 

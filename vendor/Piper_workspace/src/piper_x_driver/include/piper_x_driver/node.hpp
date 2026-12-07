@@ -73,7 +73,7 @@ private:
   void advance_prepared_commit();
   bool controlled_uncommitted() const;
   bool controlled_commands_blocked() const;
-  void require_control_available() const;
+  void require_control_available();
   void create_startup_interface();
   void advance_controlled_startup();
   void append_startup_state(std::string & out) const;

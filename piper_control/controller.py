@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 import numpy as np
-from robot_application_toolkit.control_lease import ControlLease
+from robot_application_toolkit.control_lease import ControlLease, control_scope
 from .planning import Planner, vector
 from .model import matrix_from_pose, pose_from_matrix
 
@@ -58,6 +58,7 @@ class RobotController:
         self._stream_goal = None
         self._twist = None
         self._freedrive = False
+        self._physical_teach_generation = 0
         self._mode = "idle"
         self._motion = None
         self._history = {}
@@ -82,6 +83,50 @@ class RobotController:
         self._damping_recovery_unavailable = bool(self._holding_damping is None and
                                                  getattr(backend,'_pending_damping_recovery',False))
 
+    def _physical_teach(self, data=None):
+        data = self.backend.read() if data is None else data
+        physical = data.get('physical_teach', {})
+        generation = physical.get('generation', 0)
+        if physical.get('pending') and (generation != self._physical_teach_generation
+                                       or self._mode not in ('physical_teach', 'physical_teach_released')):
+            self._physical_teach_generation = generation
+            running = bool(self._motion and self._motion.get('status') == 'running')
+            self._cancel()
+            if running:
+                self._record('aborted', 'Physical teaching button took control')
+            self._freedrive = False
+            with control_scope(None):
+                self.control_lease.external_stop()
+            if self._operation is not None:
+                self._operation.cancel('Physical teaching button took control')
+            if self._holding_damping is not None:
+                self._holding_damping.physical_teach_interrupted(generation)
+            if self._holding_probe is not None and self._holding_probe.locked:
+                self._holding_probe.locked = False
+                self._holding_probe.record.update(status='interrupted_by_physical_teach',
+                                                  error='Physical teaching button took control')
+            interrupt = getattr(self.backend, 'physical_teach_interrupted', None)
+            if interrupt:
+                interrupt(generation)
+            self._velocity_guard_event = None
+        if physical.get('pending'):
+            self._mode = 'physical_teach' if physical.get('active') else 'physical_teach_released'
+            self._error = None
+            if len(data.get('positions', [])) == len(self.model.names):
+                self._q = np.asarray(data['positions'], dtype=float)
+        return physical
+
+    def _resume_physical_teach(self):
+        physical = self._physical_teach()
+        if not physical.get('pending'):
+            return
+        if physical.get('active'):
+            raise RuntimeError('物理按钮正在接管，请再次按按钮结束拖动后再控制')
+        self.control_lease.require()
+        self._q = np.asarray(self.backend.resume_physical_teach(), dtype=float)
+        self._mode, self._error = 'idle', None
+        self._epoch += 1
+
     def _firmware_phase(self):
         session = getattr(self.backend, 'firmware_session', None)
         return session()['phase'] if callable(session) else 'mit'
@@ -96,10 +141,13 @@ class RobotController:
             raise RuntimeError('Return explicitly to MIT before ordinary motion or configuration')
 
     def _require_idle(self, action, *, allow_firmware=False, allow_damping=False):
+        physical = self._physical_teach()
+        if physical.get('active'):
+            raise RuntimeError('Physical teaching button owns control')
         if self._holding_probe is not None:self._holding_probe.require_clear()
         if self._holding_damping is not None and not allow_damping:
             self._holding_damping.require_clear()
-        if not allow_firmware:
+        if not allow_firmware and not physical.get('pending'):
             self._require_mit()
         if self._freedrive:
             raise RuntimeError('Exit freedrive before '+action)
@@ -301,7 +349,9 @@ class RobotController:
             return result
 
     def _ready(self):
+        self._physical_teach()
         self.control_lease.require()
+        self._resume_physical_teach()
         if self._holding_damping is not None:self._holding_damping.require_clear()
         self._require_mit()
         guard = self._velocity_guard_status()
@@ -689,6 +739,7 @@ class RobotController:
         if type(enabled) is not bool:
             raise ValueError('freedrive enabled must be boolean')
         with self._lock:
+            self._physical_teach()
             self.control_lease.require()
             if not enabled:
                 return self.stop() if self._freedrive else self.state()
@@ -710,7 +761,9 @@ class RobotController:
 
     def enable(self):
         with self._lock:
+            self._physical_teach()
             self.control_lease.require()
+            self._resume_physical_teach()
             if self._holding_damping is not None:self._holding_damping.require_clear()
             self._require_mit()
             if self._operation is not None:
@@ -748,6 +801,8 @@ class RobotController:
 
     def stop(self):
         with self._lock:
+            if self._physical_teach().get('pending'):
+                return self.state()
             self.control_lease.external_stop()
             if self._holding_probe is not None:self._holding_probe.stop()
             if self._holding_damping is not None:self._holding_damping.stop()
@@ -884,6 +939,8 @@ class RobotController:
     def servo_joints(self, positions):
         q = self.planner.joints(positions)
         with self._lock:
+            if self._physical_teach().get('pending'):
+                raise RuntimeError('Start a new explicit control session after physical teaching before streaming')
             data = self._ready()
             self._validate_reference_target(q)
             if self._stream_time is None:
@@ -897,6 +954,8 @@ class RobotController:
     def servo_pose(self, pose, frame='base'):
         from .planning import pose_matrix
         with self._lock:
+            if self._physical_teach().get('pending'):
+                raise RuntimeError('Start a new explicit control session after physical teaching before streaming')
             data = self._ready()
             seed = self._command_start(data)
             epoch = self._epoch
@@ -914,6 +973,8 @@ class RobotController:
             raise ValueError("twist frame must be base, tool or reference")
         v, w = vector(linear, 3, "linear"), vector(angular, 3, "angular")
         with self._lock:
+            if self._physical_teach().get('pending'):
+                raise RuntimeError('Start a new explicit control session after physical teaching before streaming')
             data = self._ready()
             self._require_no_hold_reference()
             if frame == 'reference':
@@ -929,6 +990,8 @@ class RobotController:
 
     def _tick(self, now, dt):
         with self._lock:
+            if self._physical_teach().get('pending'):
+                return
             if self.control_lease.take_expiration():
                 self.stop()
             self._cycle_times.append(now)
@@ -1150,6 +1213,14 @@ class RobotController:
 
     def close(self):
         if self._closed.is_set():
+            return
+        if self.backend.read().get('physical_teach', {}).get('pending'):
+            with self._lock:
+                self._physical_teach()
+                self._closed.set()
+            if self._thread:
+                self._thread.join(timeout=3.)
+            self.backend.close()
             return
         with self._lock:
             if self._holding_probe is not None:self._holding_probe.stop('API closing')

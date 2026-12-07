@@ -575,6 +575,9 @@ void DriverNode::on_teaching(const std_msgs::msg::Bool::SharedPtr msg) {
 void DriverNode::on_joints_cmd(const piper_x_interfaces::msg::JointCommand::SharedPtr msg) {
   try {
     require_control_available();
+    if (msg->physical_teach_generation != control_->physical_teach_generation) {
+      throw std::runtime_error("Command belongs to a previous physical teaching generation");
+    }
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -588,6 +591,9 @@ void DriverNode::on_joints_cmd(const piper_x_interfaces::msg::JointCommand::Shar
 void DriverNode::on_cartesian_cmd(const piper_x_interfaces::msg::CartesianCommand::SharedPtr msg) {
   try {
     require_control_available();
+    if (msg->physical_teach_generation != control_->physical_teach_generation) {
+      throw std::runtime_error("Command belongs to a previous physical teaching generation");
+    }
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -601,6 +607,9 @@ void DriverNode::on_cartesian_cmd(const piper_x_interfaces::msg::CartesianComman
 void DriverNode::on_mit_cmd(const piper_x_interfaces::msg::MitCommand::SharedPtr msg) {
   try {
     require_control_available();
+    if (msg->physical_teach_generation != control_->physical_teach_generation) {
+      throw std::runtime_error("Command belongs to a previous physical teaching generation");
+    }
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -622,6 +631,9 @@ void DriverNode::on_cartesian_mit_cmd(
 {
   try {
     require_control_available();
+    if (msg->physical_teach_generation != control_->physical_teach_generation) {
+      throw std::runtime_error("Command belongs to a previous physical teaching generation");
+    }
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -640,6 +652,9 @@ void DriverNode::on_cartesian_mit_cmd(
 void DriverNode::on_gripper_cmd(const piper_x_interfaces::msg::GripperCommand::SharedPtr msg) {
   try {
     require_control_available();
+    if (msg->physical_teach_generation != control_->physical_teach_generation) {
+      throw std::runtime_error("Command belongs to a previous physical teaching generation");
+    }
     if (calibration_active_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
@@ -790,6 +805,10 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   out += ", \"wrench_estimation_enabled\": "; out += (wrench_estimation_enabled() ? "true" : "false");
   out += ", \"wrench_estimate_available\": "; out += (w_avail ? "true" : "false");
   out += ", \"inertia_torque\": "; if (w_avail) append_json_vec6(out, control_->inertia_torque); else out += "null";
+  out += ", \"physical_teach\": {\"generation\": " + std::to_string(control_->physical_teach_generation);
+  out += ", \"active\": "; out += control_->physical_teach_active ? "true" : "false";
+  out += ", \"pending\": "; out += control_->physical_teach_pending ? "true" : "false";
+  out += "}";
   out += ", \"external_torque\": "; if (w_avail) append_json_vec6(out, control_->external_torque); else out += "null";
   out += ", \"end_wrench\": "; if (w_avail) append_json_vec6(out, control_->end_wrench); else out += "null";
   out += ", \"end_force\": "; if (w_avail) append_json_vec3(out, control_->end_force()); else out += "null";
@@ -1093,7 +1112,16 @@ void DriverNode::handle_set_mode(
   std::shared_ptr<SetModeSrv::Response> response)
 {
   try {
+    if (request->mode == "resume_physical_teach") {
+      control_->resume_physical_teach(request->physical_teach_generation);
+      last_error_.clear(); response->success = true;
+      response->message = "New measured hold established after physical teaching; previous commands discarded";
+      publish_control_state(); return;
+    }
     require_control_available();
+    if (request->physical_teach_generation != control_->physical_teach_generation) {
+      throw std::runtime_error("Mode request belongs to a previous physical teaching generation");
+    }
     if (calibration_active_) {
       throw std::invalid_argument("Wait for effector calibration to finish before changing modes");
     }

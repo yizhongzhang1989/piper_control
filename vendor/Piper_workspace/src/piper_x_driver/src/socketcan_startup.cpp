@@ -52,6 +52,7 @@ void SocketCanArm::prepare_controlled_startup(const detail::StartupIdentity & id
     std::string firmware;
     {
       std::unique_lock<std::mutex> receive(rx_mu_);
+      if (physical_teach_pending_.load()) throw std::runtime_error("Physical teaching button owns control");
       if (!tx_confirmation_supported_) throw std::runtime_error("Startup requires driver-level transmit echo");
       fw_buf_.clear();
       startup_events_.clear();
@@ -108,6 +109,10 @@ void SocketCanArm::startup_events_locked() {
 void SocketCanArm::startup_send_locked(const detail::StartupAction & action) {
   size_t accepted = 0;
   std::lock_guard<std::mutex> receive(rx_mu_);
+  if (physical_teach_pending_.load()) {
+    startup_.abort("Physical teaching button interrupted startup; no control output");
+    throw std::runtime_error(startup_.failure());
+  }
   const double now = monotonic_time();
   if (now < action.issued_at || now - action.issued_at > .005) {
     startup_.abort("Startup action missed its transmit deadline; no send or retry");

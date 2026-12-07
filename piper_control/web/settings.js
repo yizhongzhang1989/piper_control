@@ -41,7 +41,7 @@ export function setupSettings({request, feedback, state}) {
     $('settings-dirty').textContent = previewFrames ? `待恢复配置 · ${count} 项参数差异 + 坐标` : count ? `${count} 项改动尚未应用` : '与生效值一致';
     $('settings-dirty').classList.toggle('changed', count > 0 || Boolean(previewFrames));
     $('settings-apply').textContent = previewFrames ? '应用并恢复配置' : '应用参数';
-    const next = state(), moving = next?.freedrive?.active || next?.motion?.status === 'running' || next?.mode?.startsWith('servo_') || next?.operation?.active;
+    const next = state(), moving = next?.physical_teach?.pending || next?.freedrive?.active || next?.motion?.status === 'running' || next?.mode?.startsWith('servo_') || next?.operation?.active;
     $('settings-apply').disabled = busy || !snapshot || !next?.connected || moving || (!count && !previewFrames);
     $('settings-read').disabled = busy;
     $('settings-save').disabled = busy || !snapshot;

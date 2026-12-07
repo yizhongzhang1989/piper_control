@@ -217,6 +217,8 @@ python examples/trajectory.py --url http://127.0.0.1:8090
 显式局部保持参考及其停止、清除和重连语义见 [保持参考](docs/hold-reference.md)。
 该实验保留执行器目标，不改变实测反馈，也不授予运动精度验收。
 
+物理按钮接管、退出后的恢复与 ROS 命令代次规则见 [物理按钮优先接管](docs/physical-teach.md)。
+
 ## 验证与仓库结构
 
 ```bash

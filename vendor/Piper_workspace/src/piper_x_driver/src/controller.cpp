@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <thread>
+#include <chrono>
 
 namespace piper_x_driver {
 namespace {
@@ -188,7 +190,90 @@ Feedback Controller::healthy(bool require_enabled, std::optional<Feedback> sampl
   return s;
 }
 
+bool Controller::observe_physical_teach(const Feedback & sample) {
+  const bool active = sample.physical_teach_active ||
+    (sample.status && (sample.status->teach_status == 1 || sample.status->teach_status == 3 ||
+                       sample.status->teach_status == 4 || sample.status->teach_status == 5));
+  const uint64_t generation = sample.physical_teach_generation;
+  if (generation > physical_teach_generation || (active && !physical_teach_active)) {
+    physical_teach_generation = std::max(generation, physical_teach_generation + 1);
+    physical_teach_pending = true;
+    // No target, gain trial, gripper interpolation or mode request survives the button.
+    mit_target.reset(); cartesian_mit_target.reset(); mit_received.reset();
+    joint_stream_target.reset(); joint_stream_received.reset();
+    joint_stream_latched = true; joint_stream_ready = false;
+    gripper_received_.reset(); startup_first_send_ = false;
+    reset_dynamics_state(true);
+    ++mit_revision;
+  }
+  physical_teach_active = active;
+  physical_teach_pending = physical_teach_pending || sample.physical_teach_pending || active;
+  if (physical_teach_pending) {
+    mit_ready = false;
+    mode = active ? "physical_teach" : "physical_teach_released";
+    hold_reason = active ? "Physical teaching button owns control" : "Physical teaching ended; waiting for a new command";
+  }
+  return physical_teach_pending;
+}
+
+void Controller::require_no_physical_teach() {
+  if (observe_physical_teach(arm_.snapshot())) {
+    throw std::invalid_argument("Physical teaching button owns control; resume from the new pose first");
+  }
+}
+
+void Controller::resume_physical_teach(uint64_t generation) {
+  const auto sample = arm_.snapshot();
+  observe_physical_teach(sample);
+  if (startup_control_fault_ || !physical_teach_pending || physical_teach_active ||
+      generation != physical_teach_generation) {
+    throw std::runtime_error("Matching released physical teaching session required; unrelated faults remain latched");
+  }
+  const auto measured = healthy(true, sample);
+  if (!fresh(measured.age, .2) || measured.age[4] > .025 ||
+      !measured.has_velocity_torque || !fresh(measured.motor_age, .05) ||
+      (measured.status->ctrl_mode != 0 && measured.status->ctrl_mode != 2 && !mit_feedback_ready(measured)) ||
+      (measured.status->teach_status != 0 && measured.status->teach_status != 2 && measured.status->teach_status != 6)) {
+    throw std::runtime_error("Fresh released button and measured feedback required for recovery");
+  }
+  for (double v : measured.velocity) if (!std::isfinite(v) || std::abs(v) > .02) {
+    throw std::runtime_error("Wait until manual movement stops before resuming control");
+  }
+  MitTarget command = gravity_command(measured);
+  if (measured.motor_position) command.position = *measured.motor_position;
+  // Use current measured motor coordinates, never the pre-drag actuator target.
+  arm_.recover_physical_teach(generation, [&] {
+    arm_.mode("standby");
+    reset_dynamics_state(true);
+    gravity_scale_applied = gravity_scale;
+    friction_scale_applied = friction_scale;
+    adaptive_stiffness_scale_applied = 0.;
+    gravity_updated = clock_();
+    mit_target = command;  // Suppress any implicit gripper assist during recovery.
+    send_mit(command, measured);
+    const auto requested = std::chrono::steady_clock::now();
+    arm_.mode("mit");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (true) {
+      auto current = arm_.snapshot();
+      if (current.physical_teach_generation != sample.physical_teach_generation || current.physical_teach_active) {
+        throw std::runtime_error("Physical button interrupted control recovery");
+      }
+      healthy(true, current);
+      const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-requested).count();
+      if (mit_feedback_ready(current) && current.age[4] >= 0. && current.age[4] < elapsed) break;
+      if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("MIT recovery acknowledgement timed out");
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+  physical_teach_pending = physical_teach_active = false;
+  mit_target = command; mit_received = clock_(); mit_started = *mit_received;
+  mode = "mit"; mit_ready = true; position_hold_on_timeout = true;
+  hold_reason.clear();
+}
+
 void Controller::power(bool enabled) {
+  require_no_physical_teach();
   if (enabled) {
     arm_.leave_drag();
     const Feedback s = healthy(false);
@@ -303,6 +388,7 @@ void Controller::reconfigure(const ControllerReconfigureArgs & args) {
 }
 
 bool Controller::shutdown_to_drag() {
+  if (observe_physical_teach(arm_.snapshot())) return false;
   if (mode != "drag" && (mode == "mit" || arm_.is_powered())) {
     arm_.enter_drag();
     clear_power_state();
@@ -325,11 +411,10 @@ MitTarget Controller::gravity_command(const Feedback & sample) const {
 }
 
 void Controller::start_mit() {
+  require_no_physical_teach();
   power(true);
   const Feedback sample = healthy();
-  if (sample.status->teach_status == 1) {
-    arm_.mode("hold");
-  }
+
   const MitTarget command = gravity_command(sample);
   if (position_hold_on_timeout) {
     mit_target = command;
@@ -409,6 +494,7 @@ void Controller::initialize_verified_startup_hold() {
 }
 
 void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
+  require_no_physical_teach();
   if (!is_valid_mode(next_mode)) {
     throw std::invalid_argument("Unknown mode " + next_mode);
   }
@@ -486,9 +572,7 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
   if (next_mode != "standby" && next_mode != "drag" && next_mode != "hold") {
     const Feedback sample = healthy();
     if (next_mode == "mit") {
-      if (sample.status->teach_status == 1) {
-        arm_.mode("hold");
-      }
+
       const double now = clock_();
       const bool has_fresh =
         (mit_target.has_value() || cartesian_mit_target.has_value()) &&
@@ -530,6 +614,7 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
 }
 
 Feedback Controller::require_mode(const std::string & m1, const std::string & m2) {
+  require_no_physical_teach();
   if (mode != m1 && (m2.empty() || mode != m2)) {
     throw std::invalid_argument("Select the matching mode before sending commands");
   }
@@ -539,9 +624,7 @@ Feedback Controller::require_mode(const std::string & m1, const std::string & m2
     throw std::invalid_argument(
       "Arm is under non-CAN control (ctrl_mode=" + std::to_string(ctrl) + ")");
   }
-  if (sample.status->teach_status == 1) {
-    arm_.mode("hold");
-  }
+
   return sample;
 }
 
@@ -675,6 +758,7 @@ std::pair<Vec6, Vec6> Controller::resolve_command_gains(const MitTarget & cmd) c
 }
 
 void Controller::mit(const MitTarget & raw_cmd) {
+  require_no_physical_teach();
   check_finite_6(raw_cmd.position, "position");
   check_finite_6(raw_cmd.velocity, "velocity");
   check_finite_6(raw_cmd.kp, "kp");
@@ -711,6 +795,7 @@ void Controller::mit(const MitTarget & raw_cmd) {
 }
 
 void Controller::cartesian_mit(const CartesianMitTarget & raw_cmd) {
+  require_no_physical_teach();
   check_finite_3(raw_cmd.position, "position");
   check_finite_3(raw_cmd.tool_offset, "tool_offset");
   check_finite_6(raw_cmd.kp, "kp");
@@ -1226,6 +1311,7 @@ void Controller::apply_gripper(
 }
 
 void Controller::gripper(double width, double effort) {
+  require_no_physical_teach();
   if (!std::isfinite(width) || !std::isfinite(effort)) {
     throw std::invalid_argument("gripper width and effort must be finite");
   }
@@ -1236,6 +1322,8 @@ void Controller::gripper(double width, double effort) {
 }
 
 Feedback Controller::watchdog(bool compute_wrench) {
+  const auto physical_sample = arm_.snapshot();
+  if (observe_physical_teach(physical_sample)) return physical_sample;
   if (startup_control_fault_) throw std::runtime_error("Controlled startup fault latched; explicit recovery required");
   if (mode == "joint_stream") {
     try {
@@ -1316,10 +1404,7 @@ Feedback Controller::watchdog(bool compute_wrench) {
       }
       if (!ready) {
         if (sample->status->ctrl_mode == 0 || sample->status->ctrl_mode == 2) {
-          if (sample->status->teach_status == 1) {
-            arm_.mode("hold");
-            return *sample;
-          }
+
           send_mit(command, *sample, compute_wrench);
           arm_.mode("mit");
           hold_reason.clear();
@@ -1334,6 +1419,7 @@ Feedback Controller::watchdog(bool compute_wrench) {
       send_mit(command, *sample, compute_wrench);
       hold_reason.clear();
     } catch (const std::exception & error) {
+      if (observe_physical_teach(arm_.snapshot())) return arm_.snapshot();
       mit_ready = false;
       hold_reason = error.what();
       if (strict_startup_ownership_) {

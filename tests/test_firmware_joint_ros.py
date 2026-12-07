@@ -64,6 +64,7 @@ def ros_driver(tmp_path):
     retained_kp, retained_kd = [23., 24., 25., 4., 3., 2.], [3., 4., 5., .6, .4, .2]
     fake.native.update(mit_target_kp=retained_kp, mit_target_kd=retained_kd)
     gain_messages = []
+    generations = []
     (config_dir/'test.yaml').write_text(yaml.safe_dump(dict(
         namespace=namespace, can_port=identity, kp=fake.kp, kd=fake.kd, end_effector='none')))
     context = Context()
@@ -95,6 +96,7 @@ def ros_driver(tmp_path):
 
     def mit(message):
         with lock:
+            generations.append(('mit', message.physical_teach_generation))
             gain_messages.append((list(message.kp), list(message.kd)))
             fake.command(list(message.position), list(message.velocity), list(message.torque))
             fake.native.update(mit_target_kp=list(message.kp),mit_target_kd=list(message.kd),
@@ -110,12 +112,21 @@ def ros_driver(tmp_path):
 
     def joint(message):
         with lock:
+            generations.append(('joints', message.physical_teach_generation))
             fake.firmware_send_joints(list(message.position), int(message.speed_percent))
 
     def mode(request, response):
         with lock:
+            generations.append(('mode', request.physical_teach_generation))
             fake.modes.append(request.mode)
-            fake._apply(request.mode)
+            if request.mode == 'resume_physical_teach':
+                # Transport fixture only: native handshake is covered by vCAN/C++.
+                assert request.physical_teach_generation == fake.native['physical_teach']['generation']
+                fake.native['physical_teach']['pending'] = False
+                fake.native.update(mode='mit', mit_ready=True, mit_target=fake.motor())
+                fake.fw.update(ctrl_mode=1, mode_feedback=6, teach_status=2)
+            else:
+                fake._apply(request.mode)
         response.success, response.message = True, 'fake driver only'
         return response
 
@@ -136,7 +147,8 @@ def ros_driver(tmp_path):
         assert fake.sent == [] and fake.modes == []  # Connecting has no command side effects.
         yield SimpleNamespace(raw=raw, transport=FirmwareJointTransport(raw), fake=fake,
                               node=node, topic=topic, lock=lock, timer=timer,
-                              retained_gains=(retained_kp, retained_kd), gain_messages=gain_messages)
+                              retained_gains=(retained_kp, retained_kd), gain_messages=gain_messages,
+                              generations=generations)
     finally:
         if raw is not None:
             raw.close()
