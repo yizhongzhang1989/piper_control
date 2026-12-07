@@ -4,6 +4,7 @@ Native DriverNode/MockArm behavior is tested separately in test_cpp_driver.
 This test exercises the actual Python HardwareBackend subscriptions, publishers
 and asynchronous service future, not firmware behavior or mechanical motion.
 """
+import gc
 import json
 import os
 import threading
@@ -38,6 +39,12 @@ def ros_driver(tmp_path):
     # No subprocess/driver launch, CAN access, enable or gripper service exists.
     assert os.environ.get('ROS_DOMAIN_ID') == '187', 'Use isolated DDS domain 187'
     assert os.environ.get('ROS_LOCALHOST_ONLY') == '1'
+    # Collect unrelated earlier test cycles before any live DDS/hold thread.
+    # A full-suite generation-2 pause otherwise stalls this in-process fake
+    # driver and controller together, correctly tripping their 50 ms guard.
+    # Automatic GC and all production freshness/acknowledgement limits remain
+    # enabled throughout the scenario; a later pause must still fail closed.
+    gc.collect()
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor

@@ -165,5 +165,11 @@ PIPER_TEST_ROS=1 ROS_DOMAIN_ID=187 ROS_LOCALHOST_ONLY=1 PYTEST_DISABLE_PLUGIN_AU
   .venv/bin/python -m pytest tests/test_firmware_joint_ros.py -q
 ```
 
+该 Python DDS 夹具在建立连接、启动假驱动和控制线程之前，主动回收前序测试的
+循环对象。完整测试进程曾出现约 219 ms 的第二代垃圾回收暂停，随后原 50 ms
+反馈时效保护正确拒绝继续；把单项成功扩展为混合负载下的实时性保证是不成立的。
+测试运行期间仍启用自动垃圾回收，确认期限和反馈时效不放宽，也不自动重试失败
+的控制事务。这项测试环境清理不修改现场控制器或提供硬实时保证。
+
 Python 控制器与公共客户端 wheel 均已构建，在仓库外的新 venv 安装及导入新模块通过；
 导入检查未创建机器人或连接，也未覆盖现场安装。
