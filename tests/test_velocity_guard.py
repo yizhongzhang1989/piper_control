@@ -159,6 +159,7 @@ def controller(receiver, tmp_path):
     ff.stiction_velocity_epsilon = (0.,)*6
     ff.friction_velocity_margin = (0.,)*6
     ff.friction_position_margin = (0.,)*6
+    ff.friction_rise_rate = (0.,)*6
     for key, value in dict(scale=.88, friction_factors=(1.,)*6, limits=(1.,)*6,
                            prediction=0., decay=.1, remainder=False, phase=None, dynamics=None).items():
         setattr(ff, key, value)
