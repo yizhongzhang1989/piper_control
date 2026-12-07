@@ -425,9 +425,30 @@ class RobotController:
     def paired_holding_stiffness(self, target_kp, native_identity, effort_limits, reference_frames=None,
                                  duration_s=4., resume_id=None, restore=False):
         """Explicit small stiffness/reference pairs; no goal or measurement rebasing."""
+        prepared=None
+        if resume_id is None and restore is False:
+            with self._lock:
+                self.control_lease.require()
+                if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                    raise RuntimeError('Paired stiffness requires an exclusive lease with 1.5 seconds remaining')
+                self._require_idle('preparing paired holding stiffness',allow_damping=True)
+                self._ready()
+                if self._holding_damping is None:
+                    raise RuntimeError('This backend has no paired holding stiffness')
+                self._require_velocity_guard_disabled()
+                request=self._holding_damping.stiffness_planning_request(
+                    target_kp,native_identity,effort_limits,reference_frames,duration_s)
+                epoch=self._epoch
+            # State publication, normal fixed-hold ticks and stop remain live.
+            # The worker is pure; cancellation invalidates its eventual result.
+            prepared=self._holding_damping.compute_stiffness_plan(request)
         with self._lock:
+            if prepared is not None and (epoch!=self._epoch or self._closed.is_set()):
+                raise RuntimeError('Control changed during stiffness planning; discard the old plan')
             self.control_lease.require()
             if self.control_lease.snapshot()['remaining_s'] < 1.5:
+                if prepared is not None:
+                    raise RuntimeError('Renew the lease after paired planning before committing the intent')
                 raise RuntimeError('Paired stiffness requires an exclusive lease with 1.5 seconds remaining')
             self._require_idle('starting paired holding stiffness',allow_damping=True)
             if resume_id is None:self._ready()
@@ -436,7 +457,7 @@ class RobotController:
             if resume_id is None:self._require_velocity_guard_disabled()
             self._tracking(False)
             result=self._holding_damping.start_paired(target_kp,native_identity,effort_limits,reference_frames,
-                                                       duration_s,resume_id,restore)
+                                                       duration_s,resume_id,restore,prepared=prepared)
             self._mode,self._error='gain_hold',None
             return result
 

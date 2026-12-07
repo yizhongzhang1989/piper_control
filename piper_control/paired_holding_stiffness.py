@@ -169,10 +169,48 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                 result=result and value['state']['extra']['driver']['can_tx_frames']>self.pending_tx
         return result
 
+    def stiffness_planning_request(self,target_kp,native_identity,effort_limits,reference_frames,duration_s):
+        """Capture immutable pure-planner inputs while the controller owns its lock.
+
+        Temporary observation context is restored before returning. No intent,
+        gain, guard or native target is changed by preparation.
+        """
+        self.require_clear()
+        if self.active or not self.b.velocity_guard_available:
+            raise RuntimeError('Paired preparation requires an inactive monitored backend')
+        if not isinstance(reference_frames,(list,tuple)) or len(reference_frames)!=6:
+            raise ValueError('A new paired transaction requires six observed native reference frames')
+        saved=(self.record,self.gain_observation,self.witness,getattr(self,'_starting_paired',False))
+        try:
+            self.record=None;self._starting_paired=True
+            self.gain_observation=dict(kind='declared_native_output',native_identity=copy.deepcopy(native_identity),
+                target_kp=list(_six(target_kp)),target_kd=list(self.b.raw.kd),duration_s=duration_s,
+                candidates=[dict(kp=list(self.b.raw.kp),kd=list(self.b.raw.kd))])
+            self.witness=None
+            value=self._observe()
+            if not self._acknowledged(value):raise RuntimeError('Current native pair is not confirmed')
+            if max(map(abs,value['motor_velocity']+value['state']['velocities']))>.005:
+                raise RuntimeError('Paired hold requires a stationary baseline')
+            limits=list(_six(effort_limits))
+            if any(not 0 < v <= min(20,m) for v,m in zip(limits,self.c.model.effort)):
+                raise ValueError('Explicit effort limits must fit model limits and 20 Nm')
+            inputs=dict(kp=list(self.b.raw.kp),kd=list(self.b.raw.kd),actuator=value['actuator'],
+                gravity=value['state']['extra']['driver']['gravity_torque'],motor_positions=value['motor_positions'],
+                reference_frames=reference_frames,duration_s=duration_s,target_kp=list(target_kp),candidate_limit=201)
+            return copy.deepcopy(dict(inputs=inputs,checkpoint=self.b.paired_hold_checkpoint(),
+                native_identity=native_identity,transaction_id=uuid.uuid4().hex,integral_limit=self.b.integral.limit))
+        finally:
+            self.record,self.gain_observation,self.witness,self._starting_paired=saved
+
+    @staticmethod
+    def compute_stiffness_plan(request):
+        """Bounded pure work; caller must not hold controller/feedback ownership."""
+        return prepare_checkpoint_set(**request)
+
     def start_paired(self,target_kp,native_identity,effort_limits,reference_frames=None,
-                     duration_s=4.,resume_id=None,restore=False):
+                     duration_s=4.,resume_id=None,restore=False,*,prepared=None):
         return self._start_pair(target_kp,native_identity,effort_limits,reference_frames,
-                                duration_s,resume_id,restore)
+                                duration_s,resume_id,restore,prepared=prepared)
 
     def start_paired_damping(self,target_kd,native_identity,effort_limits,reference_frames=None,
                              duration_s=4.,resume_id=None,restore=False):
@@ -190,8 +228,10 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                                 effort=dict(joint=joint,target_equivalent_nm=target_equivalent_nm))
 
     def _start_pair(self,target_kp,native_identity,effort_limits,reference_frames,
-                    duration_s,resume_id,restore,*,effort=None,target_kd=None):
+                    duration_s,resume_id,restore,*,effort=None,target_kd=None,prepared=None):
         if type(restore) is not bool:raise ValueError('restore must be boolean')
+        if prepared is not None and (resume_id is not None or restore or effort is not None or target_kd is not None):
+            raise ValueError('Prepared input is only valid for a new stiffness transaction')
         if self.active:raise RuntimeError('Paired hold is already active')
         if not self.b.velocity_guard_available:raise RuntimeError('Paired hold requires received-frame monitoring')
         saved=self.record
@@ -224,9 +264,22 @@ class PairedHoldingStiffness(RecoverableHoldingDamping):
                 else:
                     inputs.update(effort)
                     prepare=prepare_effort_checkpoint_set_isolated
-                transaction_id=uuid.uuid4().hex
-                paired=prepare(inputs,self.b.paired_hold_checkpoint(),native_identity,
-                               transaction_id,integral_limit=self.b.integral.limit)
+                checkpoint=self.b.paired_hold_checkpoint()
+                if prepared is None:
+                    transaction_id=uuid.uuid4().hex
+                    paired=prepare(inputs,checkpoint,native_identity,
+                                   transaction_id,integral_limit=self.b.integral.limit)
+                else:
+                    normalized=copy.deepcopy(inputs)
+                    normalized['reference_frames']=[dict(can_id=f['can_id'],data=list(f['data']))
+                                                     for f in normalized['reference_frames']]
+                    if (prepared.get('version')!=1 or prepared.get('inputs')!=normalized
+                            or prepared.get('checkpoint_before')!=checkpoint
+                            or prepared.get('native_identity')!=native_identity
+                            or prepared.get('integral_limit')!=self.b.integral.limit):
+                        raise RuntimeError('Prepared stiffness inputs changed; discard the old plan')
+                    paired=prepared
+                    transaction_id=paired['transaction_id']
                 self.gain_observation['candidates']=[dict(kp=r['kp'],kd=r['kd']) for r in paired['candidates']]
                 record=dict(schema_version=12 if target_kd is not None else 7 if effort is None else 8,id=transaction_id,identity=self.identity(),
                     original_kd=list(self.b.raw.kd),kp=list(self.b.raw.kp),anchor=self._anchor(value),
