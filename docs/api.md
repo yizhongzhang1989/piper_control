@@ -117,6 +117,11 @@ Python：`robot.freedrive(True)` / `robot.freedrive(False)`；ROS 2：`/robot/fr
 位移 0.01 rad 和反馈力矩变化 0.3 Nm。另检查原生量化后的协议等效输出：单步不超过
 0.01 Nm，相对原阻尼不超过 0.1 Nm。这项计算不等于测得接触力或稳定性证明。
 
+普通阻尼渐变的确认期限使用实际单调时钟，从发起该次发布时计时；控制器锁等待
+和发布前纯计算不计入尚未发出的指令。检查待确认指令时也重新读取时钟，旧调度
+时间不能延后超时。发布本身的耗时仍计入原 150 ms 窗口，超时继续保留恢复锁与
+最后请求值，不自动重试或恢复原增益。
+
 `state.holding_damping` 区分 `requested_kd`、`confirmed_kd` 和
 `acknowledgement_pending`；`active` 表示渐变或采用复核正在进行。到达目标后仍为
 `requires_restore=true`，普通运动、夹爪、拖动、坐标、标定及参数变更继续被拒绝。

@@ -584,6 +584,10 @@ class HoldingDamping:
     def tick(self, now):
         if not self.locked:
             return
+        # The scheduler samples before acquiring the controller lock. A wait
+        # there must neither consume a future command's acknowledgement window
+        # nor postpone an already pending deadline.
+        now = self.clock()
         if self.accepting:
             return self._acceptance_tick(now)
         if not self.active:
@@ -608,6 +612,7 @@ class HoldingDamping:
                     if not guard['ready']:return
                 value = self._observe()
                 self._check_anchor(value)
+                now = self.clock()
                 if now-self.started > 3*self.duration+2:
                     raise RuntimeError('Damping transition deadline exceeded')
                 if not self._acknowledged(value):
@@ -641,10 +646,12 @@ class HoldingDamping:
                     proposed = (list(self.target) if fraction >= 1 else
                                 [a+(b-a)*fraction for a,b in zip(self.start_kd,self.target)])
                 self._output_guard(value,proposed,proposed_kp)
-                self.pending_since = now  # A failed publication has an uncertain outcome.
+                # Pure output checks may take time. Count the unchanged 150 ms
+                # from initiating publication, including a failed/slow publish.
+                self.pending_since = self.clock()
                 if proposed_kp is None:self.b.command_holding_damping(proposed)
                 else:self.b.command_holding_damping(proposed,kp_values=proposed_kp)
-                self.fraction,self.last_advance = fraction,now
+                self.fraction,self.last_advance = fraction,self.pending_since
                 if self.gain_observation is not None:self.sequence_index=next_index
                 return True
             except Exception as exc:

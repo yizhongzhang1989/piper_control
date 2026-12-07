@@ -128,6 +128,65 @@ def test_stop_pending_ack_keeps_last_published_damping_and_requires_explicit_res
     e.tick(900);assert e.raw.kd==KD and not e.c.state()['holding_damping']['requires_restore']
 
 
+def test_ack_deadline_starts_at_publication_after_controller_lock_wait(rig):
+    e=rig;start(e);e.tick(4);e.raw.auto_ack=False
+    scheduled=e.now[0]+.005
+    e.now[0]=scheduled+.2
+    e.c._tick(scheduled,.005)
+    published=e.now[0];held=list(e.raw.kd)
+    assert held!=KD and e.c._holding_damping.pending_since==published
+    e.tick()
+    assert e.c.state()['holding_damping']['active']
+    e.now[0]=published+.151
+    e.c._tick(e.now[0],.005)
+    state=e.c.state()['holding_damping']
+    assert state['error']=='Native damping acknowledgement missing'
+    assert state['requires_restore'] and not state['active'] and e.raw.kd==held
+
+
+def test_ack_deadline_excludes_computation_before_publication(rig,monkeypatch):
+    e=rig;start(e);e.tick(4);e.raw.auto_ack=False
+    damping=e.c._holding_damping;guard=damping._output_guard
+    def delayed_guard(*args):
+        guard(*args)
+        e.now[0]+=.2
+    monkeypatch.setattr(damping,'_output_guard',delayed_guard)
+    e.tick()
+    published=e.now[0];held=list(e.raw.kd)
+    assert damping.pending_since==published
+    e.tick()
+    assert e.c.state()['holding_damping']['active']
+    e.now[0]=published+.151
+    e.c._tick(e.now[0],.005)
+    assert e.c.state()['holding_damping']['error']=='Native damping acknowledgement missing'
+    assert e.raw.kd==held
+
+
+def test_stale_scheduler_time_cannot_extend_pending_ack_deadline(rig):
+    e=rig;start(e);e.tick(4);e.raw.auto_ack=False;e.tick()
+    published=e.now[0];held=list(e.raw.kd)
+    scheduled=published+.02
+    e.now[0]=published+.151
+    e.c._tick(scheduled,.005)
+    state=e.c.state()['holding_damping']
+    assert state['error']=='Native damping acknowledgement missing'
+    assert state['requires_restore'] and not state['active'] and e.raw.kd==held
+
+
+def test_observation_processing_cannot_extend_pending_ack_deadline(rig,monkeypatch):
+    e=rig;start(e);e.tick(4);e.raw.auto_ack=False;e.tick()
+    held=list(e.raw.kd);damping=e.c._holding_damping;observe=damping._observe
+    def delayed_observe():
+        value=observe()
+        e.now[0]+=.2
+        return value
+    monkeypatch.setattr(damping,'_observe',delayed_observe)
+    e.tick()
+    state=e.c.state()['holding_damping']
+    assert state['error']=='Native damping acknowledgement missing'
+    assert state['requires_restore'] and not state['active'] and e.raw.kd==held
+
+
 @pytest.mark.parametrize('action',['move','servo','frames','settings','freedrive','enable','gripper','calibration','profile'])
 def test_held_trial_blocks_other_mutations_even_for_the_owner(rig,action):
     e=rig;token=start(e);e.tick(10)
