@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "piper-control"
+version = "0.1.0"
+description = "Common robot control API, Piper X hardware adapter and physics simulator"
+requires-python = ">=3.10"
+dependencies = ["robot-application-toolkit>=0.1.0", "numpy>=1.24,<2", "scipy>=1.10", "fastapi>=0.110", "uvicorn[standard]>=0.27", "httpx>=0.27", "pybullet==3.2.7", "PyYAML>=6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "playwright>=1.40"]
+diagnostics = ["opencv-python-headless>=4.8,<4.12", "matplotlib>=3.6"]
+
+[project.scripts]
+piper-control = "piper_control.__main__:main"
+piper-dashboard = "piper_control.dashboard:main"
+
+[tool.setuptools.packages.find]
+include = ["piper_control*"]
+
+[tool.setuptools.package-data]
+piper_control = ["web/**/*", "web/*", "assets/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools.data-files]
+"share/piper_control/config" = ["config/piper.yaml", "config/README.md"]
+"share/piper_control/config/profiles" = ["config/profiles/*.yaml"]
+"share/piper_control/config/calibration" = ["config/calibration/*.yaml"]
+"share/piper_control/config/examples/arms" = ["config/examples/arms/*.yaml"]

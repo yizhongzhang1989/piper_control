@@ -1,0 +1,30 @@
+# Explicit lifecycle transaction. status is read-only. Other actions require
+# the current instance, immutable configuration revision, operation and owner.
+# accepted describes the request, never physical completion. Poll phase.
+string action
+string instance_id
+string configuration_id
+string operation_id
+string owner_token
+---
+bool accepted
+string message
+string instance_id
+string configuration_id
+string operation_id
+string phase
+string failure
+string firmware
+bool cancel_requested
+bool hold_confirmed
+bool transferred
+bool interfaces_ready
+uint64 can_tx_frames
+# A frozen proposal may exist BEFORE any actuator command is sent.
+bool output_present
+float64[6] nominal_position
+float64[6] actuator_position
+float64[6] kp
+float64[6] kd
+float64[6] torque
+float64[6] gravity_offset

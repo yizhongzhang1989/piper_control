@@ -1,0 +1,10 @@
+# standby, joint, point, linear, mit, drag, hold
+# drag/hold use the firmware's start/end drag-recording requests.
+# Experimental joint_stream / joint_stream_hold are explicit bounded position
+# streaming entry/hold. Driver target telemetry is issued, not firmware readback.
+string mode
+# Required for resume_physical_teach; taken from current control_state.
+uint64 physical_teach_generation
+---
+bool success
+string message
