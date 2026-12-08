@@ -1267,37 +1267,43 @@ class RobotController:
     def close(self):
         if self._closed.is_set():
             return
-        if self.backend.read().get('physical_teach', {}).get('pending'):
+        owned = getattr(self.backend, "owns_driver", False)
+        close_resources = owned
+        try:
+            if self.backend.read().get('physical_teach', {}).get('pending'):
+                with self._lock:
+                    self._physical_teach()
+                close_resources = True
+                return
             with self._lock:
-                self._physical_teach()
+                if self._holding_probe is not None:self._holding_probe.stop('API closing')
+                if self._holding_probe is not None:self._holding_probe.prepare_close()
+                if self._holding_damping is not None:self._holding_damping.stop('API closing')
+                if self._freedrive or self._direct_target_active:
+                    self.stop()
+                operation=self._operation
+                if operation is not None and operation.kind!='gripper_zero':operation.cancel()
+            if operation is not None and operation.kind=='gripper_zero' and operation._thread:
+                operation._thread.join(timeout=8.)
+            if hasattr(self.backend, "hold"):
+                with self._lock:
+                    self._cancel()
+                    self._mode = "idle"
+                # External drivers outlive this client and need an acknowledged
+                # hold. Owned drivers finish their own native shutdown hold.
+                if not owned:
+                    try:
+                        self.backend.hold()
+                    except Exception:
+                        self.start()
+                        raise
+            close_resources = True
+        finally:
+            # A failed direct-target capture must still reap an owned driver.
+            # Propagate the original error; never report an unconfirmed hold as
+            # success or leave the driver orphaned because preparation failed.
+            if close_resources:
                 self._closed.set()
-            if self._thread:
-                self._thread.join(timeout=3.)
-            self.backend.close()
-            return
-        with self._lock:
-            if self._holding_probe is not None:self._holding_probe.stop('API closing')
-            if self._holding_probe is not None:self._holding_probe.prepare_close()
-            if self._holding_damping is not None:self._holding_damping.stop('API closing')
-            if self._freedrive or self._direct_target_active:
-                self.stop()
-            operation=self._operation
-            if operation is not None and operation.kind!='gripper_zero':operation.cancel()
-        if operation is not None and operation.kind=='gripper_zero' and operation._thread:
-            operation._thread.join(timeout=8.)
-        if hasattr(self.backend, "hold"):
-            # Keep publishing until the persistent owner acknowledges takeover.
-            # On failure keep this non-daemon control thread alive; never silently
-            # remove the only hold publisher during application shutdown.
-            with self._lock:
-                self._cancel()
-                self._mode = "idle"
-            try:
-                self.backend.hold()
-            except Exception:
-                self.start()
-                raise
-        self._closed.set()
-        if self._thread:
-            self._thread.join(timeout=3)
-        self.backend.close()
+                if self._thread:
+                    self._thread.join(timeout=3)
+                self.backend.close()

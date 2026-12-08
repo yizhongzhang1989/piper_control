@@ -30,7 +30,9 @@ POSITIONAL = {
 
 class RosDashboard:
     def __init__(self, namespace):
-        self.client = RosRobotClient(namespace=namespace, timeout=5.0)
+        self.client = RosRobotClient(
+            namespace=namespace, node_name="dashboard", node_namespace=namespace, timeout=5.0
+        )
         self.session = ContextVar("piper_dashboard_request", default=None)
         self.downloads = TemporaryDirectory(prefix="piper-dashboard-")
 

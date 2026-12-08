@@ -31,6 +31,32 @@ class StationaryFeedback:
         pass
 
 
+def test_owned_driver_shutdown_stops_commands_even_after_feedback_loss():
+    backend = StationaryFeedback()
+    backend.owns_driver = True
+    events = []
+
+    def hold():
+        raise AssertionError("Owned driver shutdown must not wait for a persistent hold")
+
+    backend.hold = hold
+    controller = RobotController(backend, RobotModel())
+    task = controller.movej([.1, .5, -.5, 0, .2, 0], duration=4)
+    controller.start()
+    original_read = backend.read
+    backend.read = lambda: dict(original_read(), connected=False, feedback_age=1.)
+
+    def close_backend():
+        assert not controller._thread.is_alive()
+        events.append("native_shutdown")
+
+    backend.close = close_backend
+    controller.close()
+    controller.close()
+    assert events == ["native_shutdown"]
+    assert controller.motion(task["id"])["status"] in {"cancelled", "aborted"}
+
+
 def test_commanded_tcp_state_keeps_following_error_separate_and_survives_stop():
     backend = StationaryFeedback()
     model = RobotModel()
@@ -47,6 +73,24 @@ def test_commanded_tcp_state_keeps_following_error_separate_and_survives_stop():
     controller.stop()
     assert controller.state()['target_tcp_pose'] == state['target_tcp_pose']
     assert controller.state()['tcp_pose'] == measured
+
+
+def test_owned_driver_is_reaped_when_direct_target_shutdown_capture_fails():
+    backend = StationaryFeedback()
+    backend.owns_driver = True
+    closed = []
+    backend.close = lambda: closed.append(True)
+    controller = RobotController(backend, RobotModel())
+    controller.movej([.1, .5, -.5, 0, .2, 0])
+    controller.start()
+    read = backend.read
+    backend.read = lambda: dict(read(), connected=False, feedback_age=1.)
+    with pytest.raises(RuntimeError, match='hold is unconfirmed'):
+        controller.close()
+    assert closed == [True]
+    assert not controller._thread.is_alive()
+    controller.close()
+    assert closed == [True]
 
 
 def test_per_joint_goal_tolerances_wait_for_strict_axes_and_report_the_failed_joint():

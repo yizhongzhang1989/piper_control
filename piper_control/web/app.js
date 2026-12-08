@@ -1,5 +1,4 @@
 import {setupWorkbench} from './workbench.js';
-import {RobotViewer} from './viewer.js';
 import {setupNavigation} from './navigation.js';
 
 const $ = id => document.getElementById(id);
@@ -15,6 +14,8 @@ let lastReceived = 0;
 let sampleTimes = [];
 let reconnectTimer = null;
 let latestFault = '';
+let firstStateReceived;
+const firstState = new Promise(resolve => { firstStateReceived = resolve; });
 
 function showNotice(message = '') {
   $('notice').textContent = message;
@@ -150,14 +151,14 @@ function setConnected(value, text) {
   $('disable').disabled = !value || !state?.enabled || physical.pending;
   const free = Boolean(state?.freedrive?.active);
   const moving = physical.active || free || state?.motion?.status === 'running' || state?.mode?.startsWith('servo_') || state?.operation?.active;
-  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !state?.enabled || moving; });
+  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !info || !state?.enabled || moving; });
   $('freedrive-toggle').disabled = !value || !state?.enabled || !state?.freedrive?.available || (!free && moving);
   $('freedrive-toggle').textContent = free ? '退出拖动并保持' : '零力拖动';
   $('freedrive-toggle').setAttribute('aria-pressed', String(free));
   $('freedrive-notice').hidden = !free;
-  const ready = value && state?.enabled && !moving;
+  const ready = value && info && state?.enabled && !moving;
   $('control-readiness').dataset.ready = String(Boolean(ready));
-  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : physical.active ? '物理按钮接管中 · 请用机械臂按钮结束拖动' : physical.pending ? '物理拖动已结束 · 可恢复控制或重新进入零力拖动' : free ? '零力拖动中 · 退出后可执行运动' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
+  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : physical.active ? '物理按钮接管中 · 请用机械臂按钮结束拖动' : physical.pending ? '物理拖动已结束 · 可恢复控制或重新进入零力拖动' : free ? '零力拖动中 · 退出后可执行运动' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !info ? '已连接，正在读取机器人信息…' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
   ['copy-joints', 'copy-tcp', 'copy-arc'].forEach(id => { $(id).disabled = !value; });
 }
 
@@ -241,8 +242,9 @@ function updateState(next) {
   if (!initialized && next.positions?.length) {
     copyJoints(); copyTCP(); copyArc(); initialized = true;
   }
-  updateWorkbench(next);
+  updateWorkbench(next, info);
   viewer?.update(next);
+  if (next.connected !== false) firstStateReceived();
   const time = typeof next.timestamp === 'number' ? new Date(next.timestamp * 1000) : new Date(next.timestamp || Date.now());
   $('telemetry-stamp').textContent = `更新于 ${time.toLocaleTimeString('zh-CN', {hour12: false})}`;
 }
@@ -259,7 +261,7 @@ function connect() {
     setConnected(false);
     $('viewer-state').textContent = 'DISCONNECTED';
     $('robot-mode').textContent = '连接中断';
-    reconnectTimer = setTimeout(connect, 1500);
+    reconnectTimer = setTimeout(connect, lastReceived ? 1500 : 250);
   };
   socket.onerror = () => socket.close();
 }
@@ -296,14 +298,14 @@ setupNavigation();
 
 $('joint-form').onsubmit = event => {
   event.preventDefault();
-  if (!connected || !state?.enabled) return;
+  if (!connected || !info || !state?.enabled) return;
   const positions = (info?.joint_names || state.joint_names).map((_, i) => Number($(`joint-${i}`).value) * RAD);
   command('/api/movej', {positions, duration: Number($('joint-duration').value)}, '关节目标已提交');
 };
 
 $('tcp-form').onsubmit = event => {
   event.preventDefault();
-  if (!connected || !state?.enabled) return;
+  if (!connected || !info || !state?.enabled) return;
   const pose = {position: readVector('tcp-p'), orientation: quaternionFromRPY(readVector('tcp-r').map(v => v * RAD))};
   command('/api/movel', {pose, ...frameOption(), speed: Number($('tcp-speed').value),
     angular_speed: Number($('tcp-angular-speed').value) * RAD}, '直线轨迹已提交');
@@ -311,7 +313,7 @@ $('tcp-form').onsubmit = event => {
 
 $('arc-form').onsubmit = event => {
   event.preventDefault();
-  if (!connected || !state?.enabled || !state?.tcp_pose) return;
+  if (!connected || !info || !state?.enabled || !state?.tcp_pose) return;
   const orientation = [...activePose().orientation];
   const viaOrientation = $('arc-rotate').checked ? quaternionFromRPY(readVector('arc-via-r').map(v => v * RAD)) : orientation;
   const targetOrientation = $('arc-rotate').checked ? quaternionFromRPY(readVector('arc-target-r').map(v => v * RAD)) : orientation;
@@ -351,6 +353,7 @@ setInterval(() => {
 async function init() {
   try {
     info = await request('/api/info');
+    if ($('notice').textContent.startsWith('无法读取机器人信息：')) showNotice();
     $('robot-name').textContent = info.name || 'Robot';
     $('robot-description').textContent = `${info.joint_names.length} 自由度 · ${info.control_rate_hz || '—'} Hz 控制`;
     $('backend').textContent = info.backend === 'hardware' ? '真机 HARDWARE' : ['sim', 'simulation'].includes(info.backend) ? '仿真 SIMULATION' : info.backend || 'ROBOT';
@@ -361,10 +364,18 @@ async function init() {
     if (state) { copyJoints(); copyTCP(); copyArc(); }
   } catch (error) {
     showNotice(`无法读取机器人信息：${error.message}`);
+    setTimeout(init, 1000);
+    return;
   }
+  // The control UI and fresh feedback must be painted before WebGL startup.
+  // Loading (or failing to load) Three.js must never gate the ROS connection.
+  await firstState;
+  await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
   try {
+    const {RobotViewer} = await import('./viewer.js');
     viewer = new RobotViewer($('robot-canvas'), $('viewport'), showNotice);
     viewer.angleOffsets = info?.angle_offsets || [];
+    if (state) viewer.update(state);
     await viewer.load(info?.model_url || '/robot/model.urdf');
     $('viewer-loading').hidden = true;
   } catch (error) {

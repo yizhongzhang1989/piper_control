@@ -423,12 +423,14 @@ void DriverNode::shutdown_driver() noexcept {
   }
   if (startup_preparation_thread_.joinable()) startup_preparation_thread_.join();
   try {
-    if (!read_only_ && !controlled_startup_ && !prepared_uncommitted() && control_ && control_->shutdown_to_drag() && rclcpp::ok()) {
+    if (!read_only_ && !controlled_startup_ && !prepared_uncommitted() && control_ && control_->shutdown_hold() && rclcpp::ok()) {
       publish_control_state();
     }
   } catch (const std::exception & error) {
+    shutdown_ok_ = false;
+    RCLCPP_ERROR(get_logger(), "Shutdown hold unconfirmed: %s", error.what());
     try {
-      set_error(std::string("Driver shutdown: ") + error.what() + "; actual motor power unconfirmed");
+      set_error(std::string("Driver shutdown: ") + error.what() + "; no drag or disable requested");
     } catch (...) {
     }
   }

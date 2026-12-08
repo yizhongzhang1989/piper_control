@@ -78,6 +78,7 @@ public:
   virtual void enter_joint_hold(const Vec6 & position, uint8_t speed_percent) = 0;
   virtual void cartesian(const Vec6 & pose, uint8_t speed_percent, const std::string & move_mode) = 0;
   virtual void mit(const MitTarget & command) = 0;
+  virtual void finish_mit_hold(const MitTarget & command) { mit(command); }
   virtual void retain_mit() = 0;
   virtual void grip(double width, double effort, bool interpolate = true) = 0;
   virtual void close() = 0;
@@ -144,6 +145,7 @@ public:
   void enter_joint_hold(const Vec6 & position, uint8_t speed_percent) override;
   void cartesian(const Vec6 & pose, uint8_t speed_percent, const std::string & move_mode) override;
   void mit(const MitTarget & command) override;
+  void finish_mit_hold(const MitTarget & command) override;
   void retain_mit() override;
   void grip(double width, double effort, bool interpolate = true) override;
   void close() override;

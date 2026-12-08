@@ -48,6 +48,7 @@ public:
   void fast_control_step();
   void publish_step();
   void shutdown_driver() noexcept;
+  bool shutdown_succeeded() const noexcept { return shutdown_ok_; }
   void trigger_teaching_retry();
 
   double rate_hz() const noexcept { return rate_hz_; }
@@ -224,6 +225,7 @@ private:
   bool wrench_estimate_ready_{false};
   bool wrench_estimation_param_{false};
   bool shutdown_done_{false};
+  bool shutdown_ok_{true};
 
   struct StateKey {
     std::string mode;

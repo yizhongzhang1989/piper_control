@@ -80,12 +80,18 @@ def runtime(tmp_path):
     driver_pid_file = tmp_path / "state/piper_control/driver_unified_test.pid"
     driver_log = driver_pid_file.with_suffix(".log")
 
-    def launch(*arguments):
+    def launch(*arguments, native=False):
         log = tmp_path / f"launch_{len(processes)}.log"
+        command = ["ros2", "launch", "piper_control", "control.launch.py",
+                   "backend:=hardware", f"config:={config_path}", *arguments]
+        if native:
+            from ament_index_python.packages import get_package_prefix
+            command = [str(Path(get_package_prefix("piper_x_driver")) / "lib/piper_x_driver/driver"),
+                       "--ros-args", "-r", "__ns:=/piper", "-p", "arm_id:=unified_test",
+                       "-p", f"config_file:={config_path}", "-p", "position_hold_on_timeout:=true"]
         with log.open("w") as stream:
             process = subprocess.Popen(
-                ["ros2", "launch", "piper_control", "control.launch.py",
-                 "backend:=hardware", f"config:={config_path}", *arguments],
+                command,
                 env=env, cwd=tmp_path, stdin=subprocess.DEVNULL,
                 stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
         processes.append(process)
@@ -175,7 +181,7 @@ def firmware(runtime, request):
 
 
 @pytest.mark.parametrize("dashboard", [False, True])
-def test_one_launch_starts_driver_and_reuses_persistent_hold(runtime, firmware, dashboard):
+def test_one_launch_closes_owned_driver_and_restarts_cleanly(runtime, firmware, dashboard):
     launch, pid_file, evidence, _ = runtime
     from robot_application_toolkit.ros_state import RosRobotClient
     ui_port = unused_port()
@@ -202,14 +208,54 @@ def test_one_launch_starts_driver_and_reuses_persistent_hold(runtime, firmware, 
         assert "piper_dashboard-" not in log.read_text()
     os.killpg(process.pid, signal.SIGINT)
     assert process.wait(timeout=12) == 0, evidence()
-    assert running(pid), "Control-service exit must preserve the native hold process"
+    assert not running(pid), "Ctrl+C must reap the native driver started by this controller"
+    # Shutdown preserves enabled MIT control; it must not select Leader/drag,
+    # disable motors, reset the firmware, or select a trajectory mode.
+    assert not any(ident == 0x470 and data[0] == 0xFA for ident, data in firmware)
+    assert not any(ident == 0x191 for ident, _ in firmware)
+    wait_for(lambda: not any(ns == "/piper" for _, ns in client._node.get_node_names_and_namespaces()),
+             evidence)
     replacement, replacement_log = launch()
     assert wait_for(lambda: client.state(), evidence)["connected"]
-    assert int(pid_file.read_text()) == pid and running(pid)
-    assert "Using existing Piper driver at /piper" in replacement_log.read_text()
-    assert "Started Piper driver" not in replacement_log.read_text()
+    replacement_pid = int(pid_file.read_text())
+    assert replacement_pid != pid and running(replacement_pid)
+    assert "Started Piper driver" in replacement_log.read_text()
     assert replacement.poll() is None
+    os.killpg(replacement.pid, signal.SIGINT)
+    assert replacement.wait(timeout=12) == 0, evidence()
+    assert not running(replacement_pid)
     client.close()
+
+
+@pytest.mark.parametrize("start_driver", ["true", "false"])
+def test_attached_driver_keeps_its_original_owner(runtime, firmware, start_driver):
+    from robot_application_toolkit.ros_state import RosRobotClient
+    launch, pid_file, evidence, _ = runtime
+    native, _ = launch(native=True)
+    with RosRobotClient(namespace="/piper") as client:
+        wait_for(lambda: client._node.count_publishers("/piper/joint_states_feedback") == 1, evidence)
+        process, _ = launch(f"start_driver:={start_driver}")
+        assert wait_for(lambda: client.state(), evidence)["connected"]
+        assert not pid_file.exists(), "Attaching must not create another native driver"
+        os.killpg(process.pid, signal.SIGINT)
+        assert process.wait(timeout=12) == 0, evidence()
+        assert native.poll() is None, "The attached controller must leave the external driver alive"
+        assert running(native.pid)
+
+
+@pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM])
+def test_startup_interruption_reaps_owned_driver(runtime, stop_signal):
+    launch, pid_file, evidence, _ = runtime
+    process, log = launch()
+    wait_for(pid_file.exists, evidence)
+    pid = int(pid_file.read_text())
+    match = re.search(r"\[piper_controller-\d+\]: process started with pid \[(\d+)\]", log.read_text())
+    assert match, evidence()
+    os.kill(int(match[1]), stop_signal)
+    # Also model launch forwarding another stop signal while startup unwinds.
+    os.killpg(process.pid, signal.SIGINT)
+    assert process.wait(timeout=12) == 0, evidence()
+    assert not running(pid), "Startup cancellation must not orphan the native process"
 
 
 def test_driver_failure_is_not_reported_as_ready(runtime):
@@ -245,7 +291,7 @@ def test_silent_follower_startup_and_full_native_restart(runtime, firmware):
         pid = int(pid_file.read_text())
         assert running(pid) and pid != previous_pid
         assert process.poll() is None
-        close()  # Native exit enters silent Leader; the next launch must recover.
+        close()  # Native exit leaves the motor hold and feedback active.
         assert not running(pid)
         previous_pid = pid
     followers = [i for i, (ident, data) in enumerate(firmware) if ident == 0x470 and data[0] == 0xFC]

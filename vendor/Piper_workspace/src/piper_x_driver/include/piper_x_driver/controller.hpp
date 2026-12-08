@@ -113,7 +113,7 @@ public:
   Feedback healthy(bool require_enabled = true, std::optional<Feedback> sample = std::nullopt);
   void power(bool enabled);
   void clear_power_state();
-  bool shutdown_to_drag();
+  bool shutdown_hold();
   void start_mit();
   // Compute using the production compensation path without a power, mode,
   // target or gripper write. A subsequent native startup verifies this output.

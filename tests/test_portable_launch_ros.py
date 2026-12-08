@@ -138,8 +138,28 @@ def test_portable_launch_namespace_and_dashboard_lifetimes(tmp_path, occupied):
             "dashboard.launch.py", f"dashboard_port:={ui_port}"
         )
         assert wait(lambda: state(ui), separate_log)["connected"]
+        other_ui_port = unused_port()
+        other_dashboard, other_dashboard_log = launch(
+            "dashboard.launch.py", f"config:={config_path}", f"dashboard_port:={other_ui_port}"
+        )
+        assert wait(
+            lambda: state(f"http://127.0.0.1:{other_ui_port}"), other_dashboard_log
+        )["connected"]
+        # Both backends use the same role name, with endpoints isolated by robot namespace.
+        expected = {("dashboard", "/piper"), ("dashboard", namespace + "/right")}
+        assert wait(
+            lambda: expected.issubset(api._node.get_node_names_and_namespaces()), separate_log
+        )
+        for _, robot_namespace in expected:
+            assert wait(
+                lambda: (robot_namespace + "/state", ["std_msgs/msg/String"])
+                in api._node.get_subscriber_names_and_types_by_node("dashboard", robot_namespace),
+                separate_log,
+            )
         os.killpg(separate.pid, signal.SIGINT)
         separate.wait(timeout=10)
+        assert other_dashboard.poll() is None
+        assert state(f"http://127.0.0.1:{other_ui_port}")["connected"]
         assert combined.poll() is None and state(api)["connected"]
         assert headless.poll() is None and state(other)["connected"]
     finally:

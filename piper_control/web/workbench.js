@@ -40,9 +40,9 @@ export function setupWorkbench({request, feedback, state, fields, vector, quater
   $('gripper-open').onclick = () => grip(.07);
   $('gripper-close').onclick = () => grip(0);
   $('gripper-copy').onclick = () => { if(Number.isFinite(state()?.gripper?.width)) $('gripper-width').value = fmt(state().gripper.width*1000,1); };
-  return next => {
+  return (next, info) => {
     updateSettings(next);
-    updateOperations(next);
+    updateOperations(next, info);
     const frames = next.frames, gripper=next.gripper;
     $('motion-frame').querySelector('[value=reference]').disabled = !frames;
     if (!frames) $('motion-frame').value = 'base';

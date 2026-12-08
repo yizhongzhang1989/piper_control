@@ -1,8 +1,8 @@
 """ROS boundary to the unchanged, calibrated Piper_workspace C++ driver.
 
-No CAN protocol or compensation is duplicated here. The driver intentionally
-outlives the API process. Persistent MIT hold belongs to either the opt-in driver
-watchdog or a ROS-only guardian. API shutdown never switches firmware modes.
+No CAN protocol or compensation is duplicated here. Drivers started by this
+backend are closed with it; externally managed drivers retain their own lifetime.
+External drivers receive a hold handoff; owned drivers perform native firmware exit.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -37,6 +38,10 @@ def _startup_handoff_problem(control):
 
 class HardwareBackend:
     name = "hardware"
+
+    @property
+    def owns_driver(self):
+        return self.driver_process is not None
 
     def __init__(self, config=None, launch_driver=False, timeout=12.0,
                  kp=None, kd=None, friction_scale=None, gravity_scale=None,
@@ -109,8 +114,8 @@ class HardwareBackend:
                 from .motor_feedback import MotorFeedbackReceiver
                 self._motor_monitor = MotorFeedbackReceiver(self.config['can_port'])
             if launch_driver:
-                # Discover before launch so restarting the API reconnects to its
-                # persistent driver instead of opening a second CAN writer.
+                # Discover before launch to avoid opening a second CAN writer.
+                # Attaching never transfers an existing driver's process ownership.
                 discovery_until = time.monotonic() + 1.0
                 feedback_topic = f"{self.namespace}/joint_states_feedback"
                 while (time.monotonic() < discovery_until and self._positions is None
@@ -157,7 +162,7 @@ class HardwareBackend:
                 raise TimeoutError(
                     f"Cannot establish initial target at {self.namespace}: {startup_issue}"
                 )
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -328,7 +333,24 @@ class HardwareBackend:
             )
         (log_dir / f"driver_{self.arm_id}.pid").write_text(str(self.driver_process.pid) + "\n")
         print(f"Started Piper driver PID {self.driver_process.pid} at {self.namespace}; "
-              f"persistent hold, log: {self.driver_log}", flush=True)
+              f"owned by controller, log: {self.driver_log}", flush=True)
+
+    def _stop_owned_driver(self):
+        process = self.driver_process
+        if process is None:
+            return  # An independently launched driver belongs to its original owner.
+        was_running = process.poll() is None
+        if was_running:
+            print(f"Stopping owned Piper driver PID {process.pid}", flush=True)
+            process.send_signal(signal.SIGINT)
+        try:
+            code = process.wait(timeout=8.0)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Piper driver PID {process.pid} did not finish shutdown; see {self.driver_log}"
+            ) from exc
+        if was_running and code != 0:
+            raise RuntimeError(f"Piper driver shutdown failed ({code}); see {self.driver_log}")
 
     def _recover_declared_gain_sample(self,state,evidence):
         from .retained_gain_observation import NativeGainWitness,StaticGainMatcher
@@ -817,6 +839,15 @@ class HardwareBackend:
     def hold(self):
         """Hand off a fixed MIT target without changing firmware modes."""
         state = self.read()
+        # Destruction of another DDS context can briefly delay this subscriber.
+        # Await fresh feedback without publishing; keep the freshness threshold
+        # and fail the handoff if feedback does not recover within this bound.
+        deadline = time.monotonic() + .5
+        while (state["enabled"] and not state["connected"]
+               and not state.get('physical_teach', {}).get('pending')
+               and time.monotonic() < deadline):
+            time.sleep(.005)
+            state = self.read()
         if state.get('physical_teach', {}).get('pending'):
             return  # The physical controller owns the hold; do not publish or start a guardian.
         if not state["enabled"]:
@@ -913,18 +944,23 @@ class HardwareBackend:
         if self._closed:
             return
         self._closed = True
-        if self._motor_monitor is not None:
-            self._motor_monitor.close()
-        if self._thread:
-            self._thread.join(timeout=1.0)
-        if self._executor:
-            self._executor.shutdown(timeout_sec=1.0)
-        if self._node:
-            self._node.destroy_node()
-        if self._context and self._context.ok():
-            self._context.shutdown()
-        if self._writer_lock:
-            self._writer_lock.close()
+        try:
+            if self._motor_monitor is not None:
+                self._motor_monitor.close()
+            if self._thread:
+                self._thread.join(timeout=1.0)
+            if self._executor:
+                self._executor.shutdown(timeout_sec=1.0)
+            if self._node:
+                self._node.destroy_node()
+            if self._context and self._context.ok():
+                self._context.shutdown()
+        finally:
+            try:
+                self._stop_owned_driver()
+            finally:
+                if self._writer_lock:
+                    self._writer_lock.close()
 
 
 Hardware = HardwareBackend

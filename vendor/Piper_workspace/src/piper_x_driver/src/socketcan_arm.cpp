@@ -99,7 +99,7 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
     rx_thread_ = std::thread(&SocketCanArm::rx_loop, this);
 
     // Passive/adoption access must never configure the arm to obtain feedback.
-    // Control startup can encounter a silent Leader after shutdown_to_drag().
+    // Control startup can encounter a silent Leader after firmware dragging.
     if (access_ != Access::Control) {
       const double stream_deadline = mono_now() + 2.0;
       std::unique_lock<std::mutex> lock(rx_mu_);
@@ -1335,6 +1335,17 @@ void SocketCanArm::retain_mit() {
   send_frames_batch(mit_output_->data(), mit_output_->size());
 }
 
+void SocketCanArm::finish_mit_hold(const MitTarget & command) {
+  std::lock_guard<std::mutex> tlock(tx_mu_);
+  require_control();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  if (tx_confirmation_supported_) wait_for_tx_confirmation(deadline);
+  const auto frames = encode_mit_command(command);
+  send_frames_batch(frames.data(), frames.size(), true);
+  if (tx_confirmation_supported_) wait_for_tx_confirmation(deadline);
+  mit_output_ = frames;
+}
+
 void SocketCanArm::grip_interp_loop() {
   while (true) {
     std::unique_lock<std::mutex> lock(grip_mu_);
@@ -1467,21 +1478,8 @@ void SocketCanArm::close() {
   }
   closed_ = true;
   if (access_ == Access::ControlledStartup && startup_transferred_.load()) startup_control_fault_.store(true);
-  try {
-    bool need_drag = false;
-    {
-      std::lock_guard<std::mutex> tlock(tx_mu_);
-      need_drag = !read_only() &&
-                  access_ != Access::ControlledStartup &&
-                  (access_ != Access::Prepared || adoption_.load() == Adoption::Committed) &&
-                  (current_mode_ != "drag") &&
-                  (current_mode_ == "mit" || powered_.load(std::memory_order_relaxed));
-    }
-    if (need_drag && sock_ >= 0) {
-      enter_drag();
-    }
-  } catch (...) {
-  }
+  // Closing a transport must not alter motor power or firmware mode. The
+  // controller has already latched its terminal hold before releasing CAN.
   disconnect_internal();
 }
 

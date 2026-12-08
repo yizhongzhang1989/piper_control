@@ -434,7 +434,16 @@ def create_app(controller, ros_bridge=None, *, request_scope=control_scope, mana
         await ws.accept()
         try:
             while True:
-                await ws.send_json(controller.state())
+                # ROS may wait briefly for its first sample. Never stall other
+                # browser connections or HTTP requests on the ASGI event loop.
+                try:
+                    state = await run_in_threadpool(controller.state)
+                except RuntimeError:
+                    # Returning without a close leaves an accepted but silent
+                    # socket, so the browser cannot reconnect after startup.
+                    await ws.close(code=1013, reason="Robot feedback unavailable")
+                    return
+                await ws.send_json(state)
                 await asyncio.sleep(.02)
         except (WebSocketDisconnect, RuntimeError):
             pass

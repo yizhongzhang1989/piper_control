@@ -3,7 +3,6 @@ export function setupOperations({request, feedback, state, fmt, rpy}) {
   const $=id=>document.getElementById(id), rad=Math.PI/180;
   let busy=false, loaded=false, limits=[],lastFiles='',resultId='';
   const run=async fn=>{busy=true;try{await fn();}catch(e){feedback(e.message,'error');}finally{busy=false;}};
-  request('/api/info').then(info=>limits=info.joint_limits).catch(()=>{});
   const range=()=>{
     const i=Number($('calibration-joint').value)-1,q=state()?.positions?.[i];
     if(!Number.isFinite(q))return;
@@ -45,14 +44,23 @@ export function setupOperations({request, feedback, state, fmt, rpy}) {
     for(const sign of [-1,1]) {
       const button=document.createElement('button');button.className='button subtle';button.type='button';
       button.textContent=sign<0?'−':'+';button.dataset.jog=kind;button.setAttribute('aria-label',`${label.textContent} ${sign<0?'减':'加'}`);
+      button.dataset.axis=axis;button.dataset.sign=sign;
       button.onclick=()=>run(async()=>{
         const next=state();
         const angle=Number($('jog-angle').value),distance=Number($('jog-distance').value);
         if(!Number.isFinite(angle)||angle<.1||angle>10||!Number.isFinite(distance)||distance<.1||distance>20)
           throw new Error('点动步长范围：角度 0.1–10°，平移 0.1–20 mm');
         if(kind==='joint') {
-          const q=[...(next.target_positions||next.positions)];q[axis]+=sign*Number($('jog-angle').value)*rad;
-          await request('/api/movej',{positions:q,duration:Math.max(.5,Math.abs(Number($('jog-angle').value))*rad*1.875/.1)});
+          const q=[...(next.target_positions||next.positions)],limit=limits[axis];
+          if(!limit)throw new Error('正在读取关节限位，请稍后重试');
+          const start=q[axis],requested=start+sign*angle*rad;
+          if(start<limit.lower-1e-8||start>limit.upper+1e-8)
+            throw new Error(`J${axis+1} 当前保持目标 ${fmt(start/rad,4)}° 超出范围 [${fmt(limit.lower/rad,2)}, ${fmt(limit.upper/rad,2)}]°`);
+          q[axis]=Math.max(limit.lower,Math.min(limit.upper,requested));
+          if(Math.abs(q[axis]-start)<1e-8)throw new Error(`J${axis+1} 已到${sign<0?'下':'上'}限，只能向反方向点动`);
+          await request('/api/movej',{positions:q,duration:Math.max(.5,Math.abs(q[axis]-start)*1.875/.1)});
+          feedback(`J${axis+1} 点动目标 ${fmt(q[axis]/rad,2)}°${q[axis]!==requested?' · 步长缩短至关节限位':''}`,'success');
+          return;
         } else {
           const frame=$('jog-frame').value;
           const pose=structuredClone(frame==='reference'?next.tcp_pose_reference:next.tcp_pose);
@@ -77,14 +85,23 @@ export function setupOperations({request, feedback, state, fmt, rpy}) {
   const kindLabels={gravity:'重力与静摩擦',friction:'运动摩擦',gripper_zero:'夹爪零位'};
   const statusLabels={running:'采样中',fitting:'拟合中',succeeded:'已完成',failed:'失败',canceled:'已停止',cancelled:'已停止'};
   const phaseLabels={preparing:'准备采样',approach:'前往采样点',settle:'等待停稳',measure:'记录样本',sweep:'速度扫描',return:'返回起点',fitting:'拟合参数',complete:'完成',zeroing:'写入零位'};
-  return next=>{
+  return (next, info)=>{
+    if(info?.joint_limits)limits=info.joint_limits;
     if(!loaded&&next.positions?.length&&limits.length){range();loaded=true;}
     const active=next.operation?.active,moving=next.physical_teach?.pending||active||next.freedrive?.active||next.motion?.status==='running'||next.mode?.startsWith('servo_');
     const zero=$('calibration-kind').value==='gripper_zero';
     $('calibration-start').disabled=busy||!next.connected||moving||(zero?next.enabled:!next.enabled);
     $('calibration-stop').disabled=!active||next.operation.kind==='gripper_zero';
     $('calibration-apply').disabled=busy||active||next.enabled||next.operation?.status!=='succeeded'||!next.operation?.result||next.operation.kind==='gripper_zero'||next.operation.result.applied;
-    document.querySelectorAll('[data-jog]').forEach(b=>b.disabled=busy||moving||!next.connected||!next.enabled);
+    document.querySelectorAll('[data-jog]').forEach(b=>{
+      const axis=Number(b.dataset.axis),sign=Number(b.dataset.sign),limit=limits[axis];
+      const q=(next.target_positions||next.positions)?.[axis];
+      const atLimit=b.dataset.jog==='joint'&&limit&&Number.isFinite(q)
+        &&(sign<0?q<=limit.lower+1e-8:q>=limit.upper-1e-8);
+      b.disabled=busy||moving||!next.connected||!next.enabled
+        ||(b.dataset.jog==='joint'&&!limit)||atLimit;
+      b.title=atLimit?`J${axis+1} 已到${sign<0?'下':'上'}限，只能向反方向点动`:'';
+    });
     const op=next.operation;
     $('calibration-progress').value=op?.progress||0;
     $('calibration-empty').hidden=Boolean(op);

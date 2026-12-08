@@ -5,7 +5,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from piper_control.runtime import serve_ros
+from piper_control.runtime import serve_ros, startup_stop_signals
+
+
+@pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM])
+def test_startup_stop_unwinds_once_and_keeps_cleanup_uninterrupted(stop_signal):
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    events = []
+    with startup_stop_signals():
+        with pytest.raises(KeyboardInterrupt):
+            try:
+                signal.raise_signal(stop_signal)
+            finally:
+                signal.raise_signal(signal.SIGINT)
+                signal.raise_signal(signal.SIGTERM)
+                events.append("cleanup_complete")
+    assert events == ["cleanup_complete"]
+    assert {sig: signal.getsignal(sig) for sig in previous} == previous
 
 
 @pytest.mark.parametrize("second_signal", [signal.SIGINT, signal.SIGTERM])

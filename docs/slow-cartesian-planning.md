@@ -20,7 +20,7 @@ normalized path invariance under time scaling, Cartesian line/circle geometry,
 continuous acceleration and invalid-path rejection before execution.
 
 The control rate, gains, firmware mode, lease and stop behavior are unchanged. The
-API can reconnect to its persistent native driver using the existing target-preserving
+API can reconnect to an externally managed native driver using the existing target-preserving
 handoff; restart verification must compare actuator targets, public targets, retained
 integral bias and tool frames. A timed-out motion submission has unknown acceptance
 until control state is checked; clients must not automatically replay it.

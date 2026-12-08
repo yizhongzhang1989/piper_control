@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from piper_control import __main__
+from piper_control.runtime import startup_stop_signals
 from robot_application_toolkit import process_gc
 
 
@@ -28,6 +29,7 @@ def test_gc_policy_is_explicit_and_precedes_command_services(monkeypatch, enable
         "piper_control.backends.simulation": SimpleNamespace(SimulationBackend=lambda *a, **kw: object()),
         "piper_control.server": SimpleNamespace(create_app=lambda *a, **kw: (events.append("app"), app)[1]),
         "piper_control.runtime": SimpleNamespace(
+            startup_stop_signals=startup_stop_signals,
             reserve_namespace=lambda ns: SimpleNamespace(close=lambda: events.append("identity_closed")),
             serve_ros=lambda c, b: (b.start(), events.append("serve"))),
         "piper_control.ros_bridge": SimpleNamespace(RosBridge=make_bridge),

@@ -387,15 +387,40 @@ void Controller::reconfigure(const ControllerReconfigureArgs & args) {
   }
 }
 
-bool Controller::shutdown_to_drag() {
+bool Controller::shutdown_hold() {
   if (observe_physical_teach(arm_.snapshot())) return false;
-  if (mode != "drag" && (mode == "mit" || arm_.is_powered())) {
-    arm_.enter_drag();
-    clear_power_state();
-    mode = "drag";
-    return true;
+  if (mode != "mit" || !arm_.is_powered()) return false;
+  const Feedback sample = healthy();
+  if (!fresh(sample.age, .2) || !mit_feedback_ready(sample)) {
+    throw std::runtime_error("Shutdown hold requires fresh feedback and confirmed MIT ownership; no mode change sent");
   }
-  return false;
+  MitTarget command = mit_target.value_or(gravity_command(sample));
+  const bool capture = cartesian_mit_target.has_value() ||
+    std::any_of(command.velocity.begin(), command.velocity.end(), [](double v) { return v != 0.; }) ||
+    std::any_of(command.torque.begin(), command.torque.end(), [](double v) { return v != 0.; }) ||
+    std::any_of(command.kp.begin(), command.kp.end(), [](double v) { return v <= 0.; });
+  if (capture) {
+    if (!sample.motor_position || !sample.has_velocity_torque || !fresh(sample.motor_age, .2)) {
+      throw std::runtime_error("Shutdown hold requires fresh motor positions to stop velocity/force control");
+    }
+    command.position = *sample.motor_position;
+    for (size_t i = 0; i < 6; ++i) {
+      if (command.kp[i] <= 0.) command.kp[i] = kp[i];
+    }
+  }
+  if (std::any_of(command.kp.begin(), command.kp.end(), [](double v) { return v <= 0.; })) {
+    throw std::runtime_error("Shutdown position hold requires positive joint stiffness");
+  }
+  command.velocity.fill(0.);
+  command.torque.fill(0.);
+  cartesian_mit_target.reset();
+  // Keep the existing motor position loop and compensation, never switch to
+  // Leader/drag, power off, or enter the firmware joint-trajectory controller.
+  const auto output = send_mit(command, sample, false, false);
+  arm_.finish_mit_hold(output);
+  mit_target = command;
+  hold_reason = "Motor position hold latched for process exit; host compensation updates stop";
+  return true;
 }
 
 MitTarget Controller::gravity_command(const Feedback & sample) const {

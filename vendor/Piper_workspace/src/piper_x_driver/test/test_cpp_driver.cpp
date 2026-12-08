@@ -175,11 +175,7 @@ public:
     if (eff > 0.0) pos_[6] = w;
   }
 
-  void close() override {
-    if (mode_ != "drag" && (mode_ == "mit" || powered_)) {
-      enter_drag();
-    }
-  }
+  void close() override {}
 
   std::string ch_;
   std::array<double, 7> pos_{};
@@ -1412,7 +1408,7 @@ TEST(PiperXDriverCppTest, ProtocolMoveBatchesPreserveModeAndFrameOrder) {
   EXPECT_EQ(mit_frames[5].can_id, 0x15Fu);
 }
 
-TEST(PiperXDriverCppTest, DriverNodeServicesCommandsAndShutdownToDrag) {
+TEST(PiperXDriverCppTest, DriverNodeServicesCommandsAndShutdownPreservesMode) {
   require_isolated_ros();
   if (!rclcpp::ok()) {
     rclcpp::init(0, nullptr);
@@ -1512,7 +1508,75 @@ TEST(PiperXDriverCppTest, DriverNodeServicesCommandsAndShutdownToDrag) {
   exec.remove_node(client_node);
   driver->shutdown_driver();
   ASSERT_FALSE(raw_mock->calls.empty());
-  EXPECT_EQ(raw_mock->calls.back(), "mode:drag");
+  EXPECT_NE(raw_mock->calls.back(), "mode:drag");
+  EXPECT_TRUE(raw_mock->is_powered());
+  EXPECT_TRUE(driver->shutdown_succeeded());
+}
+
+TEST(PiperXDriverCppTest, ShutdownLatchesStaticMitTargetWithoutPowerOrModeWrites) {
+  require_isolated_ros();
+  if (!rclcpp::ok()) rclcpp::init(0, nullptr);
+  auto mock = std::make_unique<MockArm>();
+  auto * raw = mock.get();
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "-r", "__ns:=/arm_1", "-p", "position_hold_on_timeout:=true"});
+  DriverNode driver(options, std::move(mock), false);
+  const auto target = driver.controller().mit_target.value();
+  raw->calls.clear();
+  driver.shutdown_driver();
+  EXPECT_TRUE(driver.shutdown_succeeded());
+  EXPECT_TRUE(raw->is_powered());
+  EXPECT_EQ(driver.controller().mode, "mit");
+  EXPECT_EQ(driver.controller().mit_target->position, target.position);
+  ASSERT_TRUE(raw->mit_out_);
+  EXPECT_EQ(raw->mit_out_->velocity, Vec6{});
+  EXPECT_EQ(raw->calls, (std::vector<std::string>{"mit"}));
+  driver.shutdown_driver();
+  EXPECT_EQ(raw->calls.size(), 1u);
+}
+
+TEST(PiperXDriverCppTest, ShutdownReplacesVelocityForceAndZeroStiffnessWithMotorPositionHold) {
+  require_isolated_ros();
+  if (!rclcpp::ok()) rclcpp::init(0, nullptr);
+  auto mock = std::make_unique<MockArm>();
+  auto * raw = mock.get();
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "-r", "__ns:=/arm_1"});
+  DriverNode driver(options, std::move(mock), false);
+  MitTarget command;
+  command.kp.fill(10.); command.kp[0] = 0.;
+  command.kd.fill(1.); command.velocity.fill(.1); command.torque.fill(.1);
+  driver.controller().mit(command);
+  raw->motor_position_ = Vec6{{.02, .49, -.48, .01, .02, -.03}};
+  raw->motor_ages_.fill(0.);
+  raw->calls.clear();
+  driver.shutdown_driver();
+  EXPECT_TRUE(driver.shutdown_succeeded());
+  EXPECT_EQ(driver.controller().mit_target->position, *raw->motor_position_);
+  EXPECT_EQ(driver.controller().mit_target->velocity, Vec6{});
+  EXPECT_EQ(driver.controller().mit_target->torque, Vec6{});
+  for (auto stiffness : raw->mit_out_->kp) EXPECT_GT(stiffness, 0.);
+  EXPECT_EQ(raw->calls, (std::vector<std::string>{"mit"}));
+}
+
+TEST(PiperXDriverCppTest, ShutdownDoesNotOverrideButtonDisabledMotorsOrMissingFeedback) {
+  require_isolated_ros();
+  if (!rclcpp::ok()) rclcpp::init(0, nullptr);
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    auto mock = std::make_unique<MockArm>();
+    auto * raw = mock.get();
+    rclcpp::NodeOptions options;
+    options.arguments({"--ros-args", "-r", "__ns:=/arm_1"});
+    DriverNode driver(options, std::move(mock), false);
+    if (scenario == 0) raw->status_.teach_status = 1;
+    if (scenario == 1) driver.controller().power(false);
+    if (scenario == 2) raw->ages_.fill(1.);
+    raw->calls.clear();
+    driver.shutdown_driver();
+    EXPECT_EQ(driver.shutdown_succeeded(), scenario != 2);
+    EXPECT_TRUE(raw->calls.empty());
+    EXPECT_EQ(raw->is_powered(), scenario != 1);
+  }
 }
 
 TEST(PiperXDriverCppTest, JointStreamRosServicePublishesTargetAndRejectsLateCommands) {

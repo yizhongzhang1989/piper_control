@@ -5,6 +5,37 @@ from piper_control.model import RobotModel, pose_from_matrix
 from piper_control.planning import Planner
 
 
+def test_joint_limit_rejection_identifies_start_or_target_and_offending_axis():
+    planner = Planner(RobotModel())
+    q = np.array([0., .5, 0., 0., .2, 0.])
+    end = q.copy()
+    end[2] = np.deg2rad(1)
+    with pytest.raises(ValueError, match=r"joint target.*joint3=1.0000 deg.*allowed.*0.0000"):
+        planner.movej(q, end)
+    with pytest.raises(ValueError, match=r"joint start.*joint3=1.0000 deg"):
+        planner.movej(end, q, duration=1)
+    # A boundary is a valid target; the diagnostics must not narrow the range.
+    assert planner.movej(q, q).duration == 0
+
+
+def test_direct_target_can_return_inside_limits_from_an_outside_retained_hold():
+    planner = Planner(RobotModel())
+    held = np.array([0., .5, .003, 0., .2, 0.])
+    goal = held.copy(); goal[2] = 0.; goal[0] = .01
+    direct = planner.movej(held, goal)
+    assert direct.duration == 0
+    np.testing.assert_array_equal(direct.positions, [goal])
+    # Timed and speed-capped trajectories still validate every starting point;
+    # the direct-target fix must not introduce an out-of-range interpolated path.
+    with pytest.raises(ValueError, match='joint start.*joint3'):
+        planner.movej(held, goal, duration=1)
+    planner.velocity_limits = [.1] * 6
+    with pytest.raises(ValueError, match='joint start.*joint3'):
+        planner.movej(held, goal)
+    with pytest.raises(ValueError, match='joint target.*joint3'):
+        planner.movej(goal, held)
+
+
 def test_cartesian_line_and_circle_follow_task_space_geometry():
     model = RobotModel()
     planner = Planner(model)

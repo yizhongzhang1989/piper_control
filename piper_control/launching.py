@@ -115,7 +115,9 @@ def build(context, defaults, dashboard_only):
     controller_argv, dashboard_argv = commands(options, dashboard_only)
     actions = []
     if controller_argv:
-        controller = ExecuteProcess(cmd=controller_argv, name="piper_controller", output="both")
+        controller = ExecuteProcess(
+            cmd=controller_argv, name="piper_controller", output="both", sigterm_timeout="20"
+        )
 
         def controller_exited(event, launch_context):
             if not launch_context.is_shutdown:

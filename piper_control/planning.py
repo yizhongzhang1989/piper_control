@@ -100,10 +100,16 @@ class Planner:
     def velocity_limits(self, values):
         self.velocity = self.validate_velocity_limits(values)
 
-    def joints(self, q):
+    def joints(self, q, *, label="joint target"):
         q = vector(q, len(self.model.names), "positions")
-        if np.any(q < np.asarray(self.model.lower)-1e-8) or np.any(q > np.asarray(self.model.upper)+1e-8):
-            raise ValueError("joint target exceeds model joint limits")
+        invalid = (q < np.asarray(self.model.lower)-1e-8) | (q > np.asarray(self.model.upper)+1e-8)
+        if np.any(invalid):
+            details = "; ".join(
+                f"{self.model.names[i]}={math.degrees(q[i]):.4f} deg "
+                f"({q[i]:.6f} rad), allowed [{math.degrees(self.model.lower[i]):.4f}, "
+                f"{math.degrees(self.model.upper[i]):.4f}] deg"
+                for i in np.flatnonzero(invalid))
+            raise ValueError(f"{label} exceeds model joint limits: {details}")
         return q
 
     def validate(self, plan, retime=False):
@@ -127,7 +133,7 @@ class Planner:
         return plan
 
     def movej(self, start, end, duration=0.):
-        start = self.joints(start)
+        start = vector(start, len(self.model.names), "start positions")
         q = self.joints(end)
         duration = 0. if duration is None else duration
         if isinstance(duration, bool) or not math.isfinite(duration) or duration < 0:
@@ -135,10 +141,14 @@ class Planner:
         if duration == 0:
             required = float(np.max(1.875*np.abs(q-start)/self.velocity))
             if required == 0:
+                # Direct setpoints contain only the new target. A retained
+                # motor hold or a manually dragged pose outside the URDF must
+                # not prevent commanding a valid position back inside it.
                 return self.validate(Plan(np.array([0.]), np.array([q])))
             # Explicit caps turn a zero-time request into the fastest bounded
             # quintic reference; never silently bypass an enabled cap.
             duration = max(.1, required)
+        self.joints(start, label="joint start")
         return self.validate(Plan(np.array([0., duration]), np.array([start, q])))
 
     def trajectory(self, start, points, joint_names=None):

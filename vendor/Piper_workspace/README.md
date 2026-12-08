@@ -50,6 +50,11 @@ friction compensation continue. The unified control launch enables persistent
 hold; it does not depend on Dashboard lifetime. Fresh feedback is required for
 MIT readiness; firmware teaching is not cleared simply to initialize control.
 
+Normal MIT shutdown latches a stationary motor position hold and closes CAN
+without changing firmware mode or motor power. Motor-local control retains the
+last output; host compensation updates end with the process. Physical teaching
+still takes priority, and closing a read-only transport never sends commands.
+
 Bilateral teaching names are relative to each robot namespace. A station may
 explicitly remap a pair to a shared teaching group. The module does not select a
 ROS domain or give unrelated arms a shared global teaching channel.

@@ -97,5 +97,5 @@ int main(int argc, char ** argv) {
   if (rclcpp::ok()) {
     rclcpp::shutdown();
   }
-  return 0;
+  return node->shutdown_succeeded() ? 0 : 1;
 }

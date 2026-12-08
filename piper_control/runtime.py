@@ -5,6 +5,29 @@ import os
 import signal
 import socket
 import threading
+from contextlib import contextmanager
+
+
+@contextmanager
+def startup_stop_signals():
+    """Unwind startup on either stop signal; repeats must not interrupt cleanup.
+
+    serve_ros installs its event-based handlers once the controller is ready.
+    """
+    interrupted = False
+
+    def stop(*_):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def reserve_namespace(namespace):

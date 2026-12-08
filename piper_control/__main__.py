@@ -18,6 +18,16 @@ def load_control_profile(path, source_config=None):
 
 
 def main():
+    from .runtime import startup_stop_signals
+
+    with startup_stop_signals():
+        try:
+            _main()
+        except KeyboardInterrupt:
+            pass  # Startup cancellation has already unwound backend resources.
+
+
+def _main():
     parser = argparse.ArgumentParser(description="Headless robot control service (dashboard runs separately)")
     parser.add_argument("--backend", choices=("sim", "hardware"), default="sim")
     parser.add_argument("--host", default="127.0.0.1")
@@ -38,7 +48,7 @@ def main():
     parser.add_argument("--control-profile", default=str(config_directory()/"profiles/position_control.yaml"),
                         help="kp/kd and optional friction_scale YAML; 'source' restores original arm settings")
     parser.add_argument("--config", default=str(default_config()), help="robot YAML; default: config/piper.yaml")
-    parser.add_argument("--launch-driver", action="store_true", help="explicitly launch existing ROS CAN driver (auto-enables)")
+    parser.add_argument("--launch-driver", action="store_true", help="start/reuse native CAN driver; a new driver auto-enables and exits with this controller")
     parser.add_argument("--monitor-motor-velocity", action="store_true",
                         help="hardware without tracking: expose a passive per-frame CAN velocity monitor; arming requires a lease")
     parser.add_argument("--ros", action="store_true", help="expose standard ROS2 interfaces")
@@ -84,50 +94,50 @@ def main():
     # Reserve identity before constructing a backend or enabling a native driver.
     from .runtime import reserve_namespace
     identity = reserve_namespace(namespace) if use_ros else None
-    gains = load_control_profile(args.control_profile, source_config)
-    tracking = gains.pop('tracking', None)
-    if args.monitor_motor_velocity and (args.backend != 'hardware' or tracking is not None):
-        parser.error("--monitor-motor-velocity requires hardware without a tracking profile (tracking already provides it)")
-    end_effector = args.end_effector or config["end_effector"]
-    model = RobotModel(tcp_offset=args.tcp_offset, tcp_orientation=args.tcp_orientation, end_effector=end_effector)
-    if args.backend == "sim":
-        from .backends.simulation import SimulationBackend
-        backend = SimulationBackend(model, arm_config=source_config,
-                                    reference_friction_scale=None if tracking is None else tracking.get('friction_scale', .88),
-                                    reference_friction_factors=None if tracking is None else tracking.get('friction_factors'),
-                                    reference_stiction_velocity_epsilon=None if tracking is None else tracking.get('stiction_velocity_epsilon'),
-                                    reference_friction_velocity_margin=None if tracking is None else tracking.get('friction_velocity_margin'),
-                                    reference_friction_position_margin=None if tracking is None else tracking.get('friction_position_margin'),
-                                    reference_friction_rise_rate=None if tracking is None else tracking.get('friction_rise_rate'),
-                                    moving_kd=None if tracking is None else tracking.get('moving_kd'),
-                                    settling_kd_increment=None if tracking is None else tracking.get('settling_kd_increment'),
-                                    position_integral=None if tracking is None else tracking.get('position_integral'),
-                                    settling_brake=None if tracking is None else tracking.get('settling_brake'),
-                                    dynamics=None if tracking is None else tracking.get('dynamics'),
-                                    reference_torque_limits=None if tracking is None else tracking.get('torque_limits', [4, 4, 4, .8, .5, .5]),
-                                    gain_ramp_rate=2. if tracking is None else tracking.get('gain_ramp_rate', 2.), **gains)
-    else:
-        from .backends.hardware import HardwareBackend
-        backend = HardwareBackend(config=source_config, launch_driver=args.launch_driver,
-                                  monitor_motor_velocity=args.monitor_motor_velocity, **gains)
-        if tracking is not None:
-            from .backends.tracking import TrackingBackend
-            try:
-                backend = TrackingBackend(backend, tracking)
-            except Exception:
-                backend.hold()
-                backend.close()
-                raise
-    controller = RobotController(backend, model, rate_hz=args.rate, max_velocity=args.max_velocity,
-                                 stream_timeout=args.stream_timeout, goal_tolerance=args.goal_tolerance,
-                                 goal_timeout=args.goal_timeout,
-                                 goal_velocity_tolerance=args.goal_velocity_tolerance,
-                                 goal_velocity_window=args.goal_velocity_window,
-                                 goal_settle_time=args.goal_settle_time,
-                                 tcp_position_tolerance=args.tcp_position_tolerance,
-                                 joint_goal_tolerances=args.joint_goal_tolerances)
-    bridge = None
+    backend = controller = bridge = None
     try:
+        gains = load_control_profile(args.control_profile, source_config)
+        tracking = gains.pop('tracking', None)
+        if args.monitor_motor_velocity and (args.backend != 'hardware' or tracking is not None):
+            parser.error("--monitor-motor-velocity requires hardware without a tracking profile (tracking already provides it)")
+        end_effector = args.end_effector or config["end_effector"]
+        model = RobotModel(tcp_offset=args.tcp_offset, tcp_orientation=args.tcp_orientation, end_effector=end_effector)
+        if args.backend == "sim":
+            from .backends.simulation import SimulationBackend
+            backend = SimulationBackend(model, arm_config=source_config,
+                                        reference_friction_scale=None if tracking is None else tracking.get('friction_scale', .88),
+                                        reference_friction_factors=None if tracking is None else tracking.get('friction_factors'),
+                                        reference_stiction_velocity_epsilon=None if tracking is None else tracking.get('stiction_velocity_epsilon'),
+                                        reference_friction_velocity_margin=None if tracking is None else tracking.get('friction_velocity_margin'),
+                                        reference_friction_position_margin=None if tracking is None else tracking.get('friction_position_margin'),
+                                        reference_friction_rise_rate=None if tracking is None else tracking.get('friction_rise_rate'),
+                                        moving_kd=None if tracking is None else tracking.get('moving_kd'),
+                                        settling_kd_increment=None if tracking is None else tracking.get('settling_kd_increment'),
+                                        position_integral=None if tracking is None else tracking.get('position_integral'),
+                                        settling_brake=None if tracking is None else tracking.get('settling_brake'),
+                                        dynamics=None if tracking is None else tracking.get('dynamics'),
+                                        reference_torque_limits=None if tracking is None else tracking.get('torque_limits', [4, 4, 4, .8, .5, .5]),
+                                        gain_ramp_rate=2. if tracking is None else tracking.get('gain_ramp_rate', 2.), **gains)
+        else:
+            from .backends.hardware import HardwareBackend
+            backend = HardwareBackend(config=source_config, launch_driver=args.launch_driver,
+                                      monitor_motor_velocity=args.monitor_motor_velocity, **gains)
+            if tracking is not None:
+                from .backends.tracking import TrackingBackend
+                try:
+                    backend = TrackingBackend(backend, tracking)
+                except BaseException:
+                    backend.hold()
+                    backend.close()
+                    raise
+        controller = RobotController(backend, model, rate_hz=args.rate, max_velocity=args.max_velocity,
+                                     stream_timeout=args.stream_timeout, goal_tolerance=args.goal_tolerance,
+                                     goal_timeout=args.goal_timeout,
+                                     goal_velocity_tolerance=args.goal_velocity_tolerance,
+                                     goal_velocity_window=args.goal_velocity_window,
+                                     goal_settle_time=args.goal_settle_time,
+                                     tcp_position_tolerance=args.tcp_position_tolerance,
+                                     joint_goal_tolerances=args.joint_goal_tolerances)
         if use_ros:
             from .ros_bridge import RosBridge
             bridge = RosBridge(controller, namespace=namespace, autostart=False)
@@ -146,11 +156,18 @@ def main():
             from .runtime import serve_ros
             serve_ros(controller, bridge)
     finally:
-        if bridge:
-            bridge.close()
-        controller.close()
-        if identity:
-            identity.close()
+        try:
+            if bridge:
+                bridge.close()
+        finally:
+            try:
+                if controller:
+                    controller.close()
+                elif backend is not None:
+                    backend.close()
+            finally:
+                if identity:
+                    identity.close()
 
 
 if __name__ == "__main__":

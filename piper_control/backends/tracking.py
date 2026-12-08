@@ -174,6 +174,10 @@ class TrackingBackend(PairedHoldBackend):
 
     supports_hold_reference_integral_recenter = True
 
+    @property
+    def owns_driver(self):
+        return getattr(self.raw, "owns_driver", False)
+
     def __init__(self, raw, settings, *, receiver=None, feedforward=None, state_path=None):
         from piper_control.hold_guardian import state_directory
 

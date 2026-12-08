@@ -34,6 +34,11 @@ def test_dashboard_ros_sessions_settings_download_and_lease_expiry(tmp_path):
     bridge = RosBridge(controller, namespace=namespace)
     try:
         with TestClient(create_dashboard(namespace)) as ui:
+            # Cleanup executors keep the namespace without duplicating the fixed role name.
+            with ui.app.state.ros_client.fork() as cleanup:
+                assert cleanup._node.get_namespace() == namespace
+                assert cleanup._node.get_name() != "dashboard"
+                assert cleanup.info()["joint_names"]
             assert ui.get("/api/info").status_code == 200
             assert not controller.control_lease.snapshot()["active"]
             assert ui.get("/api/calibration").status_code == 200
