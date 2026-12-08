@@ -114,10 +114,11 @@ def runtime(tmp_path):
     close()
 
 @pytest.fixture
-def firmware(runtime):
+def firmware(runtime, request):
     require_private_can()
     stop = threading.Event()
     received = []
+    options = getattr(request, "param", {})
     bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
     bus.bind(("testcan0",))
     bus.setblocking(False)
@@ -127,6 +128,8 @@ def firmware(runtime):
 
     def emulate():
         control, motion = 2, 6
+        reporting = not options.get("silent", False)
+        teaching = options.get("teaching", 2)
         q = [.1, .5, -.5, .2, .2, .2]
         encoded = [round(x * 180000 / math.pi) for x in q]
         while not stop.is_set():
@@ -139,15 +142,22 @@ def firmware(runtime):
                 received.append((can_id, data))
                 if can_id == 0x4AF and size == 1 and data[0] == 1:
                     version = bytearray(88)
-                    version[:8], version[60:68] = b"H-V1.2-1", b"S-V1.9-1"
+                    version[:8] = b"H-V1.2-1"
+                    version[60:68] = options.get("version", b"S-V1.9-1")
                     for i in range(0, 88, 8):
                         send(0x4AF, version[i:i+8])
                 elif can_id == 0x151:
                     control, motion = data[0], data[1]
+                elif can_id == 0x470:
+                    reporting = data[0] == 0xFC
+            if not reporting:
+                stop.wait(.003)
+                continue
             for i in range(3):
                 send(0x2A5+i, struct.pack(">ii", *encoded[i*2:i*2+2]))
             send(0x2A8, bytes([0, 0, 0, 0, 0, 0, 64, 0]))
-            send(0x2A1, bytes([control, 0, motion, 2, 0, 0, 0, 0]))
+            if not options.get("missing_status", False):
+                send(0x2A1, bytes([2 if teaching == 1 else control, 0, motion, teaching, 0, 0, 0, 0]))
             for i in range(6):
                 send(0x251+i, struct.pack(">hhi", 0, 0, round(q[i]*1000)))
                 send(0x261+i, bytes([0, 0, 0, 0, 0, 64, 0, 0]))
@@ -207,7 +217,7 @@ def test_driver_failure_is_not_reported_as_ready(runtime):
     process, _ = launch()
     assert process.wait(timeout=15) != 0, evidence()
     assert pid_file.exists()
-    assert "CAN receive stream did not become ready" in evidence()
+    assert "expected ('S-V1.9-0', 'S-V1.9-1'), received ''" in evidence()
     assert "Driver exited" in evidence()
 
 
@@ -219,3 +229,45 @@ def test_duplicate_namespace_rejected_before_driver_start(runtime):
         assert process.wait(timeout=8) != 0, evidence()
     assert not pid_file.exists(), evidence()
     assert "already owns ROS namespace" in evidence()
+
+
+@pytest.mark.parametrize("firmware", [{"silent": True}], indirect=True)
+def test_silent_follower_startup_and_full_native_restart(runtime, firmware):
+    from robot_application_toolkit.ros_state import RosRobotClient
+    launch, pid_file, evidence, close = runtime
+    previous_pid = None
+    for _ in range(2):
+        process, _ = launch()
+        with RosRobotClient(namespace="/piper") as client:
+            wait_for(lambda: client.info(), evidence)
+            current = wait_for(lambda: client.state(), evidence)
+            assert current["connected"] and current["enabled"] and not current["errors"], current
+        pid = int(pid_file.read_text())
+        assert running(pid) and pid != previous_pid
+        assert process.poll() is None
+        close()  # Native exit enters silent Leader; the next launch must recover.
+        assert not running(pid)
+        previous_pid = pid
+    followers = [i for i, (ident, data) in enumerate(firmware) if ident == 0x470 and data[0] == 0xFC]
+    assert len(followers) == 2
+    for start, end in zip([0, followers[0]+1], followers):
+        assert any(ident == 0x4AF for ident, _ in firmware[start:end])
+
+
+@pytest.mark.parametrize("firmware,reason,allowed", [
+    ({"silent": True, "teaching": 1}, "Physical teaching", {0x4AF, 0x470}),
+    ({"teaching": 1}, "Physical teaching", set()),
+    ({"silent": True, "missing_status": True}, "fresh CAN status", {0x4AF, 0x470}),
+    ({"silent": True, "version": b"S-V0.0-0"}, "expected ('S-V1.9-0'", {0x4AF}),
+], indirect=["firmware"])
+def test_bootstrap_never_enables_or_moves_without_verified_feedback(runtime, firmware, reason, allowed):
+    launch, pid_file, evidence, _ = runtime
+    process, _ = launch()
+    assert process.wait(timeout=15) != 0, evidence()
+    assert reason in evidence()
+    assert not running(int(pid_file.read_text()))
+    assert {ident for ident, _ in firmware} <= allowed, firmware
+    # In particular no end-teaching/reset, mode, enable, gripper or target frames.
+    for ident, data in firmware:
+        if ident == 0x470:
+            assert data == bytes([0xFC, 0, 0, 0, 0, 0, 0, 0])

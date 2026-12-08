@@ -1,5 +1,5 @@
 # Commissioned arm_2 / gripper_with_wrench tracking profile.
-# Hardware evidence and limits: docs/tcp-highspeed-validation.md.
+# Hardware evidence, limits and history: docs/validation.md.
 # Original calibration is unchanged; other arms/payloads need their own data.
 kp: [51.0, 120.0, 120.0, 24.0, 3.0, 2.5]
 kd: [4.0, 8.0, 10.0, 0.53, 0.30, 0.01]

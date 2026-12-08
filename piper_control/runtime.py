@@ -29,5 +29,14 @@ def serve_ros(controller, bridge):
         print(f"Piper ROS controller ready at {bridge.node.get_namespace()}", flush=True)
         stopped.wait()
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        # A terminal SIGINT can reach us directly and again via ros2 launch.
+        # Keep stop handlers installed throughout teardown so the second signal
+        # cannot interrupt DDS destruction or the native hold handoff.
+        try:
+            try:
+                bridge.close()
+            finally:
+                controller.close()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)

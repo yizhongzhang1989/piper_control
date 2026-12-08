@@ -1,21 +1,31 @@
 # 真机驱动与生命周期
 
 真机适配层通过 ROS 2 接入现有 `piper_x_driver`，没有重写 SocketCAN、MIT
-控制律、重力和摩擦补偿。内环为 200 Hz，补偿及标定参数直接读取所选工作空间。
-当前机械臂为 `arm_2`，CAN 为 `can1`，末端为 `gripper_with_wrench`。
+控制律、重力和摩擦补偿。内环为 200 Hz，补偿及标定参数读取所选配置文件。
+默认配置身份为 `piper`、namespace 为 `/piper`、CAN 为 `can1`，末端为
+`gripper_with_wrench`；下文 `arm_2` 为历史实测和标定来源。
+第一次接入电脑或更换转换器，先按 [USB-CAN 首次配置](usb-can-setup.md)
+完成系统驱动、固定命名与 1 Mbps 接口配置，再启动机器人。
 
-`HardwareBackend(workspace, arm_id='arm_2', launch_driver=False)` 默认只连接已经
-运行的驱动。`launch_driver=True` 先发现现有反馈，必要时启动指定工作空间中
-编译好的驱动；重新启动 API 会重新连接该驱动。它没有读取摄像头或启动其它臂。
-正常真机启动建议始终传 `--launch-driver`，该选项会复用已运行驱动并恢复 MIT
-控制模式。仅连接时不会主动切换模式；若原驱动处于固件位置保持模式，调用通用
-enable 接口后再发送运动。使用标准 ROS action 需安装 `ros-humble-control-msgs`；
+`HardwareBackend(config=FILE, launch_driver=False)` 默认只连接已经运行的驱动。
+统一 `control.launch.py backend:=hardware` 默认启动或复用所选配置对应的原生驱动，
+重新启动控制器会核对反馈并连接该驱动，不自动恢复故障或运动；
+`start_driver:=false` 仅附着已有驱动。它不会读取摄像头或启动其它机械臂。
+使用标准 ROS action 需安装 `ros-humble-control-msgs`；
 本机可用 `bash scripts/install_ros_extras.sh` 安装到用户目录，再 source env.sh。
 
 上游驱动启动后自动使能，并用**实测关节位置**初始化 MIT 支撑；没有自动归零。
 适配层连接已有 MIT 保持时继承驱动的原目标；不会以实测位置覆盖正在保持的目标。
-驱动没有“只读启动”参数，因此只读检查应通过原始 CAN 接收或单独监测工具完成，
-不应启动该驱动。
+被动检查可使用 `tools/probe_can.py`；原生只读入口为
+`ros2 launch piper_control driver.launch.py startup_mode:=observe`，按需要传入 `config`。
+只读模式不会发送 CAN 控制帧，也不会为取得反馈而切换设备模式。
+
+显式硬件启动支持上次驱动退出后留下的静默 Leader 状态：先短暂观察已有反馈，
+核对 `S-V1.9-0` / `S-V1.9-1` 固件，再发送一次 Follower 链路配置，等待完整新鲜
+状态和关节反馈后进入正常初始化。不会以固件版本响应代替关节反馈。已检测到物理
+示教时拒绝配置；恢复反馈后若发现按钮仍在示教，同样拒绝使能和运动，不结束示教。
+固件不匹配、无响应或反馈不完整仍启动失败。observe / prepare / controlled 入口
+不执行此自动链路配置，继续保持各自的被动与显式接管契约。
 
 ## 位置控制参数
 
@@ -34,7 +44,7 @@ J4 的基础参数由旧 profile 的 `kp=64, kd=2.12` 改为 `32/0.53`，其余�
 旧 J4 参数通过过轨迹终点检查，却在静止保持时出现持续振荡；本次经单变量试验
 调整，并增加原始 CAN 速度、电流和运动后保持检查。原自适应刚度仍启用，在本次
 姿态下 J4 实际增益约为 `kp=96, kd=0.918`，不能把基础值当成最终下发增益。
-单变量试验、音频比较及其限制见 [J4 诊断说明](j4-vibration.md)。
+单变量试验、音频比较及其限制见 [历史记录](validation.md#历史证据)。
 
 J1–J3 的位置增益继续用于减小稳态偏差；低速位置控制保持关闭摩擦前馈，以改善
 黏滑。原重力、摩擦模型及标定仍然保留。默认 profile 写入本仓库 YAML，服务每次
@@ -59,7 +69,7 @@ J1–J3 的位置增益继续用于减小稳态偏差；低速位置控制保持
 不能作为直接目标模式的最大速度验收：
 以 `0.05 rad/s` 上限完成的 10 项真机运动复验通过，最大终点
 误差 `0.00955 rad`，记录的运动采样速度峰值 `0.113 rad/s`；各轮实测结果与
-对应参数见 [验证记录](validation.md)。旧参数的终点通过记录不能代替静止复验。
+对应参数见 [历史记录](validation.md#历史证据)。旧参数的终点通过记录不能代替静止复验。
 
 ## 被动静止验收
 
@@ -127,13 +137,12 @@ ROS 适配层。全过程保留 MIT 模式，不发送固件关节位置指令�
 正常使用示例（复用现有安装）：
 
 ```bash
-source scripts/env.sh
-python -m piper_control --backend hardware --config config/piper.yaml \
-  --launch-driver --ros --port 8088
+source install/setup.bash
+ros2 launch piper_control control.launch.py backend:=hardware
 ```
 
 构建仓库内的修订驱动仅供下一次有计划启动使用；不要在运行中的机械臂上热替换 CAN
-控制进程。原始 `~/Documents/Piper_workspace` 未修改。
+控制进程。
 
 修订驱动还会在丢失新鲜 CAN/MIT 确认时清除 `mit_ready`，同模式服务也重新检查
 固件状态。这个修复防止旧就绪标志被误用，不代表它能解除固件示教状态。
@@ -159,13 +168,13 @@ PDF 第 25–26 页规定：绿灯常亮表示轨迹录制，绿灯闪烁表示�
 [厂商说明](https://github.com/agilexrobotics/piper_sdk/issues/66#issuecomment-3162642963)
 明确写明“令机械臂立刻掉电”，随后需至少两次使能。持续发送 MIT 也不能保证跨
 复位保持姿态。2026-11-26 调试中已实际发生复位后移动，用户确认稳定且无碰撞；
-见[记录](hardware-recovery-2026-11-26.json)。需要这类恢复时，必须先提供电机
+见[历史记录](validation.md#历史证据)。需要这类恢复时，必须先提供电机
 失能也不会下落的物理支撑；通用 API 不自动发送该复位指令。
 
 ## 构建与保持进程维护
 
 ```bash
-PIPER_BUILD_TESTING=ON bash scripts/build_vendor.sh --parallel-workers 2
+PIPER_BUILD_TESTING=ON bash scripts/build_ros.sh --parallel-workers 2
 source install/setup.bash
 ```
 

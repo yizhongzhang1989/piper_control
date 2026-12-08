@@ -6,7 +6,9 @@ Python 控制入口使用 `--config FILE`。省略时使用本目录默认文件
 
 - `id`：内部配置身份，默认 `piper`。
 - `namespace`：原生与统一 ROS 接口共用，默认 `/piper`。
-- `can_port`：本机默认 `can1`。
+- `can_port`：Linux SocketCAN 接口名，默认 `can1`，也可使用系统已配置的固定名称。
+  首次接入、更换转换器或多接口绑定见 [USB-CAN 首次配置](../docs/usb-can-setup.md)。
+  该字段不是 USB 序列号、串口路径或机器人唯一身份。
 - `end_effector`、`kp`、`kd`、重力和摩擦参数：沿用驱动配置格式与校验。
 - `profiles/`：上层控制策略；默认 position_control，可显式选择 tcp_tracking。
 - `calibration/`：已保存的设备模型。arm_2 文件名记录原始标定来源，不决定运行身份。

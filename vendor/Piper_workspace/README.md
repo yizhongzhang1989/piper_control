@@ -1,78 +1,62 @@
 # Reused Piper X packages
 
 Source: <https://github.com/madderscientist/Piper_workspace>, commit
-`b206698c25e946efc22a47c8d62edd8f2e01d781` (local snapshot 2026-11-25).
+`b206698c25e946efc22a47c8d62edd8f2e01d781` (snapshot 2026-11-25).
 
-Only the existing driver, its interfaces, robot description, gravity calibration,
-and friction calibration packages are included. Cameras, insertion tasks,
-teaching controllers, and the original dashboard are not included.
-`SHA256SUMS` records the original upstream snapshot; `SHA256SUMS.patched` records
-the shipped version. Historical patches and current integration changes are documented below. The original
-`~/Documents/Piper_workspace` remains untouched.
+The shipped packages are the driver, interfaces, robot description, gravity and
+friction calibration. Cameras, insertion tasks, teaching controllers and the
+upstream dashboard are not included. `SHA256SUMS` records the original snapshot;
+`SHA256SUMS.patched` records the current shipped source and resources. Historical
+standalone patches have already been applied and retired; use Git history to
+inspect changes, not to apply them again to this tree.
 
-`../../config/piper.yaml` and the matching `../../config/calibration/` files are
-the actual local can1 arm configuration. Calibration is specific to this arm and
-end-effector assembly; configure another physical arm with its own parameters.
-The upstream calibration commands remain available after building these packages.
+Licensing follows each package's package.xml: driver Apache-2.0/MIT, interfaces
+Apache-2.0, description MIT, calibration packages Apache-2.0. Mesh notices are in
+src/piper_description/LICENSE; the dynamics model MIT notice remains in
+src/piper_x_driver/piper_x_driver/gravity.py. Model provenance:
 
-Licensing follows each package's `package.xml`: driver Apache-2.0/MIT, interfaces
-Apache-2.0, description MIT, calibration packages Apache-2.0. Upstream mesh license
-is retained at `src/piper_description/LICENSE`; the dynamics model MIT notice is
-retained in `src/piper_x_driver/piper_x_driver/gravity.py`. Model provenance:
+- piper_ros humble `017ffefa64511bc6325bd77ddc4e16065c152051` (RosenYin, MIT).
+- agx_arm_urdf `680fa925cd00db7e2628563d2edc5540963045de` (aalicecc, MIT).
 
-* piper_ros humble `017ffefa64511bc6325bd77ddc4e16065c152051` (RosenYin, MIT).
-* agx_arm_urdf `680fa925cd00db7e2628563d2edc5540963045de` (aalicecc, MIT).
+## Build and configuration
 
-Build from the repository root with `bash scripts/build_ros.sh`; source the root
-`install/setup.bash`. Public launch entry points accept a single `config:=FILE`.
-FleetConfig still accepts a directory for upstream tool compatibility.
+Build from the Piper repository root with `bash scripts/build_ros.sh` and source
+that workspace's install/setup.bash. There is no separate vendor build/install
+workflow. Public launch entry points accept one `config:=FILE`; the default is
+`../../config/piper.yaml`. Calibration paths are relative to that YAML. Another
+physical arm needs its own calibration. FleetConfig still accepts a directory
+for native tools and tests; examples live in `../../config/examples`.
 
-## Optional persistent position hold patch
+The description resources, calibration packages, diagnostic helpers and their
+tests remain public native capabilities. They are retained even when the main
+controller does not import them directly. Do not remove their source CAD or
+license provenance merely because runtime URDFs reference generated meshes.
 
-`patches/position_hold_on_timeout.patch` is the complete four-file diff against
-the pinned source. It adds a default-false, read-only ROS parameter
-`position_hold_on_timeout`. When enabled, startup latches the measured joint
-pose; a stale MIT command retains its last position/gains and zeros velocity and
-extra torque while gravity/friction compensation continues. Stale Cartesian MIT
-commands latch measured joint position instead. No firmware mode switch occurs.
-The flag and active timeout state are published in `control_state` JSON.
-
-The original default-false behavior and shutdown-to-drag semantics remain
-unchanged. Do not terminate or hot-swap an active driver to apply this patch.
-Legacy running drivers use the API's separate ROS-only guardian instead.
-
-## Fresh MIT readiness patch
-
-Apply `patches/fresh_mit_readiness.patch` after the position hold patch. It clears
-`mit_ready` when fresh CAN/MIT acknowledgement is lost or a hardware check fails.
-The same-mode MIT service checks current feedback before taking its idempotent
-branch. This fixes a stale status flag; it does not fix a firmware teaching latch
-or make mode recovery safe across motor power loss. The original retry frequency
-and teaching-end commands are unchanged.
-
-All eight existing/new C++ tests passed against a MockArm, including fixed-pose
-timeout retention, continued compensation, no mode writes, and command resumption.
-The readiness regression also covers loss, recovery, errors, and ROS service calls.
-The example arm configurations are included solely to keep the original tests
-reproducible. Build and verify with:
+From this directory, verify the shipped snapshot without starting devices:
 
 ```bash
-PIPER_BUILD_TESTING=ON ../../scripts/build_vendor.sh --parallel-workers 2
 sha256sum --check SHA256SUMS.patched --status
-ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1 PIPER_CONFIG_DIR="$PWD/../../config/examples" ../../build/piper_x_driver/test_cpp_driver
 ```
 
-## Instance isolation and controlled startup
+Set `PIPER_BUILD_TESTING=ON` for the root build to compile native tests. SocketCAN
+integration tests require a private virtual CAN network; see
+[controlled startup](../../docs/controlled-startup.md). No build step starts an arm.
 
-The driver resolves bilateral teaching topics/services relative to its own ROS
-namespace. A station may explicitly remap a pair to a shared teaching group;
-unrelated arms do not share a global teaching channel by default.
+## Current integration behavior
 
-Controlled startup computes its initial MIT hold in the motor encoder coordinate
-when available, as physical-button recovery already does. Joint-angle feedback
-remains the input to gravity and kinematics. Both feedback coordinates remain
-bounded during transfer; using the motor coordinate does not relax stationary,
-freshness, ownership, transmit confirmation or displacement checks. Regression
-tests cover distinct encoder offsets, stable first output, and missing, invalid
-or independently moving motor feedback. Startup remains inactive until an
-explicit owned transaction is completed; it never enables a disabled motor.
+The optional position_hold_on_timeout parameter preserves the last MIT position
+and gains on command timeout, with zero velocity and extra torque. Gravity and
+friction compensation continue. The unified control launch enables persistent
+hold; it does not depend on Dashboard lifetime. Fresh feedback is required for
+MIT readiness; firmware teaching is not cleared simply to initialize control.
+
+Bilateral teaching names are relative to each robot namespace. A station may
+explicitly remap a pair to a shared teaching group. The module does not select a
+ROS domain or give unrelated arms a shared global teaching channel.
+
+Controlled startup seeds its MIT hold in motor encoder coordinates when present;
+joint-angle feedback remains the gravity and kinematics input. Both coordinates
+remain bounded through transfer. This does not relax ownership, freshness,
+stationarity, transmit confirmation or displacement checks. Observe/prepare are
+passive; controlled startup requires an explicit transaction and never enables a
+disabled motor. Normal MIT startup remains a separate explicit hardware mode.

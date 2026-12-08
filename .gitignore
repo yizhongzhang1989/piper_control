@@ -10,10 +10,4 @@ dist/
 .runtime/
 config/local/
 *.log
-vendor/**/install/
-vendor/**/log/
-vendor/**/config/arms/*.yaml.lock
-
-# Compatibility snapshot for a driver started before the config migration.
-/vendor/Piper_workspace/config
 /config/**/*.lock

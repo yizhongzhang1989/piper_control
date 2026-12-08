@@ -1,6 +1,9 @@
 # 通用机械臂接口 v1
 
-仿真与真机运行同一套控制器和接口。默认服务地址为 `http://127.0.0.1:8088`，交互式请求格式见 `/docs`，机器可读定义见 `/openapi.json`。上层通过 `/api/info` 获取关节名称、限位、TCP 配置和能力，不需要在代码中判断机器人型号。
+仿真与真机运行同一套控制器。默认提供 `/piper/control` ROS 事务与状态 topic；
+Dashboard 后台直接使用 ROS。下文 REST 路径是 Dashboard 浏览器 API 及显式
+`--http-port` 兼容服务共用的请求格式，默认控制器不监听 8088。浏览器后端的
+交互式定义见 `/docs`，机器可读定义见 `/openapi.json`。上层通过 info 获取能力。
 
 ## 单位、坐标与时间
 
@@ -40,7 +43,7 @@ TCP 固定变换由启动参数确定。默认是上游驱动原始 `link6` 坐�
 任务状态为 `running`、`succeeded`、`cancelled` 或 `aborted`。`progress=1` 表示指令轨迹已走完，可能仍等待机械臂稳定。默认要求所有关节的终点误差不超过 0.01 rad、速度不超过 0.02 rad/s，并连续保持 0.15 s；位置或速度再次超限会重新计时。缺失或无效的速度反馈不能判定成功。轨迹结束后额外等待最多 5 s；这些参数分别由 `--goal-tolerance`、`--goal-velocity-tolerance`、`--goal-settle-time`、`--goal-timeout` 配置，并在 `/api/info` 中报告。
 
 `--goal-velocity-window` 默认为 0，沿用瞬时速度判据；设为 `0..5 s` 内的正值时，
-以完整窗口内逐轴、按采样时间加权的速度 RMS 判定停稳。推荐启动脚本使用 1 s 窗口。
+以完整窗口内逐轴、按采样时间加权的速度 RMS 判定停稳。
 不完整窗口、无效速度或超过反馈超时的采样间断不能视作静止；新任务重新建立窗口。
 窗口长度与持续到位时间之和必须不超过 `goal_timeout`。运动状态中的 `settling_speed`
 为实际使用的最大轴速度或 RMS，窗口尚未有效时为 `null`。`state.velocities` 始终保留
@@ -269,11 +272,12 @@ schema 9 的停止保留末次增益和恢复锁。显式恢复重新建立监�
 最后下发的位置；含不限速轴的关节／位姿流捕获实测当前位置保持。目标速度归零。
 WebSocket 断开同样由此看门狗处理。反馈丢失、硬件错误或运动中失能会中止任务。
 
-生产端应以稳定频率发送最新目标，例如 50–100 Hz，频率应高于超时倒数并留出调度余量。WebSocket 发送下一条前读取上一条应答，避免在网络中积压过时目标；HTTP 也应避免并行排队旧指令。此接口没有生产者时间戳、序号或多客户端控制权租约，故每台机器人使用一个运动指令生产者。Dashboard 和外部控制器共用同一控制器，调试时也应协调发送权。Python、HTTP、ROS 和操作系统调度不提供硬实时保证。
+生产端应以稳定频率发送最新目标，例如 50–100 Hz，频率应高于超时倒数并留出调度余量。WebSocket 发送下一条前读取上一条应答，避免在网络中积压过时目标；HTTP 也应避免并行排队旧指令。实时目标没有生产者时间戳或序号，不能消除上游排队产生的延迟。Dashboard 和外部控制器共用同一控制权租约；持有租约时，无令牌的标准 ROS 运动接口不能覆盖该生产者。具体规则见 [控制权租约](control-lease.md)。Python、HTTP、ROS 和操作系统调度不提供硬实时保证。
 
 ## ROS 2 标准接口
 
-启动时增加 `--ros`，在 `/piper` 命名空间开放：
+默认 launch 在 `/piper` 命名空间开放 ROS；`/<namespace>/control` 事务服务提供
+携带租约、实例身份和请求 ID 的完整控制接口。另提供以下标准接口：
 
 | 名称 | 类型 | 作用 |
 | --- | --- | --- |
@@ -291,21 +295,34 @@ WebSocket 断开同样由此看门狗处理。反馈丢失、硬件错误或运�
 
 ## Python 客户端与错误
 
-```python
-from piper_control.client import RobotClient
+以下为显式的小幅运动示例；先确认所连接的是目标机械臂。长流程须持续续租，
+本例使用 30 秒租约覆盖单次 2 秒规划与默认到位等待：
 
-with RobotClient("http://127.0.0.1:8088") as robot:
+```python
+from robot_application_toolkit.ros_state import RosRobotClient
+
+with RosRobotClient(namespace="/piper") as robot:
     info = robot.info()
-    robot.enable()
-    target = robot.state()["positions"]
-    target[0] += 0.01
-    motion = robot.movej(target, duration=2.0)
-    robot.wait(motion)
+    robot.acquire_control("explicit_joint_example", ttl_s=30)
+    try:
+        robot.enable()
+        target = robot.state()["positions"].copy()
+        target[0] += 0.01
+        motion = robot.movej(target, duration=2.0)
+        robot.wait(motion)
+    finally:
+        try:
+            robot.stop()
+        finally:
+            robot.release_control()
 ```
 
-`RobotClient` 同样提供 `trajectory`、`movel`、`movec`、`servo_joints`、`servo_pose`、`servo_twist`、`stop`、`disable`。`wait` 遇到取消、中止或客户端超时会抛出异常。关闭客户端或等待超时不会自动取消服务器上已提交的规划运动；需明确调用 `stop`。
+`RosRobotClient` 同样提供 `trajectory`、`movel`、`movec`、`servo_joints`、`servo_pose`、`servo_twist`、`stop`、`disable`。`wait` 遇到取消、中止或客户端超时会抛出异常。关闭客户端或等待超时不会自动取消服务器上已提交的规划运动；需明确调用 `stop`。
 
-HTTP 参数错误、不可达和超限为 422；机器人未使能、反馈失效、已有运动或并发命令变化为 409；未知任务 ID 为 404。错误正文为 `{"detail":...}`，Pydantic 请求校验错误的 `detail` 为结构化列表。控制器拒绝的命令不会提交为新轨迹。
+HTTP 兼容服务中的参数错误、不可达和超限为 422；机器人未使能、反馈失效、已有运动或并发命令变化为 409；未知任务 ID 为 404。错误正文为 `{"detail":...}`，Pydantic 请求校验错误的 `detail` 为结构化列表。控制器拒绝的命令不会提交为新轨迹。
+
+Dashboard 的 ROS 网关将控制器事务拒绝作为 409 返回；请求 schema 错误仍为 422。
+ROS 客户端不会在未知结果时自动重试或回退 HTTP。
 
 ## 工具 TCP、参考坐标与夹爪
 
@@ -432,7 +449,8 @@ Dashboard 包含开合和读取宽度、工具平移/旋转、以当前 TCP 定�
 
 夹爪零位需要 `confirm_supported:true` 和 `confirm_closed_unloaded:true`，表示已完成可靠支撑与空载物理闭合；不是自动移动命令。电机必须已失能。流程复用原设备永久零位服务，不自动关闭悬空机械臂电机、不自动使能，设备写入提交后不能取消。
 
-Python 客户端提供同名 settings、保存恢复及 calibration 方法。原算法、实测记录与未执行的实物操作见 [dashboard 验证](dashboard-development.md)。
+Python 客户端提供同名 settings、保存恢复及 calibration 方法。
+界面能力见 [Dashboard](dashboard.md)，实物验证范围与历史记录见 [验证说明](validation.md)。
 
 ## 保持目标的 TCP 状态
 
@@ -704,7 +722,5 @@ completed / aborted`、转换时间、错误、原状态和监测证据。停止
 首次请求需要独立观察到的六轴原生报文，恢复使用原事务 ID；持久化、停止、
 反向返回和重启核对见[成对保持刚度契约](paired-holding-stiffness.md)。
 
-本次逐帧阻尼补充的软件验证：相关增益事务 191 项通过、2 项独立 DDS 用例按
-默认条件跳过；新增监测用例单独 14 项通过、1 项 DDS 默认跳过；旧阻尼与首次
-重连检查 70 项通过。测试范围有重叠，不合并计数。显式隔离 DDS 运行的新监测
-停止／恢复用例通过；使用注入设备反馈，没有证明真机阻尼效果或停止距离。
+这些可选能力的测试覆盖范围和实物限制集中记录在 [验证说明](validation.md)。
+注入设备反馈的 DDS 检查不证明真机阻尼效果或停止距离。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline BRIO tool tracking for record_tcp_motion.py output (960x540 video).
+"""Offline BRIO tracking for legacy report.json/camera.avi captures (960x540).
 The fixed ROI is specific to this commissioning camera; inspect the feature image.
 This script never sends robot commands.
 """

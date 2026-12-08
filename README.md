@@ -6,6 +6,10 @@ AgileX Piper X 控制器：原生 CAN 驱动、统一控制服务和独立 Dashb
 
 ## 启动
 
+第一次在电脑上接入 USB-CAN，先完成 [USB-CAN 首次配置](docs/usb-can-setup.md)：
+确认驱动和接口、设置固定名称、启用 1 Mbps，再将接口名写入 `can_port`。
+这些是电脑／工位部署步骤；普通 launch 不负责安装驱动或自动识别转换器后面的机器人。
+
 已安装 Python 依赖、ROS 2 Humble、`control_msgs` 和公共
 `robot_application_toolkit` ROS 包后，构建一次：
 
@@ -63,7 +67,7 @@ ros2 launch piper_control dashboard.launch.py dashboard_port:=8090
 浏览器首次操作自动申请控制权，定时续约；关闭页面释放，异常断线到期保持。
 读取页面不使能或申请控制权，未知结果不自动重发。退出网页不关闭控制器。
 
-旧 HTTP SDK 仅作为显式兼容入口：`python -m piper_control --http-port 8088 --ros`。
+旧 HTTP 服务仅作为显式兼容入口：`python -m piper_control --http-port 8088 --ros`。
 普通 launch 无 `port` 参数；网页端口只用于浏览器访问。
 
 结束整个 control launch 会停止上层控制服务和它启动的网页。原生驱动在独立进程中
@@ -90,11 +94,11 @@ ros2 launch piper_control dashboard.launch.py dashboard_port:=8090
 | `scripts/` | 构建、环境与安装脚本；统一输出到根目录 build/install/log |
 | `tools/` | 显式执行的诊断、记录和实验分析工具 |
 | `tests/` | 单元、仿真、隔离 DDS 与私有虚拟 CAN 测试 |
-| `docs/` | 接口、控制设计、实测证据和已知限制 |
+| `docs/` | 当前接口、控制设计、部署指南和验证边界 |
 
 ROS `package.xml`、`CMakeLists.txt` 和 Python `pyproject.toml` 在仓库根目录。
 colcon 与 wheel 安装均携带配置、网页和模型。没有源码时使用安装内资源。
-`build_vendor.sh` 仅兼容转发到统一构建；`start.sh` 是 headless CLI 便利入口。
+统一构建使用 `scripts/build_ros.sh`，启动使用 ROS launch；旧的重复脚本入口已移除。
 
 ## 开发
 
@@ -106,14 +110,13 @@ source install/setup.bash
 .venv/bin/python -m pytest tests -q
 ```
 
-工具库 Python 依赖需先安装。没有 ROS 时可在源码目录使用
-`.venv/bin/python -m piper_control --backend sim`；同样支持 `--config FILE`。
+工具库 Python 依赖需先安装；默认 headless 入口需要 ROS 环境，同样支持 `--config FILE`。
 源码外的校准仿真需要已安装的 `piper_x_driver` Python 包。
 
 [接口与诊断](docs/usage.md) · [API](docs/api.md) · [硬件与已知限制](docs/hardware.md) ·
 [控制权租约](docs/control-lease.md) · [受控启动](docs/controlled-startup.md) ·
-[直接关节目标](docs/direct-joint-target.md) · [TCP 验证记录](docs/tcp-highspeed-validation.md)
+[直接关节目标](docs/direct-joint-target.md) · [Dashboard](docs/dashboard.md) · [验证范围](docs/validation.md)
 
 默认标定来源于当前 can1 设备，另一台机械臂须配置自身标定。
-历史实测记录不表示重构后已重新验收真机；本轮结构迁移与验证范围见
-[结构说明](docs/repository-layout.md)。
+历史记录保留在 Git 历史，当前运行结果放入本地 `.runtime/`。
+目录维护规则见 [结构说明](docs/repository-layout.md)，实物验收范围见验证文档。

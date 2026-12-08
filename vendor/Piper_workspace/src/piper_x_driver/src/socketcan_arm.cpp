@@ -98,9 +98,10 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
     open_and_configure_socket();
     rx_thread_ = std::thread(&SocketCanArm::rx_loop, this);
 
-    // Wait for receive stream to become active (up to 2.0 s).
-    const double stream_deadline = mono_now() + 2.0;
-    {
+    // Passive/adoption access must never configure the arm to obtain feedback.
+    // Control startup can encounter a silent Leader after shutdown_to_drag().
+    if (access_ != Access::Control) {
+      const double stream_deadline = mono_now() + 2.0;
       std::unique_lock<std::mutex> lock(rx_mu_);
       while (rx_frame_counter_ == 0) {
         if (mono_now() >= stream_deadline) {
@@ -123,15 +124,14 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
       return;
     }
 
-    // Observe physical ownership before the legacy control path's first write.
-    // Never end a native teaching session as an initialization side effect.
-    const double status_deadline = mono_now() + 1.5;
-    while (!snapshot().status.has_value()) {
-      if (mono_now() >= status_deadline) throw std::runtime_error("Fresh status required before control initialization");
+    // Let an existing status stream declare physical ownership before writing.
+    // Silence is not permission to enable/move: first identify the firmware,
+    // restore its Follower reporting role, then require fresh measured feedback.
+    const double status_deadline = mono_now() + 0.2;
+    while (!snapshot().status.has_value() && mono_now() < status_deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     require_control();
-    send_frame(encode_leader_follower_config(0xFC));
 
     // Query and verify firmware (S-V1.9-0 / S-V1.9-1), up to 4 attempts.
     std::string sw_version;
@@ -167,13 +167,22 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
         channel_ + ": expected ('S-V1.9-0', 'S-V1.9-1'), received '" + sw_version + "'");
     }
 
+    // Leader/Follower is the reporting/linkage role, distinct from 0x150
+    // teaching and 0x151 motion mode. Do not send enable, target, reset, or
+    // end-teaching commands before the recovered status has been checked.
+    send_frame(encode_leader_follower_config(0xFC));
+
     // Wait up to 1.5 s for complete fresh feedback, without reclaiming teaching.
     const double wait_until = mono_now() + 1.5;
-    while (mono_now() < wait_until) {
+    while (true) {
+      require_control();
       const Feedback sample = snapshot();
       if (sample.status.has_value() && sample.position.has_value() && fresh(sample.age)) {
         require_control();
         break;
+      }
+      if (mono_now() >= wait_until) {
+        throw std::runtime_error(channel_ + ": fresh CAN status and joint feedback required after Follower configuration");
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }

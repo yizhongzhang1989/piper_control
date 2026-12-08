@@ -57,7 +57,7 @@ def ros_driver(tmp_path):
 
     identity = 'firmware_test_' + uuid.uuid4().hex
     namespace = '/' + identity
-    config_dir = tmp_path / 'config' / 'arms'
+    config_dir = tmp_path / 'config'
     config_dir.mkdir(parents=True)
     fake = RawFirmware()
     fake.declared_gain_feedback = False
@@ -65,8 +65,9 @@ def ros_driver(tmp_path):
     fake.native.update(mit_target_kp=retained_kp, mit_target_kd=retained_kd)
     gain_messages = []
     generations = []
-    (config_dir/'test.yaml').write_text(yaml.safe_dump(dict(
-        namespace=namespace, can_port=identity, kp=fake.kp, kd=fake.kd, end_effector='none')))
+    config_path = config_dir / 'test.yaml'
+    config_path.write_text(yaml.safe_dump(dict(
+        id='test', namespace=namespace, can_port=identity, kp=fake.kp, kd=fake.kd, end_effector='none')))
     context = Context()
     rclpy.init(context=context, signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node(identity, context=context)
@@ -143,9 +144,9 @@ def ros_driver(tmp_path):
     thread.start()
     raw = None
     try:
-        raw = HardwareBackend(tmp_path, arm_id='test', launch_driver=False, timeout=3.)
+        raw = HardwareBackend(config_path, launch_driver=False, timeout=3.)
         assert fake.sent == [] and fake.modes == []  # Connecting has no command side effects.
-        yield SimpleNamespace(raw=raw, transport=FirmwareJointTransport(raw), fake=fake,
+        yield SimpleNamespace(raw=raw, config_path=config_path, transport=FirmwareJointTransport(raw), fake=fake,
                               node=node, topic=topic, lock=lock, timer=timer,
                               retained_gains=(retained_kp, retained_kd), gain_messages=gain_messages,
                               generations=generations)
@@ -285,7 +286,7 @@ def test_real_dds_declared_damping_keeps_literal_commands_through_reconnect(ros_
             wait_for(lambda:c.state()['holding_damping']['confirmed_kd']==held)
             c.close()
             with e.lock:before=len(e.gain_messages)
-            raw=HardwareBackend(tmp_path,arm_id='test',launch_driver=False,timeout=3.)
+            raw=HardwareBackend(e.config_path,launch_driver=False,timeout=3.)
             try:
                 assert raw.kd==held and raw.kp==kp
                 raw.command(raw.initial_target)

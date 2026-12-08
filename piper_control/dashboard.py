@@ -2,10 +2,13 @@
 
 import argparse
 import base64
+import signal
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+import uvicorn
 
 from robot_application_toolkit.control_transport import OPERATIONS, READS
 from robot_application_toolkit.ros_state import RosRobotClient
@@ -115,15 +118,27 @@ def create_dashboard(namespace="/piper"):
     return app
 
 
+class DashboardServer(uvicorn.Server):
+    def handle_exit(self, sig, frame):
+        # Terminal Ctrl+C and launch forwarding represent the same shutdown.
+        # A duplicate SIGINT must not skip the lifespan that closes ROS clients.
+        if self.should_exit and sig == signal.SIGINT:
+            return
+        super().handle_exit(sig, frame)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--namespace", default="/piper")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     args = parser.parse_args()
-    import uvicorn
-
-    uvicorn.run(create_dashboard(args.namespace), host=args.host, port=args.port)
+    server = DashboardServer(uvicorn.Config(create_dashboard(args.namespace),
+                                           host=args.host, port=args.port))
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass  # Uvicorn re-raises the captured signal after graceful cleanup.
 
 
 if __name__ == "__main__":
