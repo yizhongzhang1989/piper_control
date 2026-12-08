@@ -27,7 +27,9 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
 
     monkeypatch.setenv("ROS_DOMAIN_ID", "129")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    config = yaml.safe_load(Path("vendor/Piper_workspace/config/arms/arm_2.yaml").read_text())
+    fixture_config = Path(__file__).resolve().parents[1] / "config/piper.yaml"
+    config = yaml.safe_load(fixture_config.read_text())
+    config["namespace"] = "/arm_2"
     config["can_port"] = "fake_handoff"
     folder = tmp_path / "workspace/config/arms"
     folder.mkdir(parents=True)
@@ -35,7 +37,7 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
     original_config = (folder / "arm_2.yaml").read_bytes()
     for invalid in (-.01, 1.01, float("nan")):
         with pytest.raises(ValueError, match="friction_scale"):
-            HardwareBackend(tmp_path / "workspace", friction_scale=invalid)
+            HardwareBackend(folder / "arm_2.yaml", friction_scale=invalid)
     context = Context()
     rclpy.init(context=context, signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("fake_handoff_driver", namespace="/arm_2", context=context)
@@ -46,6 +48,7 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
     desired = actual.copy()
     desired[3] += .005  # Model a steady PD error; handoff must not compound it.
     received = []
+    received_gains = {}
     teaching = [False]
     persistent = [False]
     service_calls = []
@@ -76,6 +79,7 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
 
     def command(msg):
         received.append((time.monotonic(), list(msg.position), list(msg.velocity)))
+        received_gains.update(kp=list(msg.kp), kd=list(msg.kd))
 
     node.create_subscription(MitCommand, "command/mit", command,
                              QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
@@ -97,7 +101,10 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
                                    "position_hold_on_timeout": persistent[0],
                                    "gravity_scale_applied": config.get("gravity_scale", 1.),
                                    "friction_scale_applied": friction[0],
-                                   "mit_target": received[-1][1] if received else actual})
+                                   # Match a real driver before its first external target.
+                                   "mit_target": received[-1][1] if received else None,
+                                   "mit_target_kp": received_gains.get('kp') if received else None,
+                                   "mit_target_kd": received_gains.get('kd') if received else None})
         control_pub.publish(control)
 
     node.create_timer(.01, feedback)
@@ -107,7 +114,7 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
     thread.start()
     backend = replacement = restarted = None
     try:
-        backend = HardwareBackend(tmp_path / "workspace", timeout=3)
+        backend = HardwareBackend(folder / "arm_2.yaml", timeout=3)
         backend.enable(True)
         assert backend.read()["command_ready"]
         time.sleep(.02)
@@ -136,7 +143,7 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
         time.sleep(.15)
         assert len(received) > before + 5
         assert all(q == desired and dq == [0.] * 6 for _, q, dq in received[before:])
-        replacement = HardwareBackend(tmp_path / "workspace", timeout=3)
+        replacement = HardwareBackend(folder / "arm_2.yaml", timeout=3)
         assert (session / "done").exists()
         assert replacement._last_target == desired
         assert all(q == desired for _, q, _ in received)
@@ -145,18 +152,18 @@ def test_target_handoff_and_runtime_profile_remain_continuous(tmp_path, monkeypa
         time.sleep(.03)
         profile = tmp_path / "position.yaml"
         profile.write_text("friction_scale: 0.0\n")
-        restarted = HardwareBackend(tmp_path / "workspace", launch_driver=True, timeout=3,
+        restarted = HardwareBackend(folder / "arm_2.yaml", launch_driver=True, timeout=3,
                                     **load_control_profile(profile))
         assert restarted.initial_target == desired
         assert restarted._last_target == desired
         assert configure_calls == [(config["end_effector"], config["gravity_scale"], -4.0)]
         assert restarted.read()["extra"]["friction_scale"] == {"requested": 0., "applied": 0.}
         restarted.close()
-        restarted = HardwareBackend(tmp_path / "workspace", launch_driver=True, timeout=3,
+        restarted = HardwareBackend(folder / "arm_2.yaml", launch_driver=True, timeout=3,
                                     friction_scale=0.)
         assert len(configure_calls) == 1  # Matching live configuration is not reapplied.
         restarted.close()
-        restarted = HardwareBackend(tmp_path / "workspace", launch_driver=True, timeout=3,
+        restarted = HardwareBackend(folder / "arm_2.yaml", launch_driver=True, timeout=3,
                                     **load_control_profile("source", folder / "arm_2.yaml"))
         assert configure_calls[-1][2] == pytest.approx(-4.0-config["friction_scale"])
         assert restarted.read()["extra"]["friction_scale"]["applied"] == pytest.approx(config["friction_scale"])

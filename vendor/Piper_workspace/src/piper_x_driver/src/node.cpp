@@ -43,8 +43,10 @@ DriverNode::DriverNode(
   bool create_default_timer)
 : rclcpp::Node("piper_x_driver", options)
 {
-  this->declare_parameter<std::string>("config_file", default_config_path());
-  fleet_ = std::make_unique<FleetConfig>(this->get_parameter("config_file").as_string());
+  this->declare_parameter<std::string>("config_file", "");
+  const auto configured_file = this->get_parameter("config_file").as_string();
+  fleet_ = std::make_unique<FleetConfig>(
+    configured_file.empty() ? default_config_path() : configured_file);
 
   const std::string ns = this->get_namespace();
   std::string default_arm;
@@ -391,9 +393,9 @@ void DriverNode::create_control_interfaces() {
     "command/gripper", realtime_qos,
     std::bind(&DriverNode::on_gripper_cmd, this, std::placeholders::_1));
   teaching_sub_ = this->create_subscription<std_msgs::msg::Bool>(
-    "/bilateral_teaching/active", realtime_qos,
+    "bilateral_teaching/active", realtime_qos,
     std::bind(&DriverNode::on_teaching, this, std::placeholders::_1));
-  teaching_start_client_ = this->create_client<std_srvs::srv::Trigger>("/bilateral_teaching/start");
+  teaching_start_client_ = this->create_client<std_srvs::srv::Trigger>("bilateral_teaching/start");
 
 }
 

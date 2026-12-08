@@ -15,7 +15,7 @@ import piper_control.backends.hardware as hardware
 def startup(tmp_path, monkeypatch):
     folder = tmp_path / "config/arms"
     folder.mkdir(parents=True)
-    config = dict(namespace="/fake_init", can_port="fake_initialization", end_effector="gripper_with_wrench",
+    config = dict(id="test_piper", namespace="/fake_init", can_port="fake_initialization", end_effector="gripper_with_wrench",
                   gravity_scale=1., kp=[17, 16, 15, 4, 3, 3], kd=[5.99, 6.06, 3.16, .53, .3, .08])
     (folder / "arm_2.yaml").write_text(yaml.safe_dump(config))
     clock = SimpleNamespace(now=1000., tick=lambda: None)
@@ -101,7 +101,7 @@ def startup(tmp_path, monkeypatch):
             self.tick()
             return SimpleNamespace(success=True)
 
-    return SimpleNamespace(Backend=Backend, workspace=tmp_path, clock=clock, actual=actual,
+    return SimpleNamespace(Backend=Backend, workspace=folder / "arm_2.yaml", clock=clock, actual=actual,
                            nominal=nominal, commands=commands, services=service_calls,
                            guardians=guardian_calls, instances=instances,
                            gains=gain_publications, guardian_gains=guardian_gains)
@@ -162,6 +162,36 @@ def test_restart_retains_logical_gains_before_every_first_publication(startup, l
         assert all(q == startup.nominal for _, q in startup.commands)
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize('launch_driver', [False, True])
+def test_native_start_without_external_target_accepts_null_gain_fields(startup, launch_driver):
+    startup.Backend.native_gains = dict(
+        mit_target=None, mit_target_kp=None, mit_target_kd=None,
+        position_hold_on_timeout=False,
+    )
+    requested_kp, requested_kd = [30.]*6, [2.]*6
+    backend = startup.Backend(startup.workspace, timeout=.3, launch_driver=launch_driver,
+                              kp=requested_kp, kd=requested_kd, friction_scale=0.)
+    try:
+        assert backend.initial_target == startup.actual
+        assert backend.kp == requested_kp and backend.kd == requested_kd
+        assert startup.guardian_gains and startup.gains
+        assert all(g == (requested_kp, requested_kd)
+                   for g in startup.gains + startup.guardian_gains)
+        assert all(q == startup.actual for _, q in startup.commands)
+    finally:
+        backend.close()
+
+
+def test_persistent_hold_with_null_target_and_gains_still_rejects_startup(startup):
+    startup.Backend.native_gains = dict(
+        mit_target=None, mit_target_kp=None, mit_target_kd=None,
+        position_hold_on_timeout=True,
+    )
+    with pytest.raises(TimeoutError, match='enabled persistent MIT hold has no valid target'):
+        startup.Backend(startup.workspace, timeout=.3, friction_scale=0.)
+    assert not startup.commands and not startup.guardians and not startup.services
 
 
 @pytest.mark.parametrize('bad', [None, [], [1.]*5, [True]*6, [float('nan')]*6,

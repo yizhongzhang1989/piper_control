@@ -7,10 +7,10 @@ Only the existing driver, its interfaces, robot description, gravity calibration
 and friction calibration packages are included. Cameras, insertion tasks,
 teaching controllers, and the original dashboard are not included.
 `SHA256SUMS` records the original upstream snapshot; `SHA256SUMS.patched` records
-the shipped version. The two small source patches are documented below. The original
+the shipped version. Historical patches and current integration changes are documented below. The original
 `~/Documents/Piper_workspace` remains untouched.
 
-`config/arms/arm_2.yaml` and the matching gravity/friction calibration files are
+`../../config/piper.yaml` and the matching `../../config/calibration/` files are
 the actual local can1 arm configuration. Calibration is specific to this arm and
 end-effector assembly; configure another physical arm with its own parameters.
 The upstream calibration commands remain available after building these packages.
@@ -23,9 +23,9 @@ retained in `src/piper_x_driver/piper_x_driver/gravity.py`. Model provenance:
 * piper_ros humble `017ffefa64511bc6325bd77ddc4e16065c152051` (RosenYin, MIT).
 * agx_arm_urdf `680fa925cd00db7e2628563d2edc5540963045de` (aalicecc, MIT).
 
-Build with `../../scripts/build_vendor.sh`. The normal hardware launch can also
-use the original `~/Documents/Piper_workspace` installation, preserving its
-calibration and compiled 200 Hz driver.
+Build from the repository root with `bash scripts/build_ros.sh`; source the root
+`install/setup.bash`. Public launch entry points accept a single `config:=FILE`.
+FleetConfig still accepts a directory for upstream tool compatibility.
 
 ## Optional persistent position hold patch
 
@@ -59,5 +59,20 @@ reproducible. Build and verify with:
 ```bash
 PIPER_BUILD_TESTING=ON ../../scripts/build_vendor.sh --parallel-workers 2
 sha256sum --check SHA256SUMS.patched --status
-ROS_DOMAIN_ID=128 PIPER_CONFIG_DIR="$PWD/config/examples" build/piper_x_driver/test_cpp_driver
+ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1 PIPER_CONFIG_DIR="$PWD/../../config/examples" ../../build/piper_x_driver/test_cpp_driver
 ```
+
+## Instance isolation and controlled startup
+
+The driver resolves bilateral teaching topics/services relative to its own ROS
+namespace. A station may explicitly remap a pair to a shared teaching group;
+unrelated arms do not share a global teaching channel by default.
+
+Controlled startup computes its initial MIT hold in the motor encoder coordinate
+when available, as physical-button recovery already does. Joint-angle feedback
+remains the input to gravity and kinematics. Both feedback coordinates remain
+bounded during transfer; using the motor coordinate does not relax stationary,
+freshness, ownership, transmit confirmation or displacement checks. Regression
+tests cover distinct encoder offsets, stable first output, and missing, invalid
+or independently moving motor feedback. Startup remains inactive until an
+explicit owned transaction is completed; it never enables a disabled motor.

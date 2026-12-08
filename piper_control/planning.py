@@ -41,6 +41,8 @@ class Plan:
                         if self.velocities is not None else None)
 
     def sample(self, t):
+        if self.duration == 0:
+            return self.positions[-1].copy(), np.zeros_like(self.positions[-1])
         t = float(np.clip(t, 0, self.duration))
         if self._spline is not None:
             return self._spline(t), self._spline(t, 1)
@@ -68,11 +70,35 @@ class Plan:
 
 
 class Planner:
-    def __init__(self, model, max_velocity=0.3):
-        if not math.isfinite(max_velocity) or max_velocity <= 0:
+    def __init__(self, model, max_velocity=None):
+        if max_velocity is not None and (isinstance(max_velocity, bool) or
+                                        not math.isfinite(max_velocity) or max_velocity <= 0):
             raise ValueError("max_velocity must be positive and finite")
         self.model = model
-        self.velocity = np.minimum(np.asarray(model.velocity), max_velocity)
+        self.velocity = (np.full(len(model.names), np.inf) if max_velocity is None
+                         else np.minimum(np.asarray(model.velocity), max_velocity))
+
+    @property
+    def velocity_limits(self):
+        """JSON-safe optional caps; infinity is only an internal arithmetic value."""
+        return [float(v) if math.isfinite(v) else None for v in self.velocity]
+
+    def validate_velocity_limits(self, values):
+        if values is None:
+            values = [None]*len(self.model.names)
+        if not isinstance(values, list) or len(values) != len(self.model.names):
+            raise ValueError('Joint velocity limits require one optional value per joint')
+        if any(v is not None and (type(v) not in (int, float) or not math.isfinite(v) or v <= 0)
+               for v in values):
+            raise ValueError('Joint velocity limits must be null or positive finite values')
+        result = np.asarray([np.inf if v is None else v for v in values])
+        if np.any(np.isfinite(result) & (result > self.model.velocity)):
+            raise ValueError('Joint velocity exceeds the individual URDF joint limit')
+        return result
+
+    @velocity_limits.setter
+    def velocity_limits(self, values):
+        self.velocity = self.validate_velocity_limits(values)
 
     def joints(self, q):
         q = vector(q, len(self.model.names), "positions")
@@ -81,6 +107,9 @@ class Planner:
         return q
 
     def validate(self, plan, retime=False):
+        if plan.duration == 0:
+            self.joints(plan.positions[-1])
+            return plan
         # Quintic segments are monotone with a known peak speed. For Hermite
         # segments check exact position/velocity extrema, independent of duration.
         ts = plan.extrema_times((1, 2))
@@ -97,12 +126,19 @@ class Planner:
             plan = plan.scale_time(peak*1.01)
         return plan
 
-    def movej(self, start, end, duration=None):
+    def movej(self, start, end, duration=0.):
+        start = self.joints(start)
         q = self.joints(end)
-        required = max(.1, float(np.max(1.875*np.abs(q-start)/self.velocity)))
-        duration = required if duration is None else duration
-        if not math.isfinite(duration) or duration <= 0:
-            raise ValueError("duration must be positive")
+        duration = 0. if duration is None else duration
+        if isinstance(duration, bool) or not math.isfinite(duration) or duration < 0:
+            raise ValueError("duration must be nonnegative and finite")
+        if duration == 0:
+            required = float(np.max(1.875*np.abs(q-start)/self.velocity))
+            if required == 0:
+                return self.validate(Plan(np.array([0.]), np.array([q])))
+            # Explicit caps turn a zero-time request into the fastest bounded
+            # quintic reference; never silently bypass an enabled cap.
+            duration = max(.1, required)
         return self.validate(Plan(np.array([0., duration]), np.array([start, q])))
 
     def trajectory(self, start, points, joint_names=None):

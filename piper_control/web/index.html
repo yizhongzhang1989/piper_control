@@ -535,12 +535,13 @@
             运动时间
            </label>
            <div class="input-unit">
-            <input id="joint-duration" min="0.1" required="" step="0.1" type="number" value="3"/>
+            <input id="joint-duration" min="0" required="" step="0.1" type="number" value="0"/>
             <span>
              s
             </span>
            </div>
           </div>
+          <p>0：直接设置目标；启用速度上限时按上限运动</p>
           <button class="button primary execute" id="execute-joints" type="submit">
            执行关节运动
            <span>

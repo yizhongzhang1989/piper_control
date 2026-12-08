@@ -225,7 +225,7 @@ def test_terminal_command_freezes_residual_integral_until_next_motion(tmp_path, 
     b = TrackingBackend(Raw(), {'position_integral': {'gains': [1.]*6, 'deadband': .003}},
                         receiver=Receiver(), feedforward=Feedforward(), state_path=tmp_path/'hold.json')
     b._freeze_until = 0
-    controller = RobotController(b, RobotModel(), goal_tolerance=.005, goal_timeout=.2)
+    controller = RobotController(b, RobotModel(), max_velocity=.3, goal_tolerance=.005, goal_timeout=.2)
     try:
         target = [q+(.004 if i == 0 else 0.) for i, q in enumerate(Q)]
         if ending == 'aborted':
@@ -386,7 +386,7 @@ def test_unreadable_checkpoint_refuses_to_guess_whether_reference_was_active(tmp
 
 def make_feedforward(settings):
     pytest.importorskip('piper_x_driver._core')
-    config_path = Path('vendor/Piper_workspace/config/arms/arm_2.yaml')
+    config_path = Path('config/piper.yaml')
     return ReferenceFeedforward(yaml.safe_load(config_path.read_text()), config_path,
                                 {k:v for k, v in settings.items() if k not in ('moving_kd', 'gain_ramp_rate', 'position_integral', 'coordinate_mapping', 'feedback_zero_band')})
 
@@ -469,7 +469,7 @@ def test_gravity_override_uses_real_service_and_retains_source_file(tmp_path):
 
 def test_candidate_profile_loads_all_bounded_harmonics():
     from piper_control.__main__ import load_control_profile
-    profile = load_control_profile('piper_control/assets/tcp_tracking.yaml')
+    profile = load_control_profile('config/profiles/tcp_tracking.yaml')
     ff = make_feedforward(profile['tracking'])
     try:
         assert {i for i, _ in ff.harmonics} == {0, 2}

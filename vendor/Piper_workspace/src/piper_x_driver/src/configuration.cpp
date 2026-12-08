@@ -58,7 +58,9 @@ std::string default_config_path() {
   if (root == nullptr || *root == '\0') {
     throw std::runtime_error("PIPER_CONFIG_DIR is not set; source setup_env.bash");
   }
-  return (std::filesystem::path(root) / "arms").string();
+  const auto config = std::filesystem::path(root) / "piper.yaml";
+  return std::filesystem::is_regular_file(config) ? config.string() :
+    (std::filesystem::path(root) / "arms").string();
 }
 
 std::string json_escape(const std::string & s) {
@@ -196,8 +198,8 @@ std::string json_effector(const Effector & eff) {
 FleetConfig::FleetConfig(const std::string & raw_path) {
   std::error_code ec;
   const auto resolved = std::filesystem::canonical(raw_path, ec);
-  if (ec || !std::filesystem::is_directory(resolved)) {
-    throw std::invalid_argument("Arm configuration directory not found: " + raw_path);
+  if (ec || (!std::filesystem::is_directory(resolved) && !std::filesystem::is_regular_file(resolved))) {
+    throw std::invalid_argument("Arm configuration file or directory not found: " + raw_path);
   }
   path = resolved.string();
 
@@ -213,9 +215,13 @@ FleetConfig::FleetConfig(const std::string & raw_path) {
   }
 
   std::vector<std::filesystem::path> arm_files;
-  for (const auto & entry : std::filesystem::directory_iterator(resolved)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".yaml") {
-      arm_files.push_back(entry.path());
+  if (std::filesystem::is_regular_file(resolved)) {
+    arm_files.push_back(resolved);
+  } else {
+    for (const auto & entry : std::filesystem::directory_iterator(resolved)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".yaml") {
+        arm_files.push_back(entry.path());
+      }
     }
   }
   std::sort(arm_files.begin(), arm_files.end());

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from piper_control.model import RobotModel, pose_from_matrix
-from scripts.analyze_tcp_performance import reconstructed_stop_metrics
+from tools.analyze_tcp_performance import reconstructed_stop_metrics
 
 
 def record(axis, anchored):

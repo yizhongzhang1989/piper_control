@@ -11,11 +11,15 @@ Existing `observe` and `prepare` retain their contracts; ordinary `mit` startup 
 reserves a transaction identity (operation, supervisor and configuration), queries firmware once,
 and observes enabled stationary feedback for 0.5 seconds. The proposal expires after one second.
 The caller then freezes the computed first output and explicitly activates it. The first nominal
-position must equal measured joints and target velocity must be zero. `Controller::prepare_startup_hold`
+position must equal measured motor encoder coordinates when available, and target velocity must
+be zero. Joint-angle feedback remains the gravity/kinematics input; the two coordinates can have
+different offsets. `Controller::prepare_startup_hold`
 uses the existing production gravity/friction calculation without transmitting, including bounded
 gravity position offsets. Handover preserves the nominal target and first encoded output; it does
 not replace the nominal target with the compensated actuator position. Model validity still needs
 physical verification for the installed tool; a computed proposal does not establish that validity.
+Both joint-angle and available motor-encoder displacement remain bounded through transfer.
+Missing or nonfinite motor feedback cannot replace an already observed motor coordinate.
 
 The transaction sends standby, waits for its own kernel echo and a newer standby status, sends
 all six fixed MIT seed frames, waits for all six echoes, selects CAN MIT, then waits for its echo
@@ -95,7 +99,7 @@ Its intent is included as `controlled_startup.reseed_existing_mit` in control-st
 
 The transport regression executable refuses the parent network namespace and requires a private
 `testcan0`. To run the four native suites after building the driver, source the ROS/driver overlay
-and set `PIPER_CONFIG_DIR` to the repository's `vendor/Piper_workspace/config/examples`, then:
+and set `PIPER_CONFIG_DIR` to the repository's `config/examples`, then:
 
 ```bash
 export PIPER_TEST_PARENT_NETNS="$(readlink /proc/self/ns/net)"

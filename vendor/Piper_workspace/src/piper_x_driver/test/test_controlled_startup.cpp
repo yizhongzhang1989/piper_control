@@ -141,6 +141,42 @@ TEST(ControlledStartup, ExplicitRecoveryReseedsOnlyExistingMitWithoutPowerOrMode
   }
 }
 
+TEST(ControlledStartup, MotorCoordinatesBindProposalAndRemainBoundedIndependently) {
+  Harness h;
+  h.sample.motor_position = Vec6{{.103, .498, -.508, .205, .196, .201}};
+  h.sample.status->ctrl_mode = 1;
+  h.transaction.prepare(h.identity, "S-V1.9-1", h.sample, h.time, true, true);
+  for (int i = 0; i < 210 && h.transaction.phase() == Phase::Observing; ++i) h.tick();
+  ASSERT_EQ(h.transaction.phase(), Phase::Prepared);
+  EXPECT_THROW(h.transaction.freeze(h.identity, h.output, h.sample, h.time), std::invalid_argument);
+  EXPECT_TRUE(h.sent.empty());
+  h.output.position = *h.sample.motor_position;
+  EXPECT_NO_THROW(h.transaction.freeze(h.identity, h.output, h.sample, h.time));
+  auto seed = h.transaction.activate(h.identity, h.sample, h.time);
+  ASSERT_TRUE(seed); h.confirm(*seed);
+  for (int i = 0; i < 140 && h.transaction.phase() != Phase::Ready; ++i) h.tick();
+  ASSERT_EQ(h.transaction.phase(), Phase::Ready);
+  (*h.sample.motor_position)[3] += .003; // Joint feedback still unchanged.
+  EXPECT_THROW(h.transaction.commit(h.identity, h.sample, h.time), std::runtime_error);
+  EXPECT_EQ(h.transaction.phase(), Phase::Uncertain);
+}
+
+TEST(ControlledStartup, MissingOrNonfiniteMotorCoordinatesCannotPassStartup) {
+  Harness invalid;
+  invalid.sample.motor_position = invalid.output.position;
+  (*invalid.sample.motor_position)[0] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(invalid.transaction.prepare(invalid.identity, "S-V1.9-1", invalid.sample,
+    invalid.time, true), std::runtime_error);
+  EXPECT_TRUE(invalid.sent.empty());
+  Harness missing;
+  missing.sample.motor_position = missing.output.position;
+  missing.prepared();
+  missing.sample.motor_position.reset();
+  EXPECT_THROW(missing.tick(), std::runtime_error);
+  EXPECT_EQ(missing.transaction.phase(), Phase::Cancelled);
+  EXPECT_TRUE(missing.sent.empty());
+}
+
 TEST(ControlledStartup, BoundedStartupTransientMustBecomeQuietBeforeHoldingAndCommit) {
   Harness h; h.settling();
   h.sample.velocity[0] = -.016;

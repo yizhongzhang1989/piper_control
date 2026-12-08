@@ -117,7 +117,7 @@ def test_zero_reference_keeps_legacy_hold_and_velocity_uses_its_own_timestamps(t
 
 @pytest.mark.parametrize('direction', [-1., 1.])
 def test_simulation_uses_measured_velocity_and_preserves_physical_model(direction):
-    config = Path('vendor/Piper_workspace/config/arms/arm_2.yaml')
+    config = Path('config/piper.yaml')
     original = config.read_bytes()
     margins = [0., 0., .005, 0., 0., 0.]
     sim = SimulationBackend(initial_positions=Q, arm_config=config, friction_scale=0.,

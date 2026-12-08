@@ -7,7 +7,7 @@ import pytest
 from piper_x_driver import _core
 
 
-CONFIG = Path(__file__).parents[1] / 'vendor/Piper_workspace/config/examples/arms'
+CONFIG = Path(__file__).parents[1] / 'config/examples/arms'
 
 
 def inputs():

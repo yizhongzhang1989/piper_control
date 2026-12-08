@@ -86,6 +86,7 @@ public:
     fb.has_velocity_torque = true;
     fb.velocity = velocity_;
     fb.motor_age = motor_ages_;
+    fb.motor_position = motor_position_;
     return fb;
   }
 
@@ -185,6 +186,7 @@ public:
   Vec6 pose_{{0.2, 0.0, 0.2, 0.0, 0.0, 0.0}};
   Vec6 velocity_{};
   Vec6 motor_ages_{{-1., -1., -1., -1., -1., -1.}};
+  std::optional<Vec6> motor_position_;
   std::array<double, 11> ages_{};
   bool fail_joint_entry_{false};
   std::array<bool, 7> enabled_{{false, false, false, false, false, false, false}};
@@ -276,6 +278,28 @@ TEST(PiperXDriverCppTest, RecoveryComputationRequiresExplicitExistingMitIntentAn
     EXPECT_NEAR(output.position[i] - output.gravity_offset[i], arm.pos_[i], 1e-12);
     EXPECT_EQ(output.velocity[i], 0.);
   }
+}
+
+TEST(PiperXDriverCppTest, StartupUsesMotorCoordinatesDespiteJointEncoderOffset) {
+  MockArm arm; double now = 1.;
+  arm.enabled_.fill(true); arm.motor_ages_.fill(0.);
+  arm.status_ = ArmStatusFields{1, 0, 6, 2, 0, 0, 0};
+  arm.motor_position_ = Vec6{{.003, .498, -.508, .005, -.004, .001}};
+  Controller control(arm, [&] { return now; }, std::nullopt, 1., std::nullopt,
+    0., std::nullopt, .05, .02, 5., 0., .08, 3., 0.,
+    Vec6{{17., 16., 15., 4., 3., 3.}}, Vec6{{6., 6., 3., .6, .4, .1}});
+  const auto output = control.prepare_startup_hold(true);
+  EXPECT_TRUE(arm.calls.empty());
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_NEAR(output.position[i] - output.gravity_offset[i], (*arm.motor_position_)[i], 1e-12);
+    EXPECT_EQ(output.velocity[i], 0.);
+  }
+  arm.mit_out_ = output;
+  EXPECT_NO_THROW(control.initialize_verified_startup_hold());
+  now += .005; control.watchdog(false);
+  now += .005; control.watchdog(false);
+  EXPECT_TRUE(detail::same_mit_frames(encode_mit_command(output), encode_mit_command(*arm.mit_out_)));
+  EXPECT_EQ(control.mit_target->position, *arm.motor_position_);
 }
 
 TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
@@ -1190,6 +1214,30 @@ TEST(PiperXDriverCppTest, ReadOnlyDriverPublishesFeedbackWithoutControlInterface
   executor.remove_node(client);
   driver->shutdown_driver();
   EXPECT_TRUE(arm->calls.empty());
+}
+
+TEST(PiperXDriverCppTest, SameModelDriversScopeTeachingAndCommandEndpoints) {
+  require_isolated_ros();
+  if (!rclcpp::ok()) rclcpp::init(0, nullptr);
+  rclcpp::NodeOptions first_options, second_options;
+  first_options.arguments({"--ros-args", "-r", "__ns:=/arm_3"});
+  second_options.arguments({"--ros-args", "-r", "__ns:=/arm_4"});
+  auto first = std::make_shared<DriverNode>(first_options, std::make_unique<MockArm>("can2"), false);
+  auto second = std::make_shared<DriverNode>(second_options, std::make_unique<MockArm>("can3"), false);
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(first); executor.add_node(second);
+  for (int i = 0; i < 50; ++i) {
+    executor.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  for (const std::string ns : {"/arm_3", "/arm_4"}) {
+    EXPECT_EQ(first->get_subscriptions_info_by_topic(ns + "/command/mit").size(), 1u);
+    EXPECT_EQ(first->get_subscriptions_info_by_topic(ns + "/bilateral_teaching/active").size(), 1u);
+    auto clients = first->get_node_graph_interface()->get_client_names_and_types_by_node(first->get_name(), ns);
+    EXPECT_EQ(clients.count(ns + "/bilateral_teaching/start"), 1u);
+    EXPECT_EQ(clients.count("/bilateral_teaching/start"), 0u);
+  }
+  EXPECT_TRUE(first->get_subscriptions_info_by_topic("/bilateral_teaching/active").empty());
 }
 
 TEST(PiperXDriverCppTest, PhysicalButtonPreemptsAndNewRequestCapturesMovedPose) {

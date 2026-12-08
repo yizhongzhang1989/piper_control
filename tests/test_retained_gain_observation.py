@@ -14,7 +14,7 @@ KP=[51.,120.,120.,24.,3.,2.5]
 KD=[4.,8.,10.,.53,.3,.01]
 TARGET=KD[:4]+[.6,.2]
 Q=[.1,.5,-.5,.2,.2,.2]
-CONFIG=Path(__file__).parents[1]/'vendor/Piper_workspace/config/examples/arms'
+CONFIG=Path(__file__).parents[1]/'config/examples/arms'
 
 
 def native_basis(amount=2.,error=.004):

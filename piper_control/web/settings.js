@@ -67,6 +67,7 @@ export function setupSettings({request, feedback, state}) {
       const title = document.createElement('strong'); title.textContent = f.label;
       const note = document.createElement('small');
       note.textContent = `${f.unit || '无量纲'} · ${f.mode === 'disabled' ? '需失能后应用' : '停止运动后应用'}`;
+      if (key === 'motion.joint_velocity') note.textContent += ' · 留空不限制该关节的目标速度';
       if (data.applied?.[key] !== undefined) note.textContent += ` · 读取时实际应用值 ${data.applied[key]}`;
       label.append(title, note); row.append(label);
       const valuesBox = document.createElement('div'); valuesBox.className = 'setting-inputs';

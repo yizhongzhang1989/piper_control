@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>piper_control</name>
+  <version>0.1.0</version>
+  <description>Station-independent Piper control service and optional dashboard launch</description>
+  <maintainer email="yizhongzhang1989@users.noreply.github.com">Piper Control contributors</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>robot_application_toolkit</exec_depend>
+  <exec_depend>piper_x_driver</exec_depend>
+  <exec_depend>piper_gravity</exec_depend>
+  <exec_depend>piper_friction</exec_depend>
+  <depend>control_msgs</depend>
+  <exec_depend>trajectory_msgs</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

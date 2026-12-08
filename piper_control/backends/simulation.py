@@ -185,6 +185,9 @@ class SimulationBackend(BulletModel):
         self._freedrive_active = False
         return self._target.tolist()
 
+    def capture_hold_position(self):
+        return self.exit_freedrive()
+
     def enable(self, enabled: bool = True):
         if not self._connected:
             raise RuntimeError("simulation is closed")

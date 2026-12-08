@@ -135,7 +135,7 @@ def test_ownership_boundaries_remove_shaped_effort_and_keep_the_hold(rig, bounda
 
 
 def test_simulation_uses_the_same_shaping_without_changing_the_physical_friction_model(tmp_path):
-    config = Path('vendor/Piper_workspace/config/arms/arm_2.yaml')
+    config = Path('config/piper.yaml')
     source = config.read_bytes()
     epsilon = [0., .002, .003, 0., 0., 0.]
     sim = SimulationBackend(initial_positions=Q, arm_config=config, friction_scale=0.,

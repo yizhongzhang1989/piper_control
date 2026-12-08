@@ -12,7 +12,7 @@ from .model import matrix_from_pose, pose_from_matrix
 
 
 class RobotController:
-    def __init__(self, backend, model, rate_hz=200., max_velocity=.3,
+    def __init__(self, backend, model, rate_hz=200., max_velocity=None,
                  stream_timeout=.2, feedback_timeout=.2, goal_tolerance=.01,
                  goal_timeout=5., goal_velocity_tolerance=.02, goal_settle_time=.15,
                  tcp_position_tolerance=None, joint_goal_tolerances=None, goal_velocity_window=0.):
@@ -50,6 +50,7 @@ class RobotController:
         initial_target = getattr(backend, "initial_target", None)
         self._q = None if initial_target is None else np.asarray(initial_target, dtype=float)
         self._plan = None
+        self._direct_target_active = False
         self._start = 0.
         self._settled_since = self._settled_last = None
         self._goal_position_reached = False
@@ -92,6 +93,7 @@ class RobotController:
             self._physical_teach_generation = generation
             running = bool(self._motion and self._motion.get('status') == 'running')
             self._cancel()
+            self._direct_target_active = False  # The physical controller owns the new pose.
             if running:
                 self._record('aborted', 'Physical teaching button took control')
             self._freedrive = False
@@ -173,6 +175,7 @@ class RobotController:
 
     def save_settings(self, name):
         with self._lock:
+            self.control_lease.require()
             if self._holding_probe is not None:self._holding_probe.require_clear()
             if self._holding_damping is not None:self._holding_damping.require_clear()
             self.settings()
@@ -265,8 +268,8 @@ class RobotController:
             if self._holding_probe is not None:self._holding_probe.stop(reason)
             if self._holding_damping is not None and self._holding_damping.locked:
                 self._holding_damping.stop(reason)
-            # Keep the last published nominal/actuator target. Do not sample the
-            # next trajectory point or update the coordinate/integral observer.
+            # Do not advance a bounded reference. A direct target must instead
+            # capture measured position to end pursuit of its distant goal.
             if self._plan is not None:
                 self._record('aborted', reason)
                 self._motion['velocity_guard'] = copy.deepcopy(event)
@@ -274,10 +277,14 @@ class RobotController:
                 self._plan = None
             self._cancel()
             self._tracking(False)
+            if self._direct_target_active:
+                self._capture_direct_hold()
             self._velocity_guard_event = copy.deepcopy(event)
         self._mode, self._error = 'fault', reason
 
     def _tracking_requested(self, now):
+        if self._direct_target_active:
+            return False  # A position step has no planned velocity/feedforward path.
         return ((self._plan is not None and
                  (now-self._start < self._plan.duration or not self._goal_position_reached)) or
                 (self._stream_time is not None and now-self._stream_time <= self.stream_timeout) or
@@ -286,12 +293,12 @@ class RobotController:
     def _settling_integral_requested(self, now):
         # Includes the velocity dwell even when one speed sample is already low.
         # Stop, expiry, failure and successful completion clear the plan first.
-        return self._plan is not None and now-self._start >= self._plan.duration
+        return not self._direct_target_active and self._plan is not None and now-self._start >= self._plan.duration
 
     def _settling_damping_requested(self, now):
         # Freeze position correction on arrival, but keep the optional damping
         # until the unchanged velocity criterion (including its window) passes.
-        return (self._tracking_requested(now) or
+        return not self._direct_target_active and (self._tracking_requested(now) or
                 (self._plan is not None and not self._goal_velocity_reached))
 
     def _settling_damping_returned(self):
@@ -372,6 +379,8 @@ class RobotController:
             raise RuntimeError("firmware has not confirmed external joint control; inspect extra.firmware")
         if state.get("errors"):
             raise RuntimeError("robot reports: " + str(state["errors"]))
+        if self._direct_target_active and self._plan is None and self._stream_time is None:
+            self._capture_direct_hold(state)
         return state
 
     def state(self):
@@ -669,8 +678,12 @@ class RobotController:
         data = self.model.metadata()
         data.update(api_version="1.0", backend=getattr(self.backend, "name", "unknown"),
                     joint_names=list(self.model.names),
+                    # Preserve finite v1 model metadata for generic clients;
+                    # the separate optional field declares software enforcement.
                     joint_limits=[dict(lower=float(l), upper=float(u), velocity=float(v))
-                                  for l,u,v in zip(self.model.lower, self.model.upper, self.planner.velocity)],
+                                  for l,u,v in zip(self.model.lower, self.model.upper, self.model.velocity)],
+                    joint_velocity_limits=self.planner.velocity_limits,
+                    default_joint_duration=0.,
                     model_url="/robot/model.urdf", base_frame="base_link", tcp_frame="tcp",
                     control_rate_hz=self.rate_hz, stream_timeout=self.stream_timeout,
                     feedback_timeout=self.feedback_timeout, goal_tolerance=self.goal_tolerance,
@@ -682,7 +695,7 @@ class RobotController:
                     units={"position":"m", "joint":"rad", "orientation":"quaternion_xyzw",
                            "time":"s", "effort":"Nm"},
                     capabilities=["servo_joints", "servo_pose", "servo_twist", "trajectory", "movej", "movel", "movec",
-                                  "commanded_tcp_state"])
+                                  "commanded_tcp_state", "direct_joint_target", "optional_joint_velocity_limits"])
         if callable(getattr(self.backend, 'command_freedrive', None)):
             data['capabilities'].append('freedrive')
         available = getattr(self.backend, 'firmware_available', None)
@@ -792,12 +805,32 @@ class RobotController:
                 self._operation.cancel()
             self._cancel()
             self.backend.enable(False)
+            self._direct_target_active = False
             if self._freedrive:
                 self._q = np.asarray(self.backend.exit_freedrive(), dtype=float)
                 self._freedrive = False
             self._tracking(False)
             self._mode = "disabled"
         return self.state()
+
+    def _capture_direct_hold(self, data=None):
+        """Cancel pursuit of a step target using measured position, never the old goal."""
+        data = self.backend.read() if data is None else data
+        if (not data.get('connected') or data.get('feedback_age', 0.) > self.feedback_timeout
+                or data.get('errors') or (data.get('enabled') and not data.get('command_ready', True))):
+            raise RuntimeError('Fresh ready feedback required to stop a direct target; hold is unconfirmed')
+        self._tracking(False)
+        if data.get('enabled'):
+            capture = getattr(self.backend, 'capture_hold_position', None)
+            if callable(capture):
+                q = capture()
+            else:
+                q = self.planner.joints(data['positions'])
+                self.backend.command(q.tolist(), [0.]*len(q))
+        else:
+            q = data['positions']
+        self._q = np.asarray(q, dtype=float)
+        self._direct_target_active = False
 
     def stop(self):
         with self._lock:
@@ -826,6 +859,8 @@ class RobotController:
             self._cancel()
             self._tracking(False)
             data = self.backend.read()
+            if self._direct_target_active:
+                self._capture_direct_hold(data)
             if self._holding_probe is not None and self._holding_probe.locked:
                 self._mode='hold_probe_withdrawing'
                 return self.state()
@@ -898,16 +933,19 @@ class RobotController:
                 raise RuntimeError("robot command changed while planning; submit again")
             for t in plan.extrema_times():
                 self._validate_reference_target(plan.sample(t)[0])
+            if plan.duration == 0:
+                self._require_no_hold_reference()
             self._cancel()
             self._plan, self._start = plan, time.monotonic()
+            self._direct_target_active = plan.duration == 0
             self._tcp_goal = (self.model.forward(plan.positions[-1])[:3, 3]
                               if kind in ('movel', 'movec') and self.tcp_position_tolerance is not None else None)
             self._motion = dict(id=uuid.uuid4().hex, kind=kind, status="running", progress=0.,
-                                duration=plan.duration, error=None)
+                                duration=plan.duration, direct_target=plan.duration == 0, error=None)
             self._mode, self._error = kind, None
             return copy.deepcopy(self._motion)
 
-    def movej(self, positions, duration=None):
+    def movej(self, positions, duration=0.):
         start, epoch = self._prepare()
         return self._submit(self.planner.movej(start, positions, duration), "movej", epoch)
 
@@ -943,9 +981,13 @@ class RobotController:
                 raise RuntimeError('Start a new explicit control session after physical teaching before streaming')
             data = self._ready()
             self._validate_reference_target(q)
+            direct = bool(np.any(~np.isfinite(self.planner.velocity)))
+            if direct:
+                self._require_no_hold_reference()
             if self._stream_time is None:
                 self._q = self._command_start(data)
             self._cancel()
+            self._direct_target_active = direct
             self._stream_goal = q
             self._stream_time = time.monotonic()
             self._mode, self._error = "servo_joints", None
@@ -983,6 +1025,7 @@ class RobotController:
             if self._stream_time is None:
                 self._q = self._command_start(data)
             self._cancel()
+            self._direct_target_active = False
             self._twist = (v, w, frame)
             self._stream_time = time.monotonic()
             self._mode, self._error = "servo_twist", None
@@ -1059,6 +1102,7 @@ class RobotController:
             if self._operation is not None and self._operation.kind=='gripper_zero':
                 return  # Device service owns an atomic zero write; never publish or enable.
             if not data.get("enabled"):
+                self._direct_target_active = False
                 if self._operation is not None:self._operation.cancel('robot disabled during calibration')
                 self._tracking(False)
                 if self._plan is not None:
@@ -1102,6 +1146,8 @@ class RobotController:
             if self._error == "firmware has not confirmed external joint control":
                 self._error = None
                 self._mode = "idle"
+            if self._direct_target_active and self._plan is None and self._stream_time is None:
+                self._capture_direct_hold(data)
             if self._operation is not None:
                 try:
                     self._q,dq=self._operation.tick(now,data)
@@ -1113,7 +1159,7 @@ class RobotController:
             if self._plan is not None:
                 elapsed = now-self._start
                 self._q, dq = self._plan.sample(elapsed)
-                self._motion["progress"] = min(1., elapsed/self._plan.duration)
+                self._motion["progress"] = (1. if self._plan.duration == 0 else min(1., elapsed/self._plan.duration))
                 if elapsed >= self._plan.duration:
                     errors = np.abs(measured-self._q)
                     joints_within = bool(np.all(errors <= self.joint_goal_tolerances))
@@ -1139,6 +1185,7 @@ class RobotController:
                     if within and now-self._settled_since >= self.goal_settle_time:
                         self._record("succeeded")
                         self._plan = None
+                        self._direct_target_active = False
                         self._mode = "idle"
                     elif elapsed > self._plan.duration+self.goal_timeout:
                         if not joints_within:
@@ -1158,10 +1205,14 @@ class RobotController:
                                 reason += f" ({self.goal_velocity_window:.3f} s RMS)"
                         self._record("aborted", reason)
                         self._plan = None
+                        if self._direct_target_active:
+                            self._capture_direct_hold(data)
                         dq.fill(0.)
                         self._mode = "idle"
             elif self._stream_time is not None:
                 if now-self._stream_time > self.stream_timeout:
+                    if self._direct_target_active:
+                        self._capture_direct_hold(data)
                     self._stream_time = None
                     self._stream_goal = self._twist = None
                     self._mode = "idle"
@@ -1178,7 +1229,9 @@ class RobotController:
                     delta = np.asarray(goal)-self._q
                     scale = max(1., float(np.max(np.abs(delta)/(self.planner.velocity*dt))))
                     dq = delta/(scale*dt)
-                    self._q = self._q+dq*dt
+                    self._q = self._q+delta/scale
+                    if self._twist is None:
+                        dq = np.where(np.isfinite(self.planner.velocity), dq, 0.)
             self._tracking(self._tracking_requested(now),
                            damping_active=self._settling_damping_requested(now),
                            settling_active=self._settling_integral_requested(now))
@@ -1226,7 +1279,7 @@ class RobotController:
             if self._holding_probe is not None:self._holding_probe.stop('API closing')
             if self._holding_probe is not None:self._holding_probe.prepare_close()
             if self._holding_damping is not None:self._holding_damping.stop('API closing')
-            if self._freedrive:
+            if self._freedrive or self._direct_target_active:
                 self.stop()
             operation=self._operation
             if operation is not None and operation.kind!='gripper_zero':operation.cancel()

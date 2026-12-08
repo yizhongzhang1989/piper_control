@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Passive Piper hold diagnostics; never transmits CAN or changes robot state.
 
-Example: python scripts/diagnose_hold.py --can can1 --seconds 10 --output hold.json
+Example: python tools/diagnose_hold.py --can can1 --seconds 10 --output hold.json
 Optional: --audio hold.wav --max-speed-rms 0.01 --max-current-ac-rms 0.02
 
 Quality checks use observed Piper X rates: 100 Hz high-speed feedback and

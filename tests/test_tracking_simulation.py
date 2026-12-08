@@ -8,12 +8,12 @@ from piper_control.planning import Planner, matrix_pose
 
 
 def test_tracking_profile_movel_movec_and_stationary_damping():
-    profile = load_control_profile('piper_control/assets/tcp_tracking.yaml')
+    profile = load_control_profile('config/profiles/tcp_tracking.yaml')
     tracking = profile.pop('tracking')
     model = RobotModel()
     start = np.array([0., 1.53643623, -1.23343026, 1.35488233, 0., 0.])
     sim = SimulationBackend(model, initial_positions=start,
-                            arm_config='vendor/Piper_workspace/config/arms/arm_2.yaml',
+                            arm_config='config/piper.yaml',
                             reference_friction_scale=tracking['friction_scale'],
                             reference_friction_factors=tracking.get('friction_factors'),
                             moving_kd=tracking['moving_kd'], gain_ramp_rate=tracking['gain_ramp_rate'],

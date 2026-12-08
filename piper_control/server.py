@@ -1,7 +1,6 @@
 """Versioned-schema REST and bidirectional WebSocket transports."""
 import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -44,7 +43,7 @@ class Joints(Request):
 
 
 class MoveJ(Joints):
-    duration: Positive | None = None
+    duration: Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)] | None = 0.
 
 
 class FirmwareMode(Request):
@@ -215,14 +214,17 @@ class Trajectory(Request):
     joint_names: list[str] | None = None
 
 
-def create_app(controller, ros_bridge=None):
+def create_app(controller, ros_bridge=None, *, request_scope=control_scope, manage_controller=True,
+               assets=True):
     @asynccontextmanager
     async def lifespan(app):
-        controller.start()
+        if manage_controller:
+            controller.start()
         yield
         if app.state.ros_bridge:
             app.state.ros_bridge.close()
-        controller.close()
+        if manage_controller:
+            controller.close()
 
     app = FastAPI(title="Common Robot Control", version="1.0.0", lifespan=lifespan,
                   description="SI units; quaternion xyzw; pose in base_link; common sim/hardware contract.")
@@ -231,7 +233,7 @@ def create_app(controller, ros_bridge=None):
 
     @app.middleware("http")
     async def control_identity(request, call_next):
-        with control_scope(request.headers.get("X-Control-Token")):
+        with request_scope(request.headers.get("X-Control-Token")):
             return await call_next(request)
 
     @app.post("/api/control/acquire")
@@ -449,7 +451,7 @@ def create_app(controller, ros_bridge=None):
                 try:
                     kind = data.pop("type")
                     schema, handler = handlers[kind]
-                    with control_scope(ws.headers.get("X-Control-Token")):
+                    with request_scope(ws.headers.get("X-Control-Token")):
                         result = await run_in_threadpool(handler, **schema.model_validate(data).model_dump())
                     await ws.send_json(result)
                 except (ValueError, KeyError, TypeError, RuntimeError) as exc:
@@ -457,10 +459,13 @@ def create_app(controller, ros_bridge=None):
         except WebSocketDisconnect:
             pass  # The controller watchdog owns the stream timeout on all transports.
 
+    if not assets:
+        return app
+
     @app.get("/robot/model.urdf")
     def urdf():
         return FileResponse(controller.model.urdf_path, media_type="application/xml")
 
     app.mount("/robot", StaticFiles(directory=controller.model.asset_dir), name="robot_assets")
-    app.mount("/", StaticFiles(directory=Path(__file__).parent/"web", html=True), name="dashboard")
+    # The dashboard is a separate client process; this service owns only control APIs/assets.
     return app

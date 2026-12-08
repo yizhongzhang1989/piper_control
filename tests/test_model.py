@@ -75,7 +75,7 @@ def test_physics_feedback_tracking_and_calibrated_frames():
 
 
 def test_arm_configuration_reuses_calibrated_loads_and_compensation():
-    config = Path(__file__).parents[1] / "vendor/Piper_workspace/config/arms/arm_2.yaml"
+    config = Path(__file__).parents[1] / "config/piper.yaml"
     kp = [17, 16, 15, 16, 3, 3]
     kd = [5.99, 6.06, 3.16, 1.06, 0.30, 0.08]
     sim = SimulationBackend(arm_config=config, kp=kp, kd=kd)
@@ -125,7 +125,7 @@ def test_arm_configuration_reuses_calibrated_loads_and_compensation():
 def test_calibrated_friction_dissipates_small_motion_at_200hz(kp4, kd4):
     # Holding a physical friction load for the entire 5 ms controller tick
     # previously sustained a numerical limit cycle after this small motion.
-    config = Path(__file__).parents[1] / "vendor/Piper_workspace/config/arms/arm_2.yaml"
+    config = Path(__file__).parents[1] / "config/piper.yaml"
     initial = np.array([-.0776497, .9208008, -.8501848, .7730412, .0713491, 1.1541339])
     sim = SimulationBackend(
         initial_positions=initial, arm_config=config, friction_scale=0,

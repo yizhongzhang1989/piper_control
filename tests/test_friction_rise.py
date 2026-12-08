@@ -103,7 +103,7 @@ def test_stale_feedback_is_rejected_and_stop_clears_rise_history(tmp_path):
 
 def test_simulation_uses_same_scaled_limiter_and_resets_on_stop():
     rates = [0., 0., .1, 0., 0., 0.]
-    sim = SimulationBackend(initial_positions=Q, arm_config=Path('vendor/Piper_workspace/config/arms/arm_2.yaml'),
+    sim = SimulationBackend(initial_positions=Q, arm_config=Path('config/piper.yaml'),
                             friction_scale=0., reference_friction_scale=.88,
                             reference_friction_rise_rate=rates)
     ff = make_feedforward({'velocity_remainder': False, 'friction_rise_rate': rates})

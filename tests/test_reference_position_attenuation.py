@@ -109,7 +109,7 @@ def test_missing_reference_and_stale_output_fail_before_integral_gain_or_target_
 
 @pytest.mark.parametrize('direction', [-1., 1.])
 def test_simulation_uses_nominal_output_reference_and_same_gate_with_unchanged_plant(direction):
-    config = Path('vendor/Piper_workspace/config/arms/arm_2.yaml')
+    config = Path('config/piper.yaml')
     original = config.read_bytes()
     margins = [0., 0., .0005, 0., 0., 0.]
     sim = SimulationBackend(initial_positions=Q, arm_config=config, friction_scale=0.,

@@ -311,7 +311,7 @@ def test_live_protocol_calculation_matches_full_native_controller(rig,monkeypatc
     from pathlib import Path
     from piper_x_driver import _core
     e=rig;start(e)
-    config=Path(__file__).parents[1]/'vendor/Piper_workspace/config/examples/arms'
+    config=Path(__file__).parents[1]/'config/examples/arms'
     native=_core.MitShadow(str(config),'arm_1',dict(gravity_scale=.89,friction_scale=0.,s_a=2.,offset_ramp_s=2.))
     feedback=dict(positions=Q+[.02],velocities=[0.]*6,efforts=[0.]*6,enabled=[True]*7,ages=[.001]*11,
                   status=dict(ctrl_mode=1,arm_status=0,mode_feedback=6,teach_status=2,motion_status=0,trajectory_num=0,err_code=0))

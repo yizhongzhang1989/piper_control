@@ -456,6 +456,9 @@ MitTarget Controller::prepare_startup_hold(bool reseed_existing_mit) {
     }
   }
   auto nominal = gravity_command(sample);
+  // MIT targets use the motor encoder coordinate. Joint-angle feedback has
+  // a distinct offset and is retained for kinematics/gravity only.
+  if (sample.motor_position) nominal.position = *sample.motor_position;
   gravity_scale_applied = gravity_scale;
   friction_scale_applied = friction_scale;
   adaptive_stiffness_scale_applied = (offset_ramp_s > 0) ? 0. : adaptive_stiffness_scale_val;
@@ -476,7 +479,8 @@ void Controller::initialize_verified_startup_hold() {
   const auto sample = healthy();
   detail::require_static_mit_feedback(sample);
   for (size_t i = 0; i < 6; ++i) {
-    if (std::abs((*sample.position)[i] - startup_nominal_->position[i]) > .002) {
+    const double measured = sample.motor_position ? (*sample.motor_position)[i] : (*sample.position)[i];
+    if (!std::isfinite(measured) || std::abs(measured - startup_nominal_->position[i]) > .002) {
       throw std::runtime_error("Startup moved outside its verified hold interval");
     }
   }

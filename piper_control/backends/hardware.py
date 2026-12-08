@@ -38,18 +38,15 @@ def _startup_handoff_problem(control):
 class HardwareBackend:
     name = "hardware"
 
-    def __init__(self, workspace, arm_id="arm_2", launch_driver=False, timeout=12.0,
+    def __init__(self, config=None, launch_driver=False, timeout=12.0,
                  kp=None, kd=None, friction_scale=None, gravity_scale=None,
                  monitor_motor_velocity=False):
         if type(monitor_motor_velocity) is not bool:
             raise ValueError("monitor_motor_velocity must be boolean")
-        self.workspace = Path(workspace).expanduser().resolve()
-        self.arm_id = arm_id
-        config_path = self.workspace / "config" / "arms" / f"{arm_id}.yaml"
-        if not config_path.is_file():
-            raise FileNotFoundError(f"Arm configuration not found: {config_path}")
-        self.config = yaml.safe_load(config_path.read_text())
-        self.namespace = self.config.get("namespace", f"/{arm_id}").rstrip("/")
+        from piper_control.configuration import load_config
+        config_path, self.config = load_config(config)
+        self.arm_id = self.config["id"]
+        self.namespace = self.config["namespace"]
         from piper_control.hold_guardian import state_directory
         intent_path = state_directory() / f"tracking_{self.config['can_port']}_holding_damping.json"
         self._pending_damping_recovery = False
@@ -124,6 +121,8 @@ class HardwareBackend:
                     raise RuntimeError(f"Multiple driver publishers already exist at {feedback_topic}")
                 if self._positions is None and publisher_count == 0:
                     self._launch_driver()
+                else:
+                    print(f"Using existing Piper driver at {self.namespace}", flush=True)
             deadline = time.monotonic() + timeout
             startup_issue = "waiting for feedback"
             while time.monotonic() < deadline:
@@ -134,13 +133,12 @@ class HardwareBackend:
                     # or configuration-service keepalive can publish a frame.
                     self.initial_target = target
                     self._command_generation = state.get('physical_teach', {}).get('generation', 0)
-                    retained = state['extra']['driver']
-                    if (state['enabled'] and retained.get('mode') == 'mit'
-                            and 'mit_target_kp' in retained):
+                    retained_gains = state['extra'].get('initial_retained_mit_gains')
+                    if retained_gains is not None:
                         # Validated with this same target/feedback snapshot,
                         # before even the first guardian/configuration keepalive.
-                        self.kp = list(retained['mit_target_kp'])
-                        self.kd = list(retained['mit_target_kd'])
+                        self.kp = list(retained_gains['kp'])
+                        self.kd = list(retained_gains['kd'])
                     elif state['enabled'] and state['extra'].get('declared_gain_recovery'):
                         evidence=state['extra']['declared_gain_recovery']
                         self.kp,self.kd=list(evidence['kp']),list(evidence['kd'])
@@ -219,6 +217,12 @@ class HardwareBackend:
                                     or any(type(v) not in (int, float) or not math.isfinite(v)
                                            or not 0 <= v <= upper for v in gain)):
                                 return None, 'waiting for valid retained MIT gains'
+                        # Only an actual retained target has retained gains. The
+                        # native startup/timeout state exposes all three as null.
+                        state['extra']['initial_retained_mit_gains'] = {
+                            'kp': list(control['mit_target_kp']),
+                            'kd': list(control['mit_target_kd']),
+                        }
                     if self._pending_damping_recovery:
                         for requested,key in ((self.gravity_scale,'gravity_scale_applied'),
                                               (self.friction_scale,'friction_scale_applied')):
@@ -260,7 +264,7 @@ class HardwareBackend:
         self._SetParametersAtomically, self._GetParameters = SetParametersAtomically, GetParameters
         self._context = Context()
         rclpy.init(context=self._context, signal_handler_options=SignalHandlerOptions.NO)
-        self._node = rclpy.create_node("piper_control_hardware", context=self._context)
+        self._node = rclpy.create_node("piper_control_hardware", namespace=self.namespace, context=self._context)
         topic = lambda name: f"{self.namespace}/{name}"
         self._node.create_subscription(JointState, topic("joint_states_feedback"), self._on_joints, 1)
         self._node.create_subscription(ArmStatus, topic("arm_status"), self._on_status, 1)
@@ -307,14 +311,15 @@ class HardwareBackend:
             self._executor.spin_once(timeout_sec=0.05)
 
     def _launch_driver(self):
-        executable = self.workspace / "install/piper_x_driver/lib/piper_x_driver/driver"
+        from ament_index_python.packages import get_package_prefix
+        executable = Path(get_package_prefix("piper_x_driver")) / "lib/piper_x_driver/driver"
         if not executable.is_file():
-            raise FileNotFoundError(f"Build the vendor driver first: {executable}")
+            raise FileNotFoundError(f"Build and source install/setup.bash first: {executable}")
         log_dir = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "piper_control"
         log_dir.mkdir(parents=True, exist_ok=True)
         self.driver_log = log_dir / f"driver_{self.arm_id}.log"
         args = [str(executable), "--ros-args", "-r", f"__ns:={self.namespace}",
-                "-p", f"arm_id:={self.arm_id}", "-p", f"config_file:={self.workspace / 'config/arms'}",
+                "-p", f"arm_id:={self.arm_id}", "-p", f"config_file:={self.config_path}",
                 "-p", "position_hold_on_timeout:=true"]
         with self.driver_log.open("a") as output:
             self.driver_process = subprocess.Popen(
@@ -322,6 +327,8 @@ class HardwareBackend:
                 start_new_session=True,
             )
         (log_dir / f"driver_{self.arm_id}.pid").write_text(str(self.driver_process.pid) + "\n")
+        print(f"Started Piper driver PID {self.driver_process.pid} at {self.namespace}; "
+              f"persistent hold, log: {self.driver_log}", flush=True)
 
     def _recover_declared_gain_sample(self,state,evidence):
         from .retained_gain_observation import NativeGainWitness,StaticGainMatcher
@@ -410,7 +417,9 @@ class HardwareBackend:
                     errors.append(status.last_error)
             enabled = bool(status and all(status.motor_enabled) and all(status.motor_enable_valid) and status_age < 1)
             # Match the existing driver's target/feedback watchdog at 0.2 s.
-            connected = self._positions is not None and age < 0.2 and status_age < 0.2
+            # ROS float arrays can yield NumPy scalars. A stale CAN age must
+            # still produce a Python bool for HTTP/WebSocket state encoding.
+            connected = bool(self._positions is not None and age < 0.2 and status_age < 0.2)
             command_ready = bool(connected and enabled and self._ready_since is not None
                                  and now - self._ready_since >= .1)
             if 'controlled_startup' in self._control:
@@ -555,6 +564,9 @@ class HardwareBackend:
         if state['enabled']:
             self.command(target)
         return list(state['positions'])
+
+    def capture_hold_position(self, actuator=None):
+        return self.exit_freedrive(actuator)
 
     def command(self, q, dq=None, torque=None, *, kp_override=None):
         values = list(map(float, q))

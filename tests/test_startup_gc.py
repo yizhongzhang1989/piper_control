@@ -9,7 +9,8 @@ from robot_application_toolkit import process_gc
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_gc_policy_is_explicit_and_precedes_command_services(monkeypatch, enabled):
+@pytest.mark.parametrize("http", [False, True])
+def test_gc_policy_is_explicit_and_precedes_command_services(monkeypatch, enabled, http):
     events = []
     controller = SimpleNamespace(close=lambda: events.append("closed"))
     bridge = SimpleNamespace(close=lambda: events.append("bridge_closed"),
@@ -25,7 +26,10 @@ def test_gc_policy_is_explicit_and_precedes_command_services(monkeypatch, enable
         "piper_control.model": SimpleNamespace(RobotModel=lambda **kwargs: object()),
         "piper_control.controller": SimpleNamespace(RobotController=lambda *a, **kw: controller),
         "piper_control.backends.simulation": SimpleNamespace(SimulationBackend=lambda *a, **kw: object()),
-        "piper_control.server": SimpleNamespace(create_app=lambda *a: (events.append("app"), app)[1]),
+        "piper_control.server": SimpleNamespace(create_app=lambda *a, **kw: (events.append("app"), app)[1]),
+        "piper_control.runtime": SimpleNamespace(
+            reserve_namespace=lambda ns: SimpleNamespace(close=lambda: events.append("identity_closed")),
+            serve_ros=lambda c, b: (b.start(), events.append("serve"))),
         "piper_control.ros_bridge": SimpleNamespace(RosBridge=make_bridge),
         "control_msgs.action": SimpleNamespace(FollowJointTrajectory=object()),
         "uvicorn": SimpleNamespace(run=lambda *a, **kw: events.append("serve")),
@@ -34,10 +38,13 @@ def test_gc_policy_is_explicit_and_precedes_command_services(monkeypatch, enable
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(__main__, "load_control_profile", lambda *a: {})
     monkeypatch.setattr(process_gc, "freeze_startup_heap", lambda: (events.append("freeze"), {})[1])
-    monkeypatch.setattr(sys, "argv", ["piper_control", "--ros"] + (["--freeze-startup-heap"] if enabled else []))
+    monkeypatch.setattr(sys, "argv", ["piper_control", "--ros"]
+                        + (["--http-port", "8088"] if http else [])
+                        + (["--freeze-startup-heap"] if enabled else []))
     __main__.main()
-    assert events == ["app", "bridge"] + (["freeze"] if enabled else []) + ["bridge_started", "serve", "bridge_closed", "closed"]
-    assert app.state.ros_bridge is bridge
+    assert events == (["bridge"] + (["freeze"] if enabled else [])
+                      + (["app"] if http else [])
+                      + ["bridge_started", "serve", "bridge_closed", "closed", "identity_closed"])
 
 
 @pytest.mark.parametrize("deferred", [False, True])

@@ -50,7 +50,7 @@ def run(spec_path):
         raise ValueError("kd outside driver range")
     context = Context()
     rclpy.init(context=context, signal_handler_options=SignalHandlerOptions.NO)
-    node = rclpy.create_node("piper_position_guardian", context=context)
+    node = rclpy.create_node("piper_position_guardian", namespace=spec["namespace"], context=context)
     executor = SingleThreadedExecutor(context=context)
     executor.add_node(node)
     namespace = spec["namespace"].rstrip("/")

@@ -67,7 +67,7 @@ RMS 为 `0 rad/s`（反馈分辨率内），电流交流 RMS 为 `0.00425135 A`�
 不能将全机描述为绝对零运动。同期音频长 `15 s`，80–84 Hz 为 `-81.286 dBFS`，
 仍含环境声，不能据此宣称所有声音消失。
 
-新增 `scripts/diagnose_hold.py` 只被动接收 CAN；每关节反馈按实际 `100 Hz`、MIT
+新增 `tools/diagnose_hold.py` 只被动接收 CAN；每关节反馈按实际 `100 Hz`、MIT
 按 `200 Hz` 检查采样数、覆盖时间和间隙，再检查速度 RMS 与电流交流 RMS。
 本台、本姿态使用 `--max-speed-rms 0.01 --max-current-ac-rms 0.02`，缺数据或
 超限均失败。这些阈值是本次实测验收门槛，不是通用安全保证。`--audio` 可选，

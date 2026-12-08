@@ -35,6 +35,7 @@ void require_sample(const Feedback & sample, double speed_limit = max_speed) {
   }
   for (size_t i = 0; i < 6; ++i) {
     if (!sample.enabled[i] || !std::isfinite((*sample.position)[i]) ||
+        (sample.motor_position && !std::isfinite((*sample.motor_position)[i])) ||
         !std::isfinite(sample.velocity[i]) || std::abs(sample.velocity[i]) > speed_limit ||
         !std::isfinite(sample.torque[i])) {
       throw std::runtime_error("Startup requires six already-enabled stationary joints");
@@ -77,6 +78,10 @@ void ControlledStartup::check(const Feedback & sample, double now) {
       if (std::abs((*sample.position)[i] - origin_[i]) > max_excursion) {
         throw std::runtime_error("Startup joint displacement exceeds the frozen interval");
       }
+      if (motor_origin_ && (!sample.motor_position ||
+          std::abs((*sample.motor_position)[i] - (*motor_origin_)[i]) > max_excursion)) {
+        throw std::runtime_error("Startup motor displacement exceeds the frozen interval");
+      }
     }
     double observed_speed = 0.;
     for (double speed : sample.velocity) observed_speed = std::max(observed_speed, std::abs(speed));
@@ -114,6 +119,7 @@ void ControlledStartup::prepare(const StartupIdentity & identity, const std::str
   reseed_existing_mit_ = reseed_existing_mit;
   identity_ = identity;
   for (size_t i = 0; i < 6; ++i) origin_[i] = (*sample.position)[i];
+  motor_origin_ = sample.motor_position;
   started_ = last_observed_ = now;
   phase_ = Phase::Observing;
 }
@@ -126,8 +132,9 @@ void ControlledStartup::freeze(const StartupIdentity & identity, const MitTarget
   require_static_mit_output(output);
   for (size_t i = 0; i < 6; ++i) {
     const double nominal = output.position[i] - output.gravity_offset[i];
-    if (std::abs(nominal - (*sample.position)[i]) > .00005) {
-      throw std::invalid_argument("First nominal hold must match measured joints after bounded gravity compensation");
+    const double measured = sample.motor_position ? (*sample.motor_position)[i] : (*sample.position)[i];
+    if (std::abs(nominal - measured) > .00005) {
+      throw std::invalid_argument("First nominal hold must match measured motor coordinates after bounded gravity compensation");
     }
   }
   const auto frames = encode_mit_command(output);

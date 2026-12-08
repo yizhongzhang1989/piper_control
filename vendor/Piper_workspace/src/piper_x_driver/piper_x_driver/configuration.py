@@ -60,11 +60,12 @@ class ArmConfig:
 
 
 def default_config_path() -> Path:
-    """Directory holding this machine's arm files: $PIPER_CONFIG_DIR/arms."""
+    """Optional environment default for direct native-driver callers."""
     root = os.environ.get('PIPER_CONFIG_DIR')
     if not root:
         raise FileNotFoundError('PIPER_CONFIG_DIR is not set; source setup_env.bash')
-    return Path(root) / 'arms'
+    root = Path(root)
+    return root / 'piper.yaml' if (root / 'piper.yaml').is_file() else root / 'arms'
 
 
 def bounded(value, name: str, lower: float, upper: float) -> float:
@@ -93,11 +94,11 @@ def _calibration(raw: str, base: Path, loader):
 
 
 class FleetConfig:
-    """Arm directory: every *.yaml in it configures one arm present on this machine."""
+    """One arm YAML file, or a legacy directory of arm files."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path).resolve(strict=True)
-        files = sorted(self.path.glob('*.yaml'))
+        files = [self.path] if self.path.is_file() else sorted(self.path.glob('*.yaml'))
         if not files:
             raise ValueError(f'No arm configuration in {self.path}; copy from config/examples/arms')
         self.effectors: dict[str, Effector] = {}

@@ -10,10 +10,13 @@ import pytest
 import yaml
 
 from piper_control.ros_observation import FeedbackReader
+from piper_control.configuration import default_config
 
 
 def config():
-    return yaml.safe_load(Path('vendor/Piper_workspace/config/arms/arm_2.yaml').read_text())
+    values = yaml.safe_load(default_config().read_text())
+    values['namespace'] = '/arm_2'
+    return values
 
 
 def test_observation_preserves_teaching_fault_and_expires_measurements(monkeypatch):
@@ -36,6 +39,32 @@ def test_observation_preserves_teaching_fault_and_expires_measurements(monkeypat
     clock[0] += 1.
     assert not reader.read()['connected']
     assert reader.read()['feedback_age'] >= 1.
+
+
+@pytest.mark.parametrize('age', [.01, .3])
+def test_numpy_can_age_remains_serializable_over_http_and_websocket(age):
+    import numpy as np
+    from fastapi.testclient import TestClient
+    from piper_control.controller import RobotController
+    from piper_control.model import RobotModel
+    from piper_control.server import create_app
+
+    reader = FeedbackReader(config())
+    reader._on_joints(SimpleNamespace(name=[f'joint{i}' for i in range(1, 7)],
+        position=[.1]*6, velocity=[0.]*6, effort=[.2]*6))
+    reader._on_status(SimpleNamespace(ctrl_mode=1, mode_feedback=6, teach_status=2,
+        feedback_age=np.array([age]*11, dtype=np.float32),
+        motor_enabled=[True]*6, motor_enable_valid=[True]*6,
+        err_code=0, arm_status=0, last_error=''))
+    controller = RobotController(reader, RobotModel())
+    # No lifespan/control thread: only encode existing feedback, never command.
+    client = TestClient(create_app(controller))
+    response = client.get('/api/state')
+    assert response.status_code == 200
+    assert response.json()['connected'] is (age < .2)
+    with client.websocket_connect('/ws/state') as websocket:
+        assert websocket.receive_json()['connected'] is (age < .2)
+    client.close()
 
 
 def test_ros_observation_has_feedback_only_and_never_owns_commands(tmp_path, monkeypatch):
@@ -64,7 +93,7 @@ def test_ros_observation_has_feedback_only_and_never_owns_commands(tmp_path, mon
     received = []
     node.create_subscription(String, '/robot/state', lambda msg: received.append(json.loads(msg.data)), 1)
     process = subprocess.Popen([sys.executable, '-m', 'piper_control.ros_observation',
-        '--workspace', str(tmp_path / 'workspace'), '--information-output', str(information)],
+        '--config', str(folder / 'arm_2.yaml'), '--namespace', '/robot', '--information-output', str(information)],
         env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         deadline = time.monotonic()+15.

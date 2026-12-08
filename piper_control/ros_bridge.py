@@ -14,7 +14,7 @@ from robot_runtime_common.serialization import json_scalar
 
 
 class RosBridge:
-    def __init__(self, controller, namespace="/robot", rate_hz=200.0, *, autostart=True):
+    def __init__(self, controller, namespace="/piper", rate_hz=200.0, *, autostart=True):
         if type(autostart) is not bool:
             raise ValueError("autostart must be boolean")
         import rclpy

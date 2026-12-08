@@ -92,9 +92,8 @@ def test_hardware_zero_stiffness_does_not_modify_saved_gains_or_firmware_mode():
 
 def test_tracking_freedrive_reanchors_motor_coordinates_and_discards_old_integral(tmp_path):
     b = tracking_backend(tmp_path)
-    zero_commands = []; exit_commands = []
+    zero_commands = []
     b.raw.command_freedrive = lambda q: zero_commands.append(list(q))
-    b.raw.exit_freedrive = lambda q: exit_commands.append(list(q))
     try:
         b.integral.bias = (.001,)*6
         old = b.receiver.value
@@ -105,7 +104,7 @@ def test_tracking_freedrive_reanchors_motor_coordinates_and_discards_old_integra
         assert zero_commands[-1] == list(motor)
         assert b.integral.bias == (0.,)*6
         assert b.exit_freedrive() == list(joints)
-        assert exit_commands[-1] == list(motor)
+        assert b.raw.sent[-1][0] == motor
         b.command(joints)
         np.testing.assert_allclose(b.raw.sent[-1][0], motor, atol=1e-12)
     finally:

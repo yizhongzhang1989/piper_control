@@ -16,7 +16,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 
-ASSET_DIR = Path(__file__).parent / "assets" / "model"
+ASSET_DIR = Path(__file__).resolve().parent / "assets" / "model"
 
 
 def finite_vector(value: Sequence[float], size: int, name: str) -> np.ndarray:

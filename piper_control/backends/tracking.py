@@ -307,7 +307,7 @@ class TrackingBackend(PairedHoldBackend):
             self._nominal = list(self.initial_target)
             self._actuator = list(initial)
             self.feedforward = feedforward or ReferenceFeedforward(
-                raw.config, raw.workspace / 'config/arms' / f'{raw.arm_id}.yaml', settings)
+                raw.config, raw.config_path, settings)
             if self._hold_reference and (self._mapping_learning_enabled or self._reconstruction is not None
                                          or getattr(self.feedforward, 'dynamics', None) is not None):
                 raise RuntimeError('Restored reference requires fixed mapping and raw output without dynamics')
@@ -854,18 +854,21 @@ class TrackingBackend(PairedHoldBackend):
             return list(sample.joints)
 
     def exit_freedrive(self):
+        return self.capture_hold_position()
+
+    def capture_hold_position(self):
         with self._command_lock:
             sample = self.receiver.sample()
             sample.validate()
             if self._reconstruction:
                 sample = self._reconstruction.correct(sample, self.mapper.offset)
             self.mapper = CoordinateMapper(tuple(m-q for m,q in zip(sample.motor, sample.joints)), **self._mapping_options)
-            self.integral.bias = (0.,)*6
+            self.integral.reset()
             self._freeze_until = time.monotonic()+6.
             self._last_velocity = (0.,)*6
             self._nominal, self._actuator = list(sample.joints), list(sample.motor)
             self.raw.kd = list(self._hold_kd)
-            self.raw.exit_freedrive(sample.motor)
+            self.raw.command(sample.motor, [0.]*6, torque=[0.]*6)
             if getattr(self.feedforward, 'dynamics', None):
                 self.feedforward.dynamics.reset()
             self._queue_checkpoint()

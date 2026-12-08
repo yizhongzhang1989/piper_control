@@ -77,6 +77,7 @@ private:
   std::string failure_;
   std::string ignored_echo_;
   Vec6 origin_{};
+  std::optional<Vec6> motor_origin_;
   double started_{0}, last_observed_{0}, prepared_at_{0}, holding_since_{0}, issued_at_{0};
   double settling_since_{0};
   double previous_max_speed_{0}, transition_travel_{0};

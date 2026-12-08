@@ -8,4 +8,4 @@ apt-get download ros-humble-control-msgs
 for package in ros-humble-control-msgs_*.deb; do
     dpkg-deb -x "$package" .
 done
-printf 'Installed user-local ROS action messages. Source scripts/env.sh again.\n'
+printf 'Installed user-local ROS action messages. Run scripts/build_ros.sh, then source install/setup.bash.\n'

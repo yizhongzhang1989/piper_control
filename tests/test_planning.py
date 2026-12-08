@@ -31,7 +31,7 @@ def test_cartesian_line_and_circle_follow_task_space_geometry():
 
 def test_named_trajectory_preserves_order_and_checks_interpolation_extrema():
     model = RobotModel()
-    planner = Planner(model)
+    planner = Planner(model, max_velocity=.3)
     start = np.array([0, 0.5, -0.5, 0, 0.2, 0])
     end = start + [0.1, 0.02, -0.03, 0.01, 0.02, -0.02]
     reversed_names = model.names[::-1]

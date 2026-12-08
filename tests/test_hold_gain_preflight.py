@@ -11,7 +11,7 @@ from piper_control.backends.hold_gain_preflight import (
 )
 
 
-CONFIG = Path(__file__).parents[1] / 'vendor/Piper_workspace/config/examples/arms'
+CONFIG = Path(__file__).parents[1] / 'config/examples/arms'
 
 
 def basis():

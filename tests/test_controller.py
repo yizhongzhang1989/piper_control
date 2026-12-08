@@ -303,7 +303,7 @@ def test_feedback_outage_preserves_nominal_target_on_recovery(monkeypatch, durin
 def test_stream_timeout_stop_and_physics_motion_success():
     model = RobotModel()
     backend = SimulationBackend(model)
-    controller = RobotController(backend, model, goal_tolerance=0.001, feedback_timeout=1)
+    controller = RobotController(backend, model, max_velocity=.3, goal_tolerance=0.001, feedback_timeout=1)
     try:
         controller.enable()
         initial = np.asarray(controller.state()["positions"])

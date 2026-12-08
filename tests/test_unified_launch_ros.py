@@ -1,0 +1,221 @@
+"""Unified hardware launch against firmware fixtures in a private virtual CAN network.
+
+These tests exercise the real native driver and Python adapter, never a real arm.
+"""
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+import yaml
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("PIPER_TEST_VCAN") != "1", reason="Private virtual CAN required"
+)
+
+
+def require_private_can():
+    assert int(os.environ["ROS_DOMAIN_ID"]) not in (0, 42)
+    assert os.environ["ROS_LOCALHOST_ONLY"] == "1"
+    assert os.readlink("/proc/self/ns/net") != os.environ["PIPER_TEST_PARENT_NETNS"]
+    assert {name for _, name in socket.if_nameindex()} == {"lo", "testcan0"}
+
+
+def unused_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for(check, evidence, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            result = check()
+            if result:
+                return result
+        except (OSError, ValueError, RuntimeError):
+            pass
+        time.sleep(.025)
+    pytest.fail(evidence())
+
+
+def state(port):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=.5) as response:
+        return json.load(response)
+
+
+def running(pid):
+    path = Path(f"/proc/{pid}/stat")
+    return path.exists() and path.read_text().split(") ", 1)[1][0] != "Z"
+
+
+@pytest.fixture
+def runtime(tmp_path):
+    require_private_can()
+    from piper_control.configuration import default_config
+
+    shutil.copytree(default_config().parent, tmp_path / "robot config")
+    config_path = tmp_path / "robot config/piper.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    config.update(id="unified_test", namespace="/piper", can_port="testcan0")
+    config_path.write_text(yaml.safe_dump(config))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MMC_")}
+    env.update(XDG_STATE_HOME=str(tmp_path / "state"),
+               ROBOT_PARAMETER_STORE="none", ROBOT_STATE_STORE="none",
+               PIPER_CONFIG_DIR="/invalid/environment/config")
+    processes = []
+    driver_pid_file = tmp_path / "state/piper_control/driver_unified_test.pid"
+    driver_log = driver_pid_file.with_suffix(".log")
+
+    def launch(*arguments):
+        log = tmp_path / f"launch_{len(processes)}.log"
+        with log.open("w") as stream:
+            process = subprocess.Popen(
+                ["ros2", "launch", "piper_control", "control.launch.py",
+                 "backend:=hardware", f"config:={config_path}", *arguments],
+                env=env, cwd=tmp_path, stdin=subprocess.DEVNULL,
+                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+        processes.append(process)
+        return process, log
+
+    def evidence():
+        return "\n".join(path.read_text() for path in [*tmp_path.glob("launch_*.log"), driver_log]
+                         if path.is_file())
+
+    def close():
+        for process in reversed(processes):
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGINT)
+                try:
+                    process.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=3)
+        if driver_pid_file.exists():
+            pid = int(driver_pid_file.read_text())
+            if running(pid):
+                os.killpg(pid, signal.SIGINT)
+                wait_for(lambda: not running(pid), evidence, timeout=10)
+
+    yield launch, driver_pid_file, evidence, close
+    close()
+
+@pytest.fixture
+def firmware(runtime):
+    require_private_can()
+    stop = threading.Event()
+    received = []
+    bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+    bus.bind(("testcan0",))
+    bus.setblocking(False)
+
+    def send(can_id, data):
+        bus.send(struct.pack("=IB3x8s", can_id, len(data), data))
+
+    def emulate():
+        control, motion = 2, 6
+        q = [.1, .5, -.5, .2, .2, .2]
+        encoded = [round(x * 180000 / math.pi) for x in q]
+        while not stop.is_set():
+            while True:
+                try:
+                    frame = bus.recv(16)
+                except BlockingIOError:
+                    break
+                can_id, size, data = struct.unpack("=IB3x8s", frame)
+                received.append((can_id, data))
+                if can_id == 0x4AF and size == 1 and data[0] == 1:
+                    version = bytearray(88)
+                    version[:8], version[60:68] = b"H-V1.2-1", b"S-V1.9-1"
+                    for i in range(0, 88, 8):
+                        send(0x4AF, version[i:i+8])
+                elif can_id == 0x151:
+                    control, motion = data[0], data[1]
+            for i in range(3):
+                send(0x2A5+i, struct.pack(">ii", *encoded[i*2:i*2+2]))
+            send(0x2A8, bytes([0, 0, 0, 0, 0, 0, 64, 0]))
+            send(0x2A1, bytes([control, 0, motion, 2, 0, 0, 0, 0]))
+            for i in range(6):
+                send(0x251+i, struct.pack(">hhi", 0, 0, round(q[i]*1000)))
+                send(0x261+i, bytes([0, 0, 0, 0, 0, 64, 0, 0]))
+            stop.wait(.003)
+
+    thread = threading.Thread(target=emulate)
+    thread.start()
+    yield received
+    try:
+        runtime[3]()
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+        bus.close()
+
+
+@pytest.mark.parametrize("dashboard", [False, True])
+def test_one_launch_starts_driver_and_reuses_persistent_hold(runtime, firmware, dashboard):
+    launch, pid_file, evidence, _ = runtime
+    from robot_application_toolkit.ros_state import RosRobotClient
+    ui_port = unused_port()
+    client = RosRobotClient(namespace="/piper")
+    arguments = []
+    if dashboard:
+        arguments.append(f"dashboard_port:={ui_port}")
+    process, log = launch(*arguments)
+    current = wait_for(lambda: client.state(), evidence)
+    assert current["connected"] and current["enabled"] and not current["errors"], current
+    assert current["extra"]["namespace"] == "/piper"
+    assert current["extra"]["driver"]["position_hold_on_timeout"] is True
+    pid = int(pid_file.read_text())
+    assert running(pid) and current["extra"]["driver_pid"] == pid
+    assert any(frame[0] == 0x4AF for frame in firmware), "Native firmware startup must run"
+    if dashboard:
+        assert wait_for(lambda: state(ui_port), evidence)["connected"]
+        match = re.search(r"\[piper_dashboard-\d+\]: process started with pid \[(\d+)\]", log.read_text())
+        assert match, evidence()
+        os.kill(int(match[1]), signal.SIGINT)
+        wait_for(lambda: "process has finished cleanly" in log.read_text(), evidence)
+        assert process.poll() is None and client.state()["connected"] and running(pid)
+    else:
+        assert "piper_dashboard-" not in log.read_text()
+    os.killpg(process.pid, signal.SIGINT)
+    assert process.wait(timeout=12) == 0, evidence()
+    assert running(pid), "Control-service exit must preserve the native hold process"
+    replacement, replacement_log = launch()
+    assert wait_for(lambda: client.state(), evidence)["connected"]
+    assert int(pid_file.read_text()) == pid and running(pid)
+    assert "Using existing Piper driver at /piper" in replacement_log.read_text()
+    assert "Started Piper driver" not in replacement_log.read_text()
+    assert replacement.poll() is None
+    client.close()
+
+
+def test_driver_failure_is_not_reported_as_ready(runtime):
+    launch, pid_file, evidence, _ = runtime
+    process, _ = launch()
+    assert process.wait(timeout=15) != 0, evidence()
+    assert pid_file.exists()
+    assert "CAN receive stream did not become ready" in evidence()
+    assert "Driver exited" in evidence()
+
+
+def test_duplicate_namespace_rejected_before_driver_start(runtime):
+    from piper_control.runtime import reserve_namespace
+    launch, pid_file, evidence, _ = runtime
+    with reserve_namespace('/piper'):
+        process, _ = launch()
+        assert process.wait(timeout=8) != 0, evidence()
+    assert not pid_file.exists(), evidence()
+    assert "already owns ROS namespace" in evidence()

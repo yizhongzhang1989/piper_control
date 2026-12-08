@@ -26,10 +26,17 @@ function feedback(message, kind = '') {
   $('command-feedback').className = `command-feedback ${kind}`;
 }
 
-async function request(path, body) {
+let controlToken = null;
+let acquiring = null;
+let renewing = false;
+const controlOwner = `dashboard-${crypto.randomUUID()}`;
+
+async function rawRequest(path, body, token = controlToken, keepalive = false) {
   const response = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: body === undefined ? {} : {'Content-Type': 'application/json'},
+    headers: {...(body === undefined ? {} : {'Content-Type': 'application/json'}),
+      ...(token ? {'X-Control-Token': token} : {})},
+    keepalive,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await response.json().catch(() => ({}));
@@ -39,6 +46,35 @@ async function request(path, body) {
   }
   return data;
 }
+
+async function request(path, body) {
+  if (body !== undefined && path !== '/api/stop' && !path.startsWith('/api/control/')) {
+    if (!controlToken) {
+      acquiring ||= rawRequest('/api/control/acquire', {owner: controlOwner, ttl_s: 3}, null)
+        .then(lease => { controlToken = lease.token; }).finally(() => { acquiring = null; });
+      await acquiring;
+    }
+  }
+  return rawRequest(path, body);
+}
+
+setInterval(async () => {
+  if (!controlToken || renewing) return;
+  renewing = true;
+  const token = controlToken;
+  try { await rawRequest('/api/control/renew', {ttl_s: 3}, token); }
+  catch (error) {
+    if (controlToken === token) controlToken = null;
+    feedback(`控制权已失效：${error.message}。检查状态后重新操作。`, 'error');
+  } finally { renewing = false; }
+}, 1000);
+
+window.addEventListener('pagehide', () => {
+  if (controlToken) {
+    rawRequest('/api/control/release', {}, controlToken, true).catch(() => {});
+    controlToken = null;
+  }
+});
 
 async function command(path, body, message) {
   feedback('正在发送指令…');
@@ -262,7 +298,7 @@ $('joint-form').onsubmit = event => {
   event.preventDefault();
   if (!connected || !state?.enabled) return;
   const positions = (info?.joint_names || state.joint_names).map((_, i) => Number($(`joint-${i}`).value) * RAD);
-  command('/api/movej', {positions, duration: Number($('joint-duration').value)}, '关节轨迹已提交');
+  command('/api/movej', {positions, duration: Number($('joint-duration').value)}, '关节目标已提交');
 };
 
 $('tcp-form').onsubmit = event => {

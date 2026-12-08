@@ -17,13 +17,13 @@
 
 ```bash
 .venv/bin/python -m piper_control --backend sim \
-  --arm-config vendor/Piper_workspace/config/arms/arm_2.yaml
+  --config config/piper.yaml
 ```
 
-也可传入原工作空间的 `~/Documents/Piper_workspace/config/arms/arm_2.yaml`。
+默认读取根目录 `config/piper.yaml`，也可传入其他配置文件。
 `gravity_config`、`friction_config` 按臂配置文件所在目录解析，仿真不修改这些文件。
 指定配置时末端类型随配置选择；显式给出的 `--end-effector` 必须与它一致。
-真机继续用 `--workspace`、`--arm` 选择原驱动配置，不能使用 `--arm-config` 改写它。
+真机和仿真使用相同的 `--config FILE` 入口。
 通用服务的控制 profile 可额外设置 `friction_scale: 0.0`，覆盖臂配置中的补偿比例；
 Python 对应 `SimulationBackend(arm_config=..., friction_scale=0.0)`。这个覆盖只关闭
 控制器的摩擦前馈，仿真中的标定摩擦负载、重力补偿和自适应增益仍然保留。
@@ -34,8 +34,8 @@ Python 对应 `SimulationBackend(arm_config=..., friction_scale=0.0)`。这个�
 ```bash
 source scripts/env.sh
 python -m piper_control --backend sim \
-  --arm-config vendor/Piper_workspace/config/arms/arm_2.yaml \
-  --control-profile piper_control/assets/tcp_tracking.yaml
+  --config config/piper.yaml \
+  --control-profile config/profiles/tcp_tracking.yaml
 ```
 
 此时仿真采用同样的慢速位置积分、死区、限幅、限速与运动/静止阻尼切换，并以

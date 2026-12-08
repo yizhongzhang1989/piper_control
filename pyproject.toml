@@ -15,6 +15,7 @@ diagnostics = ["opencv-python-headless>=4.8,<4.12", "matplotlib>=3.6"]
 
 [project.scripts]
 piper-control = "piper_control.__main__:main"
+piper-dashboard = "piper_control.dashboard:main"
 
 [tool.setuptools.packages.find]
 include = ["piper_control*"]
@@ -24,3 +25,9 @@ piper_control = ["web/**/*", "web/*", "assets/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.setuptools.data-files]
+"share/piper_control/config" = ["config/piper.yaml", "config/README.md"]
+"share/piper_control/config/profiles" = ["config/profiles/*.yaml"]
+"share/piper_control/config/calibration" = ["config/calibration/*.yaml"]
+"share/piper_control/config/examples/arms" = ["config/examples/arms/*.yaml"]

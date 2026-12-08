@@ -129,7 +129,12 @@ protected:
           ok = send(0x2a1, {{physical_teach_.load() == 1 ? uint8_t(2) : control, 0, motion, physical_teach_.load(), 0, 0, 0, 0}}) && ok;
           for (size_t i = 0; i < 6; ++i) {
             const auto speed = static_cast<uint16_t>(i == 0 ? reported_speed_.load() : 0);
-            ok = send(0x251 + i, {{static_cast<uint8_t>(speed >> 8), static_cast<uint8_t>(speed), 0, 0, 0, 0, 0, 0}}) && ok;
+            // Independent high-speed encoder coordinates, in milliradians.
+            const std::array<int32_t, 6> motor{{103, 498, -508, 205, 196, 201}};
+            const auto position = static_cast<uint32_t>(motor[i]);
+            ok = send(0x251 + i, {{static_cast<uint8_t>(speed >> 8), static_cast<uint8_t>(speed), 0, 0,
+              static_cast<uint8_t>(position >> 24), static_cast<uint8_t>(position >> 16),
+              static_cast<uint8_t>(position >> 8), static_cast<uint8_t>(position)}}) && ok;
             ok = send(0x261 + i, {{0, 0, 0, 0, 0, 64, 0, 0}}) && ok;
           }
           if (!ok) stream_ok_.store(false);
@@ -151,8 +156,8 @@ protected:
     ASSERT_NO_THROW(arm_->prepare_controlled_startup(identity_));
     ASSERT_TRUE(eventually([&] { return arm_->controlled_startup_status().phase == Phase::Prepared; }))
       << arm_->controlled_startup_status().failure;
-    const auto sample = arm_->snapshot(); ASSERT_TRUE(sample.position);
-    std::copy_n(sample.position->begin(), 6, output_.position.begin());
+    const auto sample = arm_->snapshot(); ASSERT_TRUE(sample.motor_position);
+    output_.position = *sample.motor_position;
     ASSERT_NO_THROW(arm_->freeze_controlled_startup(identity_, output_));
     ASSERT_EQ(arm_->can_tx_frames(), 1u); // Diagnostic query only.
   }

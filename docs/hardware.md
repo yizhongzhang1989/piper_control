@@ -19,7 +19,7 @@ enable 接口后再发送运动。使用标准 ROS action 需安装 `ros-humble-
 
 ## 位置控制参数
 
-默认加载仓库中的 [position_control.yaml](../piper_control/assets/position_control.yaml)，
+默认加载仓库中的 [position_control.yaml](../config/profiles/position_control.yaml)，
 为本机 `arm_2` 的位置与轨迹跟踪采用以下运行时设置：
 
 | 参数 | 当前设置 |
@@ -52,11 +52,11 @@ J1–J3 的位置增益继续用于减小稳态偏差；低速位置控制保持
 约 ±0.3° 的原始关节反馈置零区间；适配层可在该区间保留电机反馈连续性，
 同时冻结无效的坐标学习并暴露原始值与估算标记，见 [诊断及限制](tcp-zero-feedback.md)。
 
-当前真机示例使用 `--max-velocity 3.141592653589793`，即服务上限 180°/s；
-J1–J5 的有效上限为 180°/s，J6 保留原 URDF 的 `3 rad/s`（约 171.9°/s）约束。
-Dashboard 按填写的运动时间规划轨迹，提高上限不会自动缩短已填写的时长。
-这项启动参数同样约束通用接口；历史真机验收仍使用 `0.05 rad/s`。
-它约束下发的关节目标速度，不能保证实际速度绝不超过设定值。
+当前启动示例默认关闭软件关节速度上限，Dashboard 的关节运动默认时间为 `0`，
+直接提交位置目标；正时长仍生成插值。可选 `--max-velocity` 或参数页的逐轴上限
+约束目标轨迹，不能保证实际速度绝不超过设定值；启用的上限不超过各轴 URDF 值。
+详见 [直接关节目标](direct-joint-target.md)。历史真机验收使用 `0.05 rad/s`，
+不能作为直接目标模式的最大速度验收：
 以 `0.05 rad/s` 上限完成的 10 项真机运动复验通过，最大终点
 误差 `0.00955 rad`，记录的运动采样速度峰值 `0.113 rad/s`；各轮实测结果与
 对应参数见 [验证记录](validation.md)。旧参数的终点通过记录不能代替静止复验。
@@ -68,7 +68,7 @@ Dashboard 按填写的运动时间规划轨迹，提高上限不会自动缩短�
 
 ```bash
 source scripts/env.sh
-python scripts/diagnose_hold.py --can can1 --seconds 15 \
+python tools/diagnose_hold.py --can can1 --seconds 15 \
   --output .runtime/hold.json --max-speed-rms 0.01 --max-current-ac-rms 0.02
 # 可选：在同一命令追加 --audio .runtime/hold.wav
 ```
@@ -87,8 +87,9 @@ dBFS；麦克风增益和音频/CAN 时间关系未经标定，不能解释成 d
 ## 停止与 API 生命周期
 
 新轨迹和实时流从最后下发的位置目标接续，避免静态跟踪误差造成目标跳变。
-正常停止、取消、实时流超时或终点跟踪超时会停止目标推进，保持最后有效位置目标，
-并将目标速度归零；实测反馈仍用于状态与成功判定。API 正常退出时，
+定时轨迹、全轴限速流和 `twist` 在停止或超时时保持最后有效位置目标；直接目标和
+含不限速轴的关节／位姿流则捕获实测当前位置保持，结束对旧目标的追踪。
+目标速度归零；实测反馈仍用于状态与成功判定。API 正常退出时先结束直接目标，
 控制循环继续发送最后期望位置，直到后端 `hold()` 完成保持交接，再关闭 API 的
 ROS 适配层。全过程保留 MIT 模式，不发送固件关节位置指令，也不进入拖动模式。
 这避免模式切换时固件沿用旧位置目标，并避免重复以实测误差位置作为新目标。
@@ -127,8 +128,8 @@ ROS 适配层。全过程保留 MIT 模式，不发送固件关节位置指令�
 
 ```bash
 source scripts/env.sh
-python -m piper_control --backend hardware --workspace "$PIPER_WORKSPACE" \
-  --arm arm_2 --launch-driver --ros --max-velocity 3.141592653589793 --port 8090
+python -m piper_control --backend hardware --config config/piper.yaml \
+  --launch-driver --ros --port 8088
 ```
 
 构建仓库内的修订驱动仅供下一次有计划启动使用；不要在运行中的机械臂上热替换 CAN
@@ -165,8 +166,7 @@ PDF 第 25–26 页规定：绿灯常亮表示轨迹录制，绿灯闪烁表示�
 
 ```bash
 PIPER_BUILD_TESTING=ON bash scripts/build_vendor.sh --parallel-workers 2
-export PIPER_WORKSPACE="$PWD/vendor/Piper_workspace"
-source scripts/env.sh
+source install/setup.bash
 ```
 
 独立 guardian 的维护入口接受完整固定目标；这会发布控制命令，应仅用于明确的交接：
@@ -180,7 +180,7 @@ spec.json 必含 namespace、positions[6]、kp[6]、kd[6]；可含 can_port 以�
 
 ## 通用 ROS 2 接口
 
-启用 ROS bridge 后，以下端点默认位于 `/robot`，单位遵循 REP-103：
+启用 ROS bridge 后，以下端点默认位于 `/piper`，单位遵循 REP-103：
 
 | 端点 | ROS 类型 | 行为 |
 | --- | --- | --- |
@@ -191,7 +191,7 @@ spec.json 必含 namespace、positions[6]、kp[6]、kd[6]；可含 can_port 以�
 | `servo_pose` | `geometry_msgs/msg/PoseStamped` | 基座系 TCP 目标 |
 | `servo_twist` | `geometry_msgs/msg/TwistStamped` | `base_link` 或 `tcp` 系速度 |
 | `follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | 位置及可选速度轨迹，反馈、结果、取消 |
-| `stop` | `std_srvs/srv/Trigger` | 取消当前命令，保持最后下发的位置目标，目标速度归零 |
+| `stop` | `std_srvs/srv/Trigger` | 取消当前命令；直接目标捕获当前位置保持，定时轨迹保持最后下发目标；目标速度归零 |
 | `enable` | `std_srvs/srv/SetBool` | 显式使能/失能 |
 
 ROS 实时流采用 best-effort / depth 1，关节和 TCP 状态默认 200 Hz。所有命令

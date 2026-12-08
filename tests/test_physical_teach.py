@@ -51,13 +51,16 @@ class ButtonBackend(SimulationBackend):
         return self.read()['positions']
 
 
-@pytest.mark.parametrize('operation', ['trajectory', 'servo', 'freedrive', 'idle'])
+@pytest.mark.parametrize('operation', ['trajectory', 'direct', 'servo', 'freedrive', 'idle'])
 def test_button_preempts_every_software_mode_and_old_motion_never_resumes(operation):
     model = RobotModel(); b = ButtonBackend(model); c = RobotController(b, model)
     try:
         c.enable()
         target = c.state()['positions']; target[0] += .1
         if operation == 'trajectory': c.movej(target, duration=2.)
+        if operation == 'direct':
+            c.movej(target)
+            c._tick(time.monotonic(), .005)
         if operation == 'servo': c.servo_joints(target)
         if operation == 'freedrive': c.freedrive(True)
         b.press(); before = len(b.writes)
@@ -65,7 +68,8 @@ def test_button_preempts_every_software_mode_and_old_motion_never_resumes(operat
         assert len(b.writes) == before
         assert c.state()['mode'] == 'physical_teach'
         assert c._plan is None and c._stream_time is None and not c._freedrive
-        if operation == 'trajectory': assert c.state()['motion']['status'] == 'aborted'
+        assert not c._direct_target_active
+        if operation in ('trajectory', 'direct'): assert c.state()['motion']['status'] == 'aborted'
         c.stop()
         with pytest.raises(RuntimeError, match='Physical|物理'):
             c.freedrive(True)

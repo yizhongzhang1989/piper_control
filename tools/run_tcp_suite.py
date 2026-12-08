@@ -48,8 +48,8 @@ def run(args):
         raise ValueError('Robot nominal target does not match the reviewed starting posture')
     if np.max(np.abs(np.array(state['positions'])-state['target_positions'])) > .02:
         raise ValueError('Initial tracking error exceeds the suite starting envelope')
-    planner = Planner(model, max(j['velocity'] for j in info['joint_limits']))
-    planner.velocity = np.array([j['velocity'] for j in info['joint_limits']])
+    planner = Planner(model)
+    planner.velocity_limits = info.get('joint_velocity_limits', [j['velocity'] for j in info['joint_limits']])
     q = np.array(state['target_positions'])
     for motion in manifest['motions']:
         if motion['kind'] not in ('line', 'arc') or not motion['name'].replace('-', '').replace('_', '').isalnum():

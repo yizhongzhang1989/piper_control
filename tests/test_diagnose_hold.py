@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 
-spec = importlib.util.spec_from_file_location("diagnose_hold", Path(__file__).parents[1] / "scripts/diagnose_hold.py")
+spec = importlib.util.spec_from_file_location("diagnose_hold", Path(__file__).parents[1] / "tools/diagnose_hold.py")
 diagnose = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(diagnose)
 

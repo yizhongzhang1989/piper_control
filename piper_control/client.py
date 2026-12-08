@@ -33,7 +33,7 @@ class RobotClient:
     def stop_calibration(self): return self._request('POST','calibration/stop')
     def apply_calibration(self, job_id): return self._request('POST',f'calibration/{job_id}/apply')
     def motion(self, motion_id): return self._request("GET", "motions/"+motion_id)
-    def movej(self, positions, duration=None):
+    def movej(self, positions, duration=0.):
         return self._request("POST", "movej", json=dict(positions=list(positions), duration=duration))
     def movel(self, pose, **options):
         return self._request("POST", "movel", json=dict(pose=pose, **options))

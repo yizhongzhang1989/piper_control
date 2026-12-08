@@ -11,11 +11,11 @@ from pathlib import Path
 import threading
 import time
 
-import yaml
 
 from robot_runtime_common.serialization import json_scalar
 
 from .backends.hardware import HardwareBackend
+from .configuration import default_config, load_config
 
 
 class FeedbackReader:
@@ -78,12 +78,12 @@ def main():
     from .model import RobotModel
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--workspace', required=True)
-    parser.add_argument('--arm', default='arm_2')
-    parser.add_argument('--namespace', default='/robot')
+    parser.add_argument('--config', default=str(default_config()))
+    parser.add_argument('--namespace', default=None)
     parser.add_argument('--information-output', required=True)
     args = parser.parse_args(remove_ros_args()[1:])
-    config = yaml.safe_load((Path(args.workspace) / 'config' / 'arms' / (args.arm + '.yaml')).read_text())
+    config_path, config = load_config(args.config)
+    args.namespace = args.namespace or config['namespace']
     reader = FeedbackReader(config)
     controller = RobotController(reader, RobotModel(end_effector=config['end_effector']))
     information = controller.info()
@@ -92,8 +92,7 @@ def main():
     node = rclpy.create_node('piper_feedback_observer', namespace=args.namespace)
     parameters = configure(node, {
         'robot_namespace': ParameterSpec(args.namespace, choices=(args.namespace,)),
-        'arm': ParameterSpec(args.arm, choices=(args.arm,)),
-        'workspace': ParameterSpec(args.workspace, choices=(args.workspace,)),
+        'config': ParameterSpec(str(config_path), choices=(str(config_path),)),
         'publish_hz': ParameterSpec(50.0, minimum=1.0, maximum=200.0),
         'information_output': ParameterSpec(args.information_output),
     })

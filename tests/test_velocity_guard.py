@@ -183,6 +183,7 @@ def refresh_tick(c, r, clock, when):
 @pytest.mark.parametrize('kind', ['trajectory', 'settling', 'stream'])
 def test_controller_stops_before_next_reference_and_preserves_hold(controller, kind):
     c, b, r, clock = controller
+    c.configure_settings({'motion.joint_velocity': [.3]*6})
     c.configure_settings({'motion.motor_velocity_guard': .15})
     clock.now += .001
     r.refresh(clock.now)
@@ -225,6 +226,28 @@ def test_controller_stops_before_next_reference_and_preserves_hold(controller, k
     assert not c.state()['motor_velocity_guard']['armed']
     assert c.state()['motor_velocity_guard']['event'] is not None
     c.movej(start, duration=.2)
+
+
+@pytest.mark.parametrize('kind', ['movej', 'stream'])
+def test_velocity_guard_captures_current_pose_for_direct_targets(controller, kind):
+    c, b, r, clock = controller
+    c.configure_settings({'motion.motor_velocity_guard': .15})
+    clock.now += .001; r.refresh(clock.now)
+    target = np.array(Q)+[.1, 0., 0., 0., 0., 0.]
+    task = c.movej(target) if kind == 'movej' else c.servo_joints(target)
+    refresh_tick(c, r, clock, clock.now+.005)
+    np.testing.assert_array_equal(c.state()['target_positions'], target)
+    r.feed(clock.now+.001, .16)
+    refresh_tick(c, r, clock, clock.now+.005)
+    state = c.state()
+    assert state['mode'] == 'fault' and not c._direct_target_active
+    np.testing.assert_allclose(state['target_positions'], r.sample().joints, atol=1e-12)
+    np.testing.assert_allclose(b.raw.sent[-1][0], r.sample().motor, atol=1e-12)
+    assert b.raw.sent[-1][1] == (0.,)*6
+    assert b.integral.bias == b.integral.motor_lead == (0.,)*6
+    if kind == 'movej': assert c.motion(task['id'])['status'] == 'aborted'
+    refresh_tick(c, r, clock, clock.now+.005)
+    np.testing.assert_allclose(b.raw.sent[-1][0], r.sample().motor, atol=1e-12)
 
 
 def test_configuration_lease_idle_revision_and_mode_admission(controller):

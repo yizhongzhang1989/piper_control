@@ -5,7 +5,7 @@
 本仓库此前为减小位置误差提高了 J4 的 PD 增益，诱发或放大了电机局部闭环振荡。
 在目标、重力补偿和其他五轴参数不变的条件下，分开降低阻尼与刚度后，振荡显著下降。
 最终基础参数为 **`kp=32, kd=0.53`**，已写入默认
-[位置控制配置](../piper_control/assets/position_control.yaml)，当前真机也已应用。
+[位置控制配置](../config/profiles/position_control.yaml)，当前真机也已应用。
 
 原默认值为 `64/2.12`；由于保留的自适应刚度 `s_a=2`，小误差处实际约为
 `192/3.67`，分别是原参考配置 J4 的 16 倍和 4 倍。修复后实际约为 `96/0.918`。
@@ -81,7 +81,7 @@
 
 ```bash
 source scripts/env.sh
-python scripts/diagnose_hold.py --can can1 --seconds 15 \
+python tools/diagnose_hold.py --can can1 --seconds 15 \
   --output .runtime/hold-check.json --audio .runtime/hold-check.wav \
   --max-speed-rms .01 --max-current-ac-rms .02
 ```

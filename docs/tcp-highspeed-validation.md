@@ -11,7 +11,7 @@
 ## 测试范围和结果
 
 设备为 `arm_2 / can1`，带 PX6D 和夹爪，TCP 偏移 0.16 m；使用
-[tcp_tracking.yaml](../piper_control/assets/tcp_tracking.yaml)。
+[tcp_tracking.yaml](../config/profiles/tcp_tracking.yaml)。
 运动通过通用 HTTP/Python 接口提交，同时被动记录 CAN 和约 60 fps 相机视频。
 最终记录位于 `.runtime/tcp-smooth/rms-zero-final-validation/`。
 
@@ -104,7 +104,7 @@ bash scripts/start.sh hardware
 bash scripts/start.sh sim
 ```
 
-复验脚本为 `scripts/run_tcp_suite.py`，路径清单为
+复验脚本为 `tools/run_tcp_suite.py`，路径清单为
 [高速清单](tcp-final-highspeed-suite.json) 和 [多平面清单](tcp-final-orthogonal-suite.json)。
 清单对应本次已检查的 A 起点、工具和工作区，不适用于任意起始姿态。
 其严格默认检查会在未通过项处停止；本次 J2 电流事件经过单独保持复核后继续，

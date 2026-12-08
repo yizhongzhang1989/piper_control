@@ -1,7 +1,8 @@
 import argparse
 import math
-import os
 from pathlib import Path
+
+from .configuration import config_directory, default_config, load_config
 
 
 def load_control_profile(path, source_config=None):
@@ -17,12 +18,14 @@ def load_control_profile(path, source_config=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Common robot control service and 3D dashboard")
+    parser = argparse.ArgumentParser(description="Headless robot control service (dashboard runs separately)")
     parser.add_argument("--backend", choices=("sim", "hardware"), default="sim")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument("--http-port", "--port", dest="http_port", type=int,
+                        help="optional legacy HTTP API; omitted starts ROS only")
     parser.add_argument("--rate", type=float, default=200.)
-    parser.add_argument("--max-velocity", type=float, default=.3, help="configured joint speed cap, rad/s")
+    parser.add_argument("--max-velocity", type=float, default=None,
+                        help="optional joint reference speed cap, rad/s; omitted means no software cap")
     parser.add_argument("--stream-timeout", type=float, default=.2)
     parser.add_argument("--goal-tolerance", type=float, default=.01, help="measured terminal joint error tolerance, rad")
     parser.add_argument("--joint-goal-tolerances", type=float, nargs=6,
@@ -32,16 +35,14 @@ def main():
     parser.add_argument("--goal-velocity-window", type=float, default=0., help="terminal per-joint velocity RMS window, 0..5 s; 0 uses instantaneous feedback")
     parser.add_argument("--goal-settle-time", type=float, default=.15, help="continuous position and speed dwell before success, s")
     parser.add_argument("--tcp-position-tolerance", type=float, help="additional measured TCP position tolerance for movel/movec, m")
-    parser.add_argument("--control-profile", default=str(Path(__file__).parent/"assets/position_control.yaml"),
+    parser.add_argument("--control-profile", default=str(config_directory()/"profiles/position_control.yaml"),
                         help="kp/kd and optional friction_scale YAML; 'source' restores original arm settings")
-    parser.add_argument("--workspace", default=os.environ.get("PIPER_WORKSPACE", str(Path(__file__).resolve().parents[1]/"vendor/Piper_workspace")))
-    parser.add_argument("--arm", default="arm_2")
-    parser.add_argument("--arm-config", help="simulation: reuse arm YAML gains and fitted gravity/friction models")
+    parser.add_argument("--config", default=str(default_config()), help="robot YAML; default: config/piper.yaml")
     parser.add_argument("--launch-driver", action="store_true", help="explicitly launch existing ROS CAN driver (auto-enables)")
     parser.add_argument("--monitor-motor-velocity", action="store_true",
                         help="hardware without tracking: expose a passive per-frame CAN velocity monitor; arming requires a lease")
-    parser.add_argument("--ros", action="store_true", help="expose standard ROS2 interfaces in /robot")
-    parser.add_argument("--ros-namespace", default="/robot", help="independent unified ROS namespace")
+    parser.add_argument("--ros", action="store_true", help="expose standard ROS2 interfaces")
+    parser.add_argument("--ros-namespace", help="simulation namespace override; hardware uses config namespace")
     parser.add_argument("--freeze-startup-heap", action="store_true",
                         help="opt in to freezing initialized Python objects before command services; automatic GC and feedback guards remain enabled")
     parser.add_argument("--tcp-offset", type=float, nargs=3, default=(0.,0.,.16), metavar=("X", "Y", "Z"))
@@ -53,12 +54,16 @@ def main():
         from rclpy.utilities import remove_ros_args
         cli_arguments = remove_ros_args()[1:]
     args = parser.parse_args(cli_arguments)
-    if args.backend == "hardware" and args.arm_config:
-        parser.error("--arm-config is for simulation; hardware uses --workspace and --arm configuration")
+    source_config, config = load_config(args.config)
+    namespace = args.ros_namespace or config["namespace"]
+    if args.backend == "hardware" and namespace != config["namespace"]:
+        parser.error("hardware namespace must match --config")
     if not 1 <= args.rate <= 200 or not all(math.isfinite(x) and x > 0 for x in (
-            args.max_velocity, args.stream_timeout, args.goal_tolerance, args.goal_timeout,
+            args.stream_timeout, args.goal_tolerance, args.goal_timeout,
             args.goal_velocity_tolerance, args.goal_settle_time)):
         parser.error("rate must be 1..200 Hz; velocity, timeout and tolerance must be positive and finite")
+    if args.max_velocity is not None and (not math.isfinite(args.max_velocity) or args.max_velocity <= 0):
+        parser.error("max-velocity must be positive and finite when specified")
     if args.goal_settle_time > args.goal_timeout:
         parser.error("goal-settle-time cannot exceed goal-timeout")
     if (not math.isfinite(args.goal_velocity_window) or not 0 <= args.goal_velocity_window <= 5
@@ -70,26 +75,24 @@ def main():
         parser.error("tcp-position-tolerance must be positive and finite")
     from .model import RobotModel
     from .controller import RobotController
-    from .server import create_app
-    if args.ros:
+    use_ros = args.ros or args.http_port is None
+    if use_ros:
         try:
             from control_msgs.action import FollowJointTrajectory  # noqa: F401
         except ImportError:
-            parser.error("ROS action messages missing: run scripts/install_ros_extras.sh and source scripts/env.sh")
-    source_config = (Path(args.workspace).expanduser()/"config/arms"/f"{args.arm}.yaml"
-                     if args.backend == "hardware" else args.arm_config)
+            parser.error("ROS action messages missing: run scripts/install_ros_extras.sh, rebuild, and source install/setup.bash")
+    # Reserve identity before constructing a backend or enabling a native driver.
+    from .runtime import reserve_namespace
+    identity = reserve_namespace(namespace) if use_ros else None
     gains = load_control_profile(args.control_profile, source_config)
     tracking = gains.pop('tracking', None)
     if args.monitor_motor_velocity and (args.backend != 'hardware' or tracking is not None):
         parser.error("--monitor-motor-velocity requires hardware without a tracking profile (tracking already provides it)")
-    end_effector = args.end_effector or "gripper_with_wrench"
-    if args.arm_config and args.end_effector is None:
-        import yaml
-        end_effector = yaml.safe_load(Path(args.arm_config).expanduser().read_text()).get("end_effector", end_effector)
+    end_effector = args.end_effector or config["end_effector"]
     model = RobotModel(tcp_offset=args.tcp_offset, tcp_orientation=args.tcp_orientation, end_effector=end_effector)
     if args.backend == "sim":
         from .backends.simulation import SimulationBackend
-        backend = SimulationBackend(model, arm_config=args.arm_config,
+        backend = SimulationBackend(model, arm_config=source_config,
                                     reference_friction_scale=None if tracking is None else tracking.get('friction_scale', .88),
                                     reference_friction_factors=None if tracking is None else tracking.get('friction_factors'),
                                     reference_stiction_velocity_epsilon=None if tracking is None else tracking.get('stiction_velocity_epsilon'),
@@ -105,7 +108,7 @@ def main():
                                     gain_ramp_rate=2. if tracking is None else tracking.get('gain_ramp_rate', 2.), **gains)
     else:
         from .backends.hardware import HardwareBackend
-        backend = HardwareBackend(workspace=args.workspace, arm_id=args.arm, launch_driver=args.launch_driver,
+        backend = HardwareBackend(config=source_config, launch_driver=args.launch_driver,
                                   monitor_motor_velocity=args.monitor_motor_velocity, **gains)
         if tracking is not None:
             from .backends.tracking import TrackingBackend
@@ -125,24 +128,29 @@ def main():
                                  joint_goal_tolerances=args.joint_goal_tolerances)
     bridge = None
     try:
-        if args.ros:
+        if use_ros:
             from .ros_bridge import RosBridge
-        import uvicorn
-        app = create_app(controller)
-        if args.ros:
-            bridge = RosBridge(controller, namespace=args.ros_namespace, autostart=False)
-            app.state.ros_bridge = bridge
+            bridge = RosBridge(controller, namespace=namespace, autostart=False)
         if args.freeze_startup_heap:
             import json
             from robot_application_toolkit.process_gc import freeze_startup_heap
             print(json.dumps({"process_gc": freeze_startup_heap()}), flush=True)
-        if bridge:
-            bridge.start()
-        uvicorn.run(app, host=args.host, port=args.port)
+        if args.http_port is not None:
+            import uvicorn
+            from .server import create_app
+            app = create_app(controller, ros_bridge=bridge)
+            if bridge:
+                bridge.start()
+            uvicorn.run(app, host=args.host, port=args.http_port)
+        else:
+            from .runtime import serve_ros
+            serve_ros(controller, bridge)
     finally:
         if bridge:
             bridge.close()
         controller.close()
+        if identity:
+            identity.close()
 
 
 if __name__ == "__main__":

@@ -62,7 +62,8 @@ class RuntimeSettings:
                 label='实测电机速度停止门槛', group='运动与到位', min=.005, max=3.,
                 unit='rad/s', mode='idle', type='number', nullable=True, size=None,
                 read=lambda: b.motor_velocity_guard_limit, write=c._configure_velocity_guard)
-        self._add('motion.joint_velocity', '关节速度上限', '运动与到位', c.planner, 'velocity', .001, float(max(c.model.velocity)), unit='rad/s')
+        self._add('motion.joint_velocity', '关节速度上限', '运动与到位', c.planner, 'velocity_limits', .001, float(max(c.model.velocity)), unit='rad/s', nullable=True)
+        self.fields['motion.joint_velocity']['element_nullable'] = True
         self.fields['motion.joint_velocity']['element_max']=c.model.velocity.tolist()
         for attr, label, lo, hi, unit in [
             ('stream_timeout', '实时指令超时', .02, 1., 's'),
@@ -218,13 +219,13 @@ class RuntimeSettings:
                 items = value if f['size'] is not None else [value]
                 if not isinstance(items,list) or (f['size'] is not None and len(items)!=f['size']):
                     raise ValueError(key+' has an invalid vector length')
-                if not all(type(v) in (int,float) and math.isfinite(v) and f['min']<=v<=f['max'] for v in items):
+                if not all((v is None and f.get('element_nullable')) or
+                           (type(v) in (int,float) and math.isfinite(v) and f['min']<=v<=f['max']) for v in items):
                     raise ValueError(f"{key} requires finite values in {f['min']}..{f['max']}")
             values[key] = value
         if values['motion.goal_velocity_window']+values['motion.goal_settle_time'] > values['motion.goal_timeout']:
             raise ValueError('Velocity window and dwell must fit the goal timeout')
-        if np.any(np.asarray(values['motion.joint_velocity'])>self.controller.model.velocity):
-            raise ValueError('Joint velocity exceeds the individual URDF joint limit')
+        self.controller.planner.validate_velocity_limits(values['motion.joint_velocity'])
         phase=values.get('compensation.phase_filter_hz',0.)
         if phase!=0 and not 1<=phase<=30:
             raise ValueError('Motor phase filter must be 0 (off) or within 1..30 Hz')

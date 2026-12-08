@@ -31,8 +31,8 @@ if not math.isfinite(a.max_joint_travel) or not 0 < a.max_joint_travel <= math.p
  parser.error('--max-joint-travel must be within (0, pi]')
 out=Path(a.out);out.mkdir(parents=True,exist_ok=False)
 r=RobotClient(a.url,timeout=30);before=r.state();info=r.info();assert info['backend']=='hardware';assert before['command_ready'] and before['mode']=='idle' and not before['errors']
-m=RobotModel(tcp_offset=info['tcp_offset'],tcp_orientation=info['tcp_orientation'],end_effector=info['end_effector'],angle_offsets=info['angle_offsets']);q=np.array(before['target_positions']);T=m.forward(q);E=T.copy();V=T.copy();dist=a.distance;planr=Planner(m,max(x['velocity'] for x in info['joint_limits']))
-planr.velocity=np.array([x['velocity'] for x in info['joint_limits']])
+m=RobotModel(tcp_offset=info['tcp_offset'],tcp_orientation=info['tcp_orientation'],end_effector=info['end_effector'],angle_offsets=info['angle_offsets']);q=np.array(before['target_positions']);T=m.forward(q);E=T.copy();V=T.copy();dist=a.distance;planr=Planner(m)
+planr.velocity_limits=info.get('joint_velocity_limits', [x['velocity'] for x in info['joint_limits']])
 if a.case in ('line_path','arc_path'):
  if not a.path_file:parser.error('line_path/arc_path requires --path-file')
  path=json.loads(Path(a.path_file).read_text());E=pose_matrix(path['target_pose'])
