@@ -73,8 +73,9 @@ export class RobotViewer {
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     this.resize();
-    this.renderer.setAnimationLoop(() => {
-      if (container.offsetWidth && container.offsetHeight) {
+    this.renderer.setAnimationLoop(time => {
+      if (container.offsetWidth && container.offsetHeight && (!this.lastRender || time - this.lastRender >= 50)) {
+        this.lastRender = time;
         this.controls.update();
         this.renderer.render(this.scene, this.camera);
       }

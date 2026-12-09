@@ -3,7 +3,28 @@ project(piper_control)
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(control_msgs REQUIRED)
+find_package(hardware_interface REQUIRED)
+find_package(controller_manager REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(piper_x_driver REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+add_library(piper_hardware SHARED src/system.cpp)
+target_compile_features(piper_hardware PUBLIC cxx_std_17)
+target_compile_options(piper_hardware PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(piper_hardware PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+ament_target_dependencies(piper_hardware hardware_interface controller_manager_msgs
+  pluginlib piper_x_driver rclcpp rcl_interfaces std_srvs std_msgs)
+pluginlib_export_plugin_description_file(hardware_interface piper_hardware.xml)
+install(TARGETS piper_hardware LIBRARY DESTINATION lib)
+install(DIRECTORY include/ DESTINATION include)
 
 get_filename_component(PIPER_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" ABSOLUTE)
 ament_python_install_package(piper_control PACKAGE_DIR "${PIPER_SOURCE_ROOT}/piper_control")
@@ -14,6 +35,10 @@ file(RELATIVE_PATH PIPER_CONTROL_MSGS_RELATIVE "${CMAKE_INSTALL_PREFIX}" "${PIPE
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/control_msgs_path.txt" "${PIPER_CONTROL_MSGS_RELATIVE}\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/source_path.txt" DESTINATION share/${PROJECT_NAME})
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/control_msgs_path.txt" DESTINATION share/${PROJECT_NAME})
+get_filename_component(PIPER_ROS2_CONTROL_PREFIX "${controller_manager_DIR}/../../.." ABSOLUTE)
+file(RELATIVE_PATH PIPER_ROS2_CONTROL_RELATIVE "${CMAKE_INSTALL_PREFIX}" "${PIPER_ROS2_CONTROL_PREFIX}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ros2_control_path.txt" "${PIPER_ROS2_CONTROL_RELATIVE}\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ros2_control_path.txt" DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY "${PIPER_SOURCE_ROOT}/config/"
   DESTINATION share/${PROJECT_NAME}/config
@@ -21,4 +46,5 @@ install(DIRECTORY "${PIPER_SOURCE_ROOT}/config/"
   PATTERN "*.lock" EXCLUDE
   PATTERN "*.tmp" EXCLUDE)
 ament_environment_hooks(environment/control_msgs.sh)
+ament_environment_hooks(environment/ros2_control.sh)
 ament_package()

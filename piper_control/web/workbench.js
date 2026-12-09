@@ -57,7 +57,7 @@ export function setupWorkbench({request, feedback, state, fields, vector, quater
     $('gripper-force').textContent = `反馈力度 ${fmt(gripper?.effort)} · 速度 ${fmt(Number.isFinite(gripper?.velocity)?gripper.velocity*1000:null)} mm/s`;
     const d=next.extra?.driver, sim=next.simulation;
     $('loop-rate').textContent = `${fmt(next.control_rate_hz,1)} Hz`;
-    $('can-rate').textContent = d ? `${fmt(d.rates?.can_rx_hz,1)} Hz` : '仿真';
+    $('can-rate').textContent = d ? `${fmt(d.rates?.can_rx_hz,1)} Hz` : next.backend === 'hardware' ? '未提供' : '仿真';
     $('gravity-status').textContent = fmt(d?.gravity_scale_applied ?? sim?.gravity_scale);
     $('friction-status').textContent = fmt(d?.friction_scale_applied ?? sim?.friction_scale);
     $('feedforward-status').textContent = fmt(next.extra?.tracking_feedforward?.friction_scale ?? sim?.reference_friction_scale);
@@ -67,7 +67,9 @@ export function setupWorkbench({request, feedback, state, fields, vector, quater
       d?.applied_kp ?? sim?.effective_kp, d?.applied_kd ?? sim?.effective_kd];
     for (let i=0;i<6;i++) for (let j=0;j<4;j++) $(`gain-${i}-${j}`).textContent = fmt(values[j]?.[i],3);
     if ($('diagnostic-json').parentElement.open && performance.now()-jsonStamp > 500) {
-      $('diagnostic-json').textContent = JSON.stringify(next.extra || next.simulation || {},null,2);
+      $('diagnostic-json').textContent = JSON.stringify(next.extra || next.simulation || {
+        ros2_control:next.ros2_control,position_source:next.position_source,
+        firmware_joint_positions:next.firmware_joint_positions},null,2);
       jsonStamp = performance.now();
     }
   };

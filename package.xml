@@ -2,18 +2,33 @@
 <package format="3">
   <name>piper_control</name>
   <version>0.1.0</version>
-  <description>Station-independent Piper control service and optional dashboard launch</description>
+  <description>Piper ros2_control hardware, standard controllers and optional dashboard</description>
   <maintainer email="yizhongzhang1989@users.noreply.github.com">Piper Control contributors</maintainer>
   <license>Proprietary</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>
   <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <depend>hardware_interface</depend>
+  <depend>controller_manager</depend>
+  <depend>controller_manager_msgs</depend>
+  <depend>pluginlib</depend>
+  <depend>rclcpp</depend>
+  <depend>rcl_interfaces</depend>
+  <depend>std_srvs</depend>
+  <depend>std_msgs</depend>
+  <exec_depend>joint_trajectory_controller</exec_depend>
+  <exec_depend>joint_state_broadcaster</exec_depend>
+  <exec_depend>forward_command_controller</exec_depend>
+  <exec_depend>ros2controlcli</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>robot_application_toolkit</exec_depend>
-  <exec_depend>piper_x_driver</exec_depend>
+  <depend>piper_x_driver</depend>
   <exec_depend>piper_gravity</exec_depend>
   <exec_depend>piper_friction</exec_depend>
   <depend>control_msgs</depend>
   <exec_depend>trajectory_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

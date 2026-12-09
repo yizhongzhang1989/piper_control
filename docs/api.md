@@ -1,5 +1,10 @@
 # 通用机械臂接口 v1
 
+默认 launch 已切换到 [ros2_control](ros2-control.md)。标准运动 API 以该文档和上游
+控制器为准；本页保留浏览器／应用事务及旧实验入口的详细格式。新 launch 不支持的
+实验能力不会出现在 `info.capabilities`，也不会转入旧执行器。旧 CLI 的专用选项
+不自动成为新版 launch 参数。
+
 仿真与真机运行同一套控制器。默认提供 `/piper/control` ROS 事务与状态 topic；
 Dashboard 后台直接使用 ROS。下文 REST 路径是 Dashboard 浏览器 API 及显式
 `--http-port` 兼容服务共用的请求格式，默认控制器不监听 8088。浏览器后端的

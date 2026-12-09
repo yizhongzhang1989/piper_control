@@ -2,6 +2,7 @@
 
 构建和 launch 见 [README](../README.md)，首次设备接入见 [USB-CAN](usb-can-setup.md)。
 默认使用 ROS，客户端来自公共 robot_application_toolkit，不在 Piper 仓库重复维护 SDK。
+默认运动由标准 ros2_control 控制器执行，接口与迁移范围见 [ros2_control](ros2-control.md)。
 
 ## 上层控制器
 
@@ -29,7 +30,8 @@ with RosRobotClient(namespace="/piper") as robot:
 | 停止 | stop；兼容 `/piper/stop` 服务 |
 | 参数、坐标、标定 | settings / configure_settings、frames / configure_frames、calibration 等事务 |
 
-不携带令牌的标准 ROS topic/service/action 仍受控制器仲裁，不能绕过已持有的租约。
+兼容事务入口校验控制租约；标准 action/topic 本身不携带令牌，以 controller_manager
+资源互斥和硬件门控为边界，由受信 DDS 内的应用协调发布者。
 长时间生产者必须续租；关闭连接不等于停止，未知结果不得自动重试或切换传输。
 
 ROS 使用 m、rad、s、Nm 与 xyzw 四元数。默认 TCP 是配置参考，不是实物工具尖端

@@ -1,6 +1,6 @@
-"""Unified driver/control startup, with an optional independent dashboard."""
+"""ros2_control manager, Piper hardware and an optional independent dashboard."""
 
-from piper_control.launching import description
+from piper_control.ros2_launch import description
 
 
 def generate_launch_description():

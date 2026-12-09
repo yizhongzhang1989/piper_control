@@ -1,3 +1,5 @@
+import {createRealtimeControls} from '/shared/realtime_control.js';
+import {createControlSession} from '/shared/control_session.js';
 import {setupWorkbench} from './workbench.js';
 import {setupNavigation} from './navigation.js';
 
@@ -27,55 +29,9 @@ function feedback(message, kind = '') {
   $('command-feedback').className = `command-feedback ${kind}`;
 }
 
-let controlToken = null;
-let acquiring = null;
-let renewing = false;
-const controlOwner = `dashboard-${crypto.randomUUID()}`;
-
-async function rawRequest(path, body, token = controlToken, keepalive = false) {
-  const response = await fetch(path, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: {...(body === undefined ? {} : {'Content-Type': 'application/json'}),
-      ...(token ? {'X-Control-Token': token} : {})},
-    keepalive,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const detail = data.detail || data.error || response.statusText;
-    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
-  }
-  return data;
-}
-
-async function request(path, body) {
-  if (body !== undefined && path !== '/api/stop' && !path.startsWith('/api/control/')) {
-    if (!controlToken) {
-      acquiring ||= rawRequest('/api/control/acquire', {owner: controlOwner, ttl_s: 3}, null)
-        .then(lease => { controlToken = lease.token; }).finally(() => { acquiring = null; });
-      await acquiring;
-    }
-  }
-  return rawRequest(path, body);
-}
-
-setInterval(async () => {
-  if (!controlToken || renewing) return;
-  renewing = true;
-  const token = controlToken;
-  try { await rawRequest('/api/control/renew', {ttl_s: 3}, token); }
-  catch (error) {
-    if (controlToken === token) controlToken = null;
-    feedback(`控制权已失效：${error.message}。检查状态后重新操作。`, 'error');
-  } finally { renewing = false; }
-}, 1000);
-
-window.addEventListener('pagehide', () => {
-  if (controlToken) {
-    rawRequest('/api/control/release', {}, controlToken, true).catch(() => {});
-    controlToken = null;
-  }
-});
+const controlSession = createControlSession(feedback);
+const request = controlSession.request;
+const realtime = createRealtimeControls({session: controlSession, getState: () => state, feedback});
 
 async function command(path, body, message) {
   feedback('正在发送指令…');
@@ -138,6 +94,7 @@ function buildJointRows(names, limits) {
 
 function setConnected(value, text) {
   connected = value;
+  if (!value) realtime.disconnected();
   if (!value && state) {
     state = {...state, connected:false};
     updateWorkbench(state);
@@ -146,19 +103,21 @@ function setConnected(value, text) {
   $('connection-text').textContent = text || (value ? '实时连接' : '连接中断');
   document.body.classList.toggle('disconnected', !value);
   const physical = state?.physical_teach || {};
-  $('enable').disabled = !value || physical.active || (Boolean(state?.enabled) && !physical.pending) || Boolean(state?.operation?.active);
-  $('enable').textContent = physical.pending ? '恢复控制' : '使能机械臂';
+  const faulted = Boolean(state?.errors?.length);
+  const recovery = physical.pending || faulted || (state?.enabled && state?.command_ready === false);
+  $('enable').disabled = !value || physical.active || (Boolean(state?.enabled) && !recovery) || Boolean(state?.operation?.active);
+  $('enable').textContent = recovery ? '恢复控制' : '使能机械臂';
   $('disable').disabled = !value || !state?.enabled || physical.pending;
   const free = Boolean(state?.freedrive?.active);
   const moving = physical.active || free || state?.motion?.status === 'running' || state?.mode?.startsWith('servo_') || state?.operation?.active;
-  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !info || !state?.enabled || moving; });
-  $('freedrive-toggle').disabled = !value || !state?.enabled || !state?.freedrive?.available || (!free && moving);
+  ['execute-joints', 'execute-tcp', 'execute-arc'].forEach(id => { $(id).disabled = !value || !info || !state?.enabled || moving || faulted; });
+  $('freedrive-toggle').disabled = !value || !state?.enabled || !state?.freedrive?.available || (!free && moving) || faulted;
   $('freedrive-toggle').textContent = free ? '退出拖动并保持' : '零力拖动';
   $('freedrive-toggle').setAttribute('aria-pressed', String(free));
   $('freedrive-notice').hidden = !free;
-  const ready = value && info && state?.enabled && !moving;
+  const ready = value && info && state?.enabled && !moving && !faulted;
   $('control-readiness').dataset.ready = String(Boolean(ready));
-  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : physical.active ? '物理按钮接管中 · 请用机械臂按钮结束拖动' : physical.pending ? '物理拖动已结束 · 可恢复控制或重新进入零力拖动' : free ? '零力拖动中 · 退出后可执行运动' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !info ? '已连接，正在读取机器人信息…' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
+  $('control-readiness').textContent = !value ? '连接中断，等待状态恢复' : physical.active ? '物理按钮接管中 · 请用机械臂按钮结束拖动' : physical.pending ? '物理拖动已结束 · 可恢复控制或重新进入零力拖动' : faulted ? '故障已停止 · 排除原因后恢复控制' : free ? '零力拖动中 · 退出后可执行运动' : state?.operation?.active ? '标定进行中，运动控制暂不可用' : moving ? '正在执行运动，可随时停止并保持' : !info ? '已连接，正在读取机器人信息…' : !state?.enabled ? '电机未使能，使能后可执行运动' : '已就绪 · 等待运动指令';
   ['copy-joints', 'copy-tcp', 'copy-arc'].forEach(id => { $(id).disabled = !value; });
 }
 
@@ -192,6 +151,7 @@ function copyArc() {
 }
 
 function updateState(next) {
+  controlSession.observe(next);
   state = next;
   lastReceived = performance.now();
   sampleTimes.push(lastReceived);
@@ -244,6 +204,7 @@ function updateState(next) {
   }
   updateWorkbench(next, info);
   viewer?.update(next);
+  realtime.observe(next);
   if (next.connected !== false) firstStateReceived();
   const time = typeof next.timestamp === 'number' ? new Date(next.timestamp * 1000) : new Date(next.timestamp || Date.now());
   $('telemetry-stamp').textContent = `更新于 ${time.toLocaleTimeString('zh-CN', {hour12: false})}`;
@@ -361,6 +322,7 @@ async function init() {
     $('base-frame').textContent = info.base_frame || 'base_link';
     $('tcp-frame').textContent = info.tcp_frame || 'tcp';
     buildJointRows(info.joint_names, info.joint_limits || []);
+    realtime.configure(info);
     if (state) { copyJoints(); copyTCP(); copyArc(); }
   } catch (error) {
     showNotice(`无法读取机器人信息：${error.message}`);
@@ -375,6 +337,7 @@ async function init() {
     const {RobotViewer} = await import('./viewer.js');
     viewer = new RobotViewer($('robot-canvas'), $('viewport'), showNotice);
     viewer.angleOffsets = info?.angle_offsets || [];
+    await realtime.setViewer(viewer);
     if (state) viewer.update(state);
     await viewer.load(info?.model_url || '/robot/model.urdf');
     $('viewer-loading').hidden = true;

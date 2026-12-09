@@ -27,7 +27,7 @@ piper_control = ["web/**/*", "web/*", "assets/**/*"]
 testpaths = ["tests"]
 
 [tool.setuptools.data-files]
-"share/piper_control/config" = ["config/piper.yaml", "config/README.md"]
+"share/piper_control/config" = ["config/piper.yaml", "config/README.md", "config/ros2_controllers.yaml"]
 "share/piper_control/config/profiles" = ["config/profiles/*.yaml"]
 "share/piper_control/config/calibration" = ["config/calibration/*.yaml"]
 "share/piper_control/config/examples/arms" = ["config/examples/arms/*.yaml"]

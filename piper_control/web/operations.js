@@ -90,7 +90,8 @@ export function setupOperations({request, feedback, state, fmt, rpy}) {
     if(!loaded&&next.positions?.length&&limits.length){range();loaded=true;}
     const active=next.operation?.active,moving=next.physical_teach?.pending||active||next.freedrive?.active||next.motion?.status==='running'||next.mode?.startsWith('servo_');
     const zero=$('calibration-kind').value==='gripper_zero';
-    $('calibration-start').disabled=busy||!next.connected||moving||(zero?next.enabled:!next.enabled);
+    const calibrationAvailable=info?.calibration_available!==false;
+    $('calibration-start').disabled=!calibrationAvailable||busy||!next.connected||moving||(zero?next.enabled:!next.enabled);
     $('calibration-stop').disabled=!active||next.operation.kind==='gripper_zero';
     $('calibration-apply').disabled=busy||active||next.enabled||next.operation?.status!=='succeeded'||!next.operation?.result||next.operation.kind==='gripper_zero'||next.operation.result.applied;
     document.querySelectorAll('[data-jog]').forEach(b=>{
@@ -98,7 +99,7 @@ export function setupOperations({request, feedback, state, fmt, rpy}) {
       const q=(next.target_positions||next.positions)?.[axis];
       const atLimit=b.dataset.jog==='joint'&&limit&&Number.isFinite(q)
         &&(sign<0?q<=limit.lower+1e-8:q>=limit.upper-1e-8);
-      b.disabled=busy||moving||!next.connected||!next.enabled
+      b.disabled=busy||moving||!next.connected||!next.enabled||Boolean(next.errors?.length)
         ||(b.dataset.jog==='joint'&&!limit)||atLimit;
       b.title=atLimit?`J${axis+1} 已到${sign<0?'下':'上'}限，只能向反方向点动`:'';
     });
@@ -109,7 +110,7 @@ export function setupOperations({request, feedback, state, fmt, rpy}) {
     $('calibration-step-run').classList.toggle('active',Boolean(op?.active));
     $('calibration-step-result').classList.toggle('active',op?.status==='succeeded');
     $('calibration-status').textContent=op?`${kindLabels[op.kind]||op.kind}${op.kind==='gripper_zero'?'':` · J${op.joint}`} · ${phaseLabels[op.phase]||op.phase} · ${((op.progress||0)*100).toFixed(0)}% · ${op.samples||0} 个样本${op.error?' · '+op.error:''}`:'尚未启动标定';
-    $('calibration-readiness').textContent=!next.connected?'等待机器人连接':moving?'当前任务结束后可启动新的标定':zero?(next.enabled?'夹爪零位标定需先可靠支撑机械臂并失能':'检查支撑与空载闭合条件后启动'):(next.enabled?'已就绪 · 确认采样范围后可开始':'使能机械臂后可开始采样');
+    $('calibration-readiness').textContent=!calibrationAvailable?'当前控制器不支持在线标定':!next.connected?'等待机器人连接':moving?'当前任务结束后可启动新的标定':zero?(next.enabled?'夹爪零位标定需先可靠支撑机械臂并失能':'检查支撑与空载闭合条件后启动'):(next.enabled?'已就绪 · 确认采样范围后可开始':'使能机械臂后可开始采样');
     (next.positions||[]).forEach((q,i)=>{$(`jog-reading-joint-${i}`).textContent=fmt(q/rad,2)+'°';});
     const jogSpace=document.querySelector('[data-jog-space][aria-pressed=true]').dataset.jogSpace;
     const jogFrame=$('jog-frame').value;

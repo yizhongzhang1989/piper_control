@@ -6,7 +6,7 @@
 
 ## 当前入口
 
-- `control.launch.py`：统一控制器，默认仿真；hardware 启动或复用原生驱动。
+- `control.launch.py`：ros2_control 统一入口，默认仿真；hardware 插件直接调用原生 CAN 库。
 - `dashboard_port`：可选网页端口；控制器默认纯 ROS，无 HTTP 控制端口。
 - `dashboard.launch.py`：单独连接已有控制器的 ROS 网页客户端。
 - `driver.launch.py`：原生调试入口；`startup_mode:=observe` 仅接收反馈。
@@ -34,9 +34,9 @@ share 定位资源，不依赖当前目录。ROS launch 的源码定位仅用于
 
 ## 生命周期与开发文件
 
-hardware launch 新建驱动会使能保持；import、build、source 和被动观察不会使能。
-退出上层控制器先停止命令输出，再正常关闭并回收它创建的原生驱动；驱动退出
-保留 MIT 位置保持和使能，不自动进入拖动。若附着外部驱动，则保留它，由原启动者负责关闭。
+默认 launch 不使能；通过 ROS 或网页显式使能后才能激活运动控制器。
+退出时 controller_manager 停用控制器并关闭硬件插件，保留 MIT 位置保持和使能，
+不自动进入拖动。新版没有外部原生驱动附着模式，CAN 由插件独占。
 物理按钮始终优先；Dashboard 退出不关闭控制器，控制权到期仍由控制器处理。
 
 `tools/` 保留被动 CAN 诊断和离线分析；运动由 ROS 客户端按当前现场计划显式提交。

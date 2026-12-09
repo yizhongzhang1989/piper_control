@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<library path="piper_hardware">
+  <class name="piper_control/PiperSystem" type="piper_control::PiperSystem" base_class_type="hardware_interface::SystemInterface">
+    <description>Piper CAN hardware and deterministic test simulation with physical-button arbitration.</description>
+  </class>
+</library>

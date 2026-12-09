@@ -42,7 +42,8 @@ export function setupSettings({request, feedback, state}) {
     $('settings-dirty').classList.toggle('changed', count > 0 || Boolean(previewFrames));
     $('settings-apply').textContent = previewFrames ? '应用并恢复配置' : '应用参数';
     const next = state(), moving = next?.physical_teach?.pending || next?.freedrive?.active || next?.motion?.status === 'running' || next?.mode?.startsWith('servo_') || next?.operation?.active;
-    $('settings-apply').disabled = busy || !snapshot || !next?.connected || moving || (!count && !previewFrames);
+    const live = count > 0 && !previewFrames && Object.keys(draft).every(key => snapshot.fields[key].mode === 'live');
+    $('settings-apply').disabled = busy || !snapshot || !next?.connected || next?.physical_teach?.pending || next?.errors?.length > 0 || (moving && !live) || (!count && !previewFrames);
     $('settings-read').disabled = busy;
     $('settings-save').disabled = busy || !snapshot;
     $('settings-preview').disabled = busy || !$('saved-settings').value;
@@ -66,7 +67,7 @@ export function setupSettings({request, feedback, state}) {
       const label = document.createElement('div'); label.className = 'setting-label';
       const title = document.createElement('strong'); title.textContent = f.label;
       const note = document.createElement('small');
-      note.textContent = `${f.unit || '无量纲'} · ${f.mode === 'disabled' ? '需失能后应用' : '停止运动后应用'}`;
+      note.textContent = `${f.unit || '无量纲'} · ${f.mode === 'live' ? '可在运动中应用' : f.mode === 'disabled' ? '需失能后应用' : '停止运动后应用'}`;
       if (key === 'motion.joint_velocity') note.textContent += ' · 留空不限制该关节的目标速度';
       if (data.applied?.[key] !== undefined) note.textContent += ` · 读取时实际应用值 ${data.applied[key]}`;
       label.append(title, note); row.append(label);

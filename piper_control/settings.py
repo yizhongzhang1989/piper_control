@@ -198,7 +198,7 @@ class RuntimeSettings:
         return dict(revision=self.revision, identity=self.identity, values=self.values(),
                     fields={k:{n:v for n,v in f.items() if n not in ('read','write')} for k,f in self.fields.items()},
                     profiles=self.profiles(), frames=c.frames(), applied=applied,
-                    note='Updates require idle control; static support settings require disabled motors. Saved workspaces are applied explicitly.')
+                    note='Fields marked live may update during motion; other updates require idle control. Static support settings require disabled motors. Saved workspaces are applied explicitly.')
 
     def validate(self, changes):
         if not isinstance(changes, dict) or set(changes)-self.fields.keys():
@@ -223,7 +223,8 @@ class RuntimeSettings:
                            (type(v) in (int,float) and math.isfinite(v) and f['min']<=v<=f['max']) for v in items):
                     raise ValueError(f"{key} requires finite values in {f['min']}..{f['max']}")
             values[key] = value
-        if values['motion.goal_velocity_window']+values['motion.goal_settle_time'] > values['motion.goal_timeout']:
+        # Backends without an RMS velocity window omit that optional field.
+        if values.get('motion.goal_velocity_window', 0.)+values['motion.goal_settle_time'] > values['motion.goal_timeout']:
             raise ValueError('Velocity window and dwell must fit the goal timeout')
         self.controller.planner.validate_velocity_limits(values['motion.joint_velocity'])
         phase=values.get('compensation.phase_filter_hz',0.)
@@ -256,10 +257,11 @@ class RuntimeSettings:
         c = self.controller
         if revision is not None and revision != self.revision:
             raise RuntimeError('Parameters changed since reading; refresh before applying')
-        c._require_idle('changing parameters')
         values = self.validate(changes)
         old = self.values()
         changed = {k:v for k,v in changes.items() if v!=old[k]}
+        if frames is not None or not changed or any(self.fields[k]['mode'] != 'live' for k in changed):
+            c._require_idle('changing parameters')
         if any(not k.startswith('motion.') for k in changed):
             c._require_no_hold_reference()
         if frames is not None:
