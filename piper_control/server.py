@@ -43,6 +43,7 @@ class Joints(Request):
 
 
 class MoveJ(Joints):
+    joint_goal_tolerances: list[Annotated[Finite, Field(gt=0, le=.1)]] | None = None
     duration: Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)] | None = 0.
 
 
@@ -346,7 +347,12 @@ def create_app(controller, ros_bridge=None, *, request_scope=control_scope, mana
 
     @app.post("/api/movej")
     def movej(req: MoveJ):
-        return controller.movej(**req.model_dump())
+        values = req.model_dump()
+        if values["joint_goal_tolerances"] is None:
+            values.pop("joint_goal_tolerances")
+        elif "per_motion_joint_tolerance" not in controller.info()["capabilities"]:
+            raise ValueError("Per-motion joint tolerances require the ros2_control backend")
+        return controller.movej(**values)
 
     @app.get('/api/frames')
     def frames():
