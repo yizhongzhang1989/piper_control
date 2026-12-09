@@ -60,6 +60,8 @@ ros2 launch piper_control control.launch.py backend:=hardware config:=config/rig
 和两个 Dashboard 的 URDF，`frames.model_sha256` 会使旧坐标计划失效。模型只在
 启动时加载，切换前须完成停止、释放控制权；启动仍不使能或运动。文件结构及适用
 边界见工具库的 `docs/kinematic-calibration.md`。光学模型改进不等于独立 TCP 精度验收。
+已打开的原生 Dashboard 会在新反馈声明模型哈希变化后重新读取模型，清理旧网格；
+加载期间隐藏旧模型，不影响反馈、控制权和停止入口。
 
 已启动控制器后，可单独打开网页：
 

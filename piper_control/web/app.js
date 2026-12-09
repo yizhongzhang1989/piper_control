@@ -16,6 +16,8 @@ let lastReceived = 0;
 let sampleTimes = [];
 let reconnectTimer = null;
 let latestFault = '';
+let modelRefresh = false;
+let modelCheckedAt = 0;
 let firstStateReceived;
 const firstState = new Promise(resolve => { firstStateReceived = resolve; });
 
@@ -204,10 +206,33 @@ function updateState(next) {
   }
   updateWorkbench(next, info);
   viewer?.update(next);
+  if (viewer?.loadedRevision !== undefined && viewer.loadedRevision !== (next.frames?.model_sha256 || '')) refreshModel();
   realtime.observe(next);
   if (next.connected !== false) firstStateReceived();
   const time = typeof next.timestamp === 'number' ? new Date(next.timestamp * 1000) : new Date(next.timestamp || Date.now());
   $('telemetry-stamp').textContent = `更新于 ${time.toLocaleTimeString('zh-CN', {hour12: false})}`;
+}
+
+async function refreshModel() {
+  if (modelRefresh || performance.now() - modelCheckedAt < 1000) return;
+  modelRefresh = true;
+  modelCheckedAt = performance.now();
+  if (viewer.robot) viewer.robot.visible = false;
+  try {
+    const updated = await request('/api/info');
+    const revision = updated.model_sha256 || '';
+    if (revision !== (state?.frames?.model_sha256 || '')) return;
+    await viewer.load(updated.model_url || '/robot/model.urdf');
+    info = updated;
+    viewer.angleOffsets = info.angle_offsets || [];
+    viewer.loadedRevision = revision;
+    realtime.configure(info);
+    if (state) viewer.update(state);
+  } catch (error) {
+    showNotice(`三维模型更新失败：${error.message}`);
+  } finally {
+    modelRefresh = false;
+  }
 }
 
 function connect() {
@@ -340,6 +365,7 @@ async function init() {
     await realtime.setViewer(viewer);
     if (state) viewer.update(state);
     await viewer.load(info?.model_url || '/robot/model.urdf');
+    viewer.loadedRevision = info?.model_sha256 || '';
     $('viewer-loading').hidden = true;
   } catch (error) {
     $('viewer-loading').textContent = `三维模型不可用：${error.message}`;

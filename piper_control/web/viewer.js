@@ -91,6 +91,12 @@ export class RobotViewer {
   }
 
   async load(url) {
+    const generation = this.loadGeneration = (this.loadGeneration || 0) + 1;
+    if (this.robot) {
+      this.scene.remove(this.robot);
+      this.disposeModel(this.robot);
+      this.robot = null;
+    }
     const manager = new THREE.LoadingManager();
     const loader = new URDFLoader(manager);
     loader.packages = {piper_description: '/robot'};
@@ -99,6 +105,7 @@ export class RobotViewer {
       let robot;
       manager.onLoad = () => {
         if (!robot) return;
+        if (generation !== this.loadGeneration) { this.disposeModel(robot); resolve(); return; }
         robot.traverse(object => {
           if (!object.isMesh) return;
           object.castShadow = true;
@@ -109,10 +116,18 @@ export class RobotViewer {
         });
         this.robot = robot;
         this.scene.add(robot);
+        this.container.dataset.modelUrl = url;
         if (this.state) this.update(this.state);
         resolve();
       };
       loader.load(url, result => { robot = result; }, undefined, reject);
+    });
+  }
+
+  disposeModel(model) {
+    model.traverse(object => {
+      object.geometry?.dispose();
+      for (const material of (Array.isArray(object.material) ? object.material : [object.material])) material?.dispose();
     });
   }
 
@@ -138,11 +153,12 @@ export class RobotViewer {
       this.referenceAxes.visible = true;
       this.referenceAxes.position.fromArray(state.frames.reference.position);
       this.referenceAxes.quaternion.fromArray(state.frames.reference.orientation);
-      if (this.frameRevision !== state.frames.revision) {
+      const revision = JSON.stringify([state.frames.revision, state.frames.model_sha256 || '']);
+      if (this.frameRevision !== revision) {
         this.trailPoints = [];
         this.trail.geometry.dispose();
         this.trail.geometry = new THREE.BufferGeometry();
-        this.frameRevision = state.frames.revision;
+        this.frameRevision = revision;
       }
     }
     const pose = state.tcp_pose;
