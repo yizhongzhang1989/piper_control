@@ -54,6 +54,13 @@ ros2 launch piper_control control.launch.py backend:=hardware config:=config/rig
 `max_velocity:=RAD_PER_SECOND` 可选限制关节目标变化速度，默认不设软件速度上限。
 `controllers:=FILE` 可覆盖标准控制器参数；保留默认控制器名称以维持停止和界面接入。
 
+实例运动学修正可显式通过 `kinematic_calibration:=FILE` 加载。文件包含工具库辨识
+结果及冻结候选后的独立图像验证，绑定当前配置的 `id` 和名义 URDF 哈希；加载不
+改写编码器、关节限位、增益或名义模型。修正同时用于 FK、IK、Jacobian、ROS TF
+和两个 Dashboard 的 URDF，`frames.model_sha256` 会使旧坐标计划失效。模型只在
+启动时加载，切换前须完成停止、释放控制权；启动仍不使能或运动。文件结构及适用
+边界见工具库的 `docs/kinematic-calibration.md`。光学模型改进不等于独立 TCP 精度验收。
+
 已启动控制器后，可单独打开网页：
 
 ```bash

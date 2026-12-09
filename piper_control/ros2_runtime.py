@@ -98,8 +98,11 @@ def main():
     parser.add_argument("--namespace", default="/piper")
     parser.add_argument("--config", required=True)
     parser.add_argument("--max-velocity", type=float, default=0.)
+    parser.add_argument("--kinematic-calibration", default="")
     args = parser.parse_args()
     _, config = load_config(args.config)
+    model = RobotModel(end_effector=config["end_effector"],
+                       calibration_file=args.kinematic_calibration, instance_id=config["id"])
     identity = reserve_namespace(args.namespace)
     transport = controller = None
     stopped = threading.Event()
@@ -107,7 +110,7 @@ def main():
         with startup_stop_signals():
             transport = Ros2Transport(args.namespace)
             transport.ready()
-            controller = ManagedController(transport, RobotModel(end_effector=config["end_effector"]),
+            controller = ManagedController(transport, model,
                                            max_velocity=args.max_velocity or None)
         signal.signal(signal.SIGINT, lambda *_: stopped.set())
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())

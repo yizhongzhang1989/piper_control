@@ -37,7 +37,7 @@ def alive(pid):
 
 
 @pytest.fixture
-def runtime(tmp_path):
+def runtime(tmp_path, request):
     assert os.environ.get("ROS_LOCALHOST_ONLY") == "1"
     assert int(os.environ["ROS_DOMAIN_ID"]) not in (0, 42)
     from piper_control.ros2_runtime import Ros2Transport
@@ -47,10 +47,14 @@ def runtime(tmp_path):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     namespace = "/piper_test_" + uuid.uuid4().hex[:8]
+    extra = []
+    if hasattr(request, "param"):
+        _, _, file, _ = request.getfixturevalue(request.param)
+        extra.append(f"kinematic_calibration:={file}")
     log = tmp_path / "launch.log"
     with log.open("w") as stream:
         process = subprocess.Popen(["ros2", "launch", "piper_control", "control.launch.py",
-                                    "backend:=sim", f"namespace:={namespace}", f"dashboard_port:={port}"],
+                                    "backend:=sim", f"namespace:={namespace}", f"dashboard_port:={port}", *extra],
                                    cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                    env=dict(os.environ, XDG_STATE_HOME=str(tmp_path / "state")),
                                    start_new_session=True)

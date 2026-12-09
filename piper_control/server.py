@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
@@ -479,7 +479,7 @@ def create_app(controller, ros_bridge=None, *, request_scope=control_scope, mana
 
     @app.get("/robot/model.urdf")
     def urdf():
-        return FileResponse(controller.model.urdf_path, media_type="application/xml")
+        return Response(controller.model.description, media_type="application/xml")
 
     app.mount("/robot", StaticFiles(directory=controller.model.asset_dir), name="robot_assets")
     # The dashboard is a separate client process; this service owns only control APIs/assets.

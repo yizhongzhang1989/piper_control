@@ -80,6 +80,9 @@ class RobotModel:
         end_effector: str = "gripper_with_wrench",
         angle_offsets: Sequence[float] | None = None,
         tcp_orientation: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        *,
+        calibration_file=None,
+        instance_id=None,
     ):
         self.asset_dir = ASSET_DIR
         self.urdf_path = ASSET_DIR / f"{end_effector}.urdf"
@@ -94,7 +97,17 @@ class RobotModel:
             angle_offsets if angle_offsets is not None else np.zeros(6), 6, "angle_offsets"
         )
         self.names = [f"joint{i}" for i in range(1, 7)]
-        self.root = ET.parse(self.urdf_path).getroot()
+        self.calibration = None
+        self.description = self.urdf_path.read_bytes()
+        if calibration_file:
+            from robot_application_toolkit.model_calibration import load_instance_calibration
+
+            if np.any(self.angle_offsets):
+                raise ValueError("instance URDF correction cannot be combined with angle_offsets")
+            self.calibration, self.description = load_instance_calibration(
+                self.urdf_path, calibration_file, instance_id=instance_id
+            )
+        self.root = ET.fromstring(self.description)
         self._joints = {joint.get("name"): joint for joint in self.root.findall("joint")}
         self._origins = [_origin(self._joints[name].find("origin")) for name in self.names]
         limits = [self._joints[name].find("limit") for name in self.names]
@@ -106,7 +119,8 @@ class RobotModel:
             from piper_x_driver import gravity
         except ImportError:
             gravity = None
-        self._native = gravity
+        # Native FK contains nominal geometry; all corrected kinematics use the URDF.
+        self._native = None if self.calibration else gravity
 
     def validate_joints(self, positions: Sequence[float]) -> np.ndarray:
         q = finite_vector(positions, 6, "positions")
@@ -237,7 +251,7 @@ class RobotModel:
         return frames
 
     def metadata(self) -> dict:
-        return {
+        result = {
             "name": "AgileX PiPER X",
             "dof": 6,
             "joint_names": self.names,
@@ -254,3 +268,13 @@ class RobotModel:
             "model_url": "/robot/model.urdf",
             "kinematics": "upstream_piper_x_driver" if self._native is not None else "packaged_urdf",
         }
+        if self.calibration:
+            import copy
+
+            result.update(
+                kinematics="calibrated_urdf",
+                model_sha256=self.calibration["model_sha256"],
+                model_calibration=copy.deepcopy(self.calibration),
+                model_url="/robot/model.urdf?revision=" + self.calibration["model_sha256"],
+            )
+        return result

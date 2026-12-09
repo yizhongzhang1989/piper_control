@@ -12,7 +12,7 @@ from robot_application_toolkit.ros_dashboard import DashboardServer, RosDashboar
 
 
 def create_dashboard(namespace="/piper"):
-    from fastapi.responses import FileResponse, JSONResponse
+    from fastapi.responses import FileResponse, JSONResponse, Response
     from fastapi.staticfiles import StaticFiles
 
     from .model import ASSET_DIR
@@ -43,6 +43,11 @@ def create_dashboard(namespace="/piper"):
         effector = information.get("end_effector", "gripper_with_wrench")
         if effector not in {"bare", "gripper", "gripper_with_wrench", "teaching_handle"}:
             raise ValueError("unsupported Piper model")
+        if information.get("model_calibration"):
+            from robot_application_toolkit.model_calibration import corrected_description
+
+            return Response(corrected_description(ASSET_DIR / f"{effector}.urdf", information["model_calibration"]),
+                            media_type="application/xml", headers={"Cache-Control": "no-store"})
         return FileResponse(ASSET_DIR / f"{effector}.urdf", media_type="application/xml")
 
     app.mount("/robot", StaticFiles(directory=ASSET_DIR), name="robot_assets")

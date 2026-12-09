@@ -633,8 +633,11 @@ class RobotController:
 
     def frames(self):
         with self._lock:
-            return dict(tool=pose_from_matrix(self.model.tool_transform),
-                        reference=pose_from_matrix(self._reference_frame), revision=self._frame_revision)
+            result = dict(tool=pose_from_matrix(self.model.tool_transform),
+                          reference=pose_from_matrix(self._reference_frame), revision=self._frame_revision)
+            if getattr(self.model, "calibration", None):
+                result["model_sha256"] = self.model.calibration["model_sha256"]
+            return result
 
     def configure_frames(self, tool=None, reference=None):
         # Neither coordinate editing nor reading a new TCP commands the joints.
@@ -684,7 +687,7 @@ class RobotController:
                                   for l,u,v in zip(self.model.lower, self.model.upper, self.model.velocity)],
                     joint_velocity_limits=self.planner.velocity_limits,
                     default_joint_duration=0.,
-                    model_url="/robot/model.urdf", base_frame="base_link", tcp_frame="tcp",
+                    model_url=data.get("model_url", "/robot/model.urdf"), base_frame="base_link", tcp_frame="tcp",
                     control_rate_hz=self.rate_hz, stream_timeout=self.stream_timeout,
                     feedback_timeout=self.feedback_timeout, goal_tolerance=self.goal_tolerance,
                     joint_goal_tolerances=self.joint_goal_tolerances.tolist(),

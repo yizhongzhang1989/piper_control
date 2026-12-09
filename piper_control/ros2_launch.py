@@ -9,7 +9,7 @@ from .configuration import config_directory, load_config
 from .launching import runtime_defaults
 
 
-def robot_description(config_file, backend="sim", namespace=None, control_profile="", max_velocity=""):
+def robot_description(config_file, backend="sim", namespace=None, control_profile="", max_velocity="", kinematic_calibration=""):
     """Use the packaged mechanical model and exactly one ros2_control system."""
     path, config = load_config(config_file)
     namespace = namespace or config["namespace"]
@@ -26,7 +26,13 @@ def robot_description(config_file, backend="sim", namespace=None, control_profil
     if effector not in {"bare", "gripper", "gripper_with_wrench", "teaching_handle"}:
         raise ValueError("unsupported end effector")
     model_path = Path(__file__).parent / "assets/model" / f"{effector}.urdf"
-    root = ET.parse(model_path).getroot()
+    if kinematic_calibration:
+        from robot_application_toolkit.model_calibration import load_instance_calibration
+
+        _, description = load_instance_calibration(model_path, kinematic_calibration, instance_id=config["id"])
+        root = ET.fromstring(description)
+    else:
+        root = ET.parse(model_path).getroot()
     for mesh in root.iter("mesh"):
         filename = mesh.get("filename", "")
         if not filename.startswith(("package://", "file://")):
@@ -57,7 +63,7 @@ def description():
     from launch import LaunchDescription
     from launch.actions import DeclareLaunchArgument, OpaqueFunction
     defaults = dict(runtime_defaults(), backend="sim", namespace="", dashboard_port="", host="127.0.0.1",
-                    control_profile="", max_velocity="", controllers=str(config_directory() / "ros2_controllers.yaml"))
+                    control_profile="", max_velocity="", kinematic_calibration="", controllers=str(config_directory() / "ros2_controllers.yaml"))
     return LaunchDescription([
         *(DeclareLaunchArgument(key, default_value=value) for key, value in defaults.items()),
         OpaqueFunction(function=lambda context: build(context, defaults)),
@@ -74,7 +80,7 @@ def build(context, defaults):
 
     options = {key: LaunchConfiguration(key).perform(context) for key in defaults}
     text, namespace = robot_description(options["config"], options["backend"], options["namespace"],
-                                        options["control_profile"], options["max_velocity"])
+                                        options["control_profile"], options["max_velocity"], options["kinematic_calibration"])
     port = options["dashboard_port"]
     if port and (not port.isdigit() or not 1 <= int(port) <= 65535):
         raise ValueError("dashboard_port must be 1..65535")
@@ -92,7 +98,8 @@ def build(context, defaults):
                                      (["joint_trajectory_controller", "forward_position_controller"], ["--inactive"])]]
     supervisor = ExecuteProcess(cmd=[options["python"], "-m", "piper_control.ros2_runtime",
                                     "--namespace", namespace, "--config", options["config"],
-                                    "--max-velocity", options["max_velocity"] or "0"],
+                                    "--max-velocity", options["max_velocity"] or "0",
+                                    "--kinematic-calibration", options["kinematic_calibration"]],
                                 name="piper_supervisor", output="screen", sigterm_timeout="10")
 
     def exit_required(event, launch_context):
