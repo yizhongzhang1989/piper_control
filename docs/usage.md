@@ -53,11 +53,11 @@ python tools/diagnose_hold.py --can can1 --seconds 10 --output .runtime/hold.jso
 速度 RMS、电流交流 RMS 和位置变化；缺失数据不会被当成零运动。
 
 `tools/analyze_tcp_performance.py`、`analyze_tcp_repeatability.py`、`analyze_tcp_timing.py`
-分析已有记录；其余相机分析工具用于离线复核历史采样。运行前使用各工具的 `--help`
+分析已有记录；`analyze_tcp_stop_images.py` 用于离线比较停稳图像。运行前使用各工具的 `--help`
 或源码中的参数说明，核对输入记录格式、相机区域和时间来源。相机像素速度不是
 经过空间标定的 TCP 速度，FK 误差也不是独立绝对精度计量。
 
-旧自动使能验收脚本、固定相机录制脚本和现场高速批量运动清单已移除。
+旧自动使能验收脚本、依赖固定 BRIO 区域与旧记录格式的投影和跟踪脚本、固定相机录制脚本和现场高速批量运动清单已移除。
 新工位的运动和采集计划应由工位提供，显式使用 ROS 控制权、互锁、停止和恢复。
 
 ## HTTP 兼容接口
