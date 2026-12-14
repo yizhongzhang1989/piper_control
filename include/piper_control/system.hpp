@@ -23,6 +23,7 @@
 #include "piper_control/reference_time_alignment.hpp"
 #include "piper_control/joint_velocity_feedback.hpp"
 #include "piper_control/reference_dynamics.hpp"
+#include "piper_control/precision_mit.hpp"
 
 namespace piper_control {
 
@@ -69,7 +70,9 @@ private:
 
   std::recursive_mutex mutex_;
   Vec position_{}, velocity_{}, effort_{}, command_{}, held_{}, lower_{}, upper_{};
-  Vec firmware_position_{};
+  Vec firmware_position_{}, motor_position_{};
+  std::unique_ptr<PrecisionMit> precision_;
+  std::optional<piper_x_driver::MitTarget> precision_hold_;
   // Retain receive times with the exact measured values; feedback is never
   // extrapolated. An explicit optional Cartesian feedback mode uses these
   // times to reconstruct its reference, without modifying nominal commands.
@@ -222,7 +225,7 @@ private:
   double heartbeat_received_{0.};
   double max_velocity_{0.}, feedback_age_{0.}, last_read_{0.}, loop_rate_{0.};
   std::string fault_, namespace_;
-  int identity_fd_{-1};
+  int identity_fd_{-1}, writer_fd_{-1};
   std::unique_ptr<piper_x_driver::FleetConfig> fleet_;
   std::unique_ptr<piper_x_driver::SocketCanArm> arm_;
   std::unique_ptr<piper_x_driver::Controller> native_;

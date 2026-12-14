@@ -12,6 +12,7 @@
   <script type="importmap">
    {"imports":{"three":"/vendor/three.module.js","three/addons/":"/vendor/addons/","three/examples/jsm/":"/vendor/addons/"}}
   </script>
+  <script src="/precision.js" type="module"></script>
   <script src="/app.js" type="module">
   </script>
  <link rel="stylesheet" href="/shared/realtime_control.css">
@@ -946,6 +947,43 @@
         停止采样并保持
        </button>
       </div>
+      <section class="control-card precision-card" aria-labelledby="precision-title">
+       <div class="card-heading">
+        <h2 id="precision-title">MIT 运动精度标定</h2>
+        <span class="manual-tag" id="precision-badge">只读记录</span>
+       </div>
+       <div class="card-body">
+        <p class="panel-note">先核对本机重力模型、负载、TCP 和已验证的关节增益。空闲时开始记录，在运行控制页执行经检查的双向直线和换向轨迹，再回到这里结束记录。独立重复一次用于验证。</p>
+        <div class="workbench-actions">
+         <button class="button subtle" id="precision-start" type="button">开始记录</button>
+         <button class="button subtle" id="precision-finish" type="button" disabled>结束并下载记录</button>
+        </div>
+        <details>
+         <summary>先标定重力与静摩擦</summary>
+         <p class="panel-note">逐轴记录一次双向慢扫：速度 0.01–0.12 rad/s，跨度至少 0.08 rad，其余关节固定。选择同一台臂的单轴文件，在原生辨识器中求解。未采样轴使用名义模型。</p>
+         <div class="precision-inputs">
+          <label>单轴记录 · 可多选<input type="file" id="precision-gravity-files" multiple accept=".json"/></label>
+          <button class="button subtle" id="precision-gravity" type="button">辨识并下载重力候选</button>
+         </div>
+         <pre id="precision-gravity-summary"></pre>
+        </details>
+        <div class="precision-inputs">
+         <label>拟合轮 · JSON<input id="precision-train" type="file" accept=".json"/></label>
+         <label>独立验证轮 · JSON<input id="precision-validation" type="file" accept=".json"/></label>
+         <button class="button primary" id="precision-fit" type="button" disabled>拟合并验证</button>
+        </div>
+        <p role="status" id="precision-status">记录只读取标准轨迹控制器的成功写入，最长 60,000 个周期。结束记录不会停止运动。</p>
+        <div id="precision-result" hidden>
+         <p id="precision-summary"></p>
+         <div class="precision-table"><table><thead><tr><th>关节</th><th>原始</th><th>固定修正</th><th>负载修正</th><th>重力变化 Nm</th><th>提前 ms</th><th>摩擦 mrad</th><th>加速 ms²</th></tr></thead><tbody id="precision-axes"></tbody></table></div>
+         <p class="panel-note">前三列为验证轮关节残差 RMS（mrad）。负载修正只做离线比较；未辨识的轴沿用固定模型。候选仅供预检，需核对本机增益和工作域，再独立实测。</p>
+         <div class="workbench-actions">
+          <button class="button subtle" id="precision-report" type="button">下载完整报告</button>
+          <button class="button subtle" id="precision-profile" type="button">下载候选 YAML</button>
+         </div>
+        </div>
+       </div>
+      </section>
       <ol class="workflow-steps">
        <li class="active">
         <span>

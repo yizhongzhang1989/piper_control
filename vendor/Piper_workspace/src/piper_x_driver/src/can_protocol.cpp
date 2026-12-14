@@ -166,7 +166,17 @@ std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) {
       const double decoded_kd = (float_to_uint(kd_wire, -5., 5., 12) * 10. / 4095. - 5.) * scale;
       // Keep the requested joint damping feedforward, compensating both wire
       // quantizers. Do not turn an out-of-range velocity into extra force.
-      torque += std::clamp(kd, 0., 5.*scale) * bounded_velocity - decoded_kd * decoded_velocity;
+      torque += command.precision_encoding ? decoded_kd * (bounded_velocity - decoded_velocity) :
+        std::clamp(kd, 0., 5.*scale) * bounded_velocity - decoded_kd * decoded_velocity;
+    }
+    if (command.precision_encoding) {
+      const double c = JOINT_TORQUE_C[i];
+      if (!std::isfinite(torque) || std::abs(torque) >= 16.*c || kd_wire != kd/scale ||
+          raw_uint <= 0 || raw_uint > MIT_KP_STEPS || std::abs(command.velocity[i]) > 3.)
+        throw std::invalid_argument("Unrepresentable precision MIT command");
+      const long code = round_ties_to_even((torque/c + 16.)*4095./32.);
+      if (code < 0 || code >= 4095) throw std::invalid_argument("Precision MIT torque saturation");
+      torque = ((code+.25)*32./4095. - 16.)*c;
     }
     frames[i] = encode_mit_joint_wire(
       i + 1, position, command.velocity[i], kp_wire, kd_wire, torque);

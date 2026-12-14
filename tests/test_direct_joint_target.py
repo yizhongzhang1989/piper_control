@@ -160,13 +160,16 @@ def test_http_defaults_optional_settings_profiles_and_invalid_inputs(tmp_path):
         key = 'motion.joint_velocity'
         assert settings['values'][key] == [None]*6
         for values in ([True]*6, [0.]*6, [-1.]*6, [1.]*5):
-            assert client.post('/api/settings', json={'changes': {key: values}}).status_code == 422
+            with pytest.raises(ValueError):
+                c.configure_settings({key: values})
         caps = [.05, None, .1, None, None, None]
-        assert client.post('/api/settings', json={'changes': {key: caps}}).json()['values'][key] == caps
+        assert client.post('/api/settings', json={'changes': {key: caps}}).status_code == 409
+        assert c.configure_settings({key: caps})['values'][key] == caps
         assert client.post('/api/settings/save', json={'name':'optional'}).status_code == 200
-        assert client.post('/api/settings', json={'changes': {key: None}}).json()['values'][key] == [None]*6
-        assert client.post('/api/settings/restore', json={'name':'optional'}).json()['values'][key] == caps
-        client.post('/api/settings', json={'changes': {key: None}})
+        assert c.configure_settings({key: None})['values'][key] == [None]*6
+        assert client.post('/api/settings/restore', json={'name':'optional'}).status_code == 409
+        assert c.restore_settings('optional')['values'][key] == caps
+        c.configure_settings({key: None})
         result = client.post('/api/movej', json={'positions': list(b.q)})
         assert result.status_code == 200 and result.json()['duration'] == 0
         client.post('/api/stop')

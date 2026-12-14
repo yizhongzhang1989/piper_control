@@ -450,7 +450,7 @@ bool Controller::shutdown_hold() {
     std::any_of(command.velocity.begin(), command.velocity.end(), [](double v) { return v != 0.; }) ||
     std::any_of(command.torque.begin(), command.torque.end(), [](double v) { return v != 0.; }) ||
     std::any_of(command.kp.begin(), command.kp.end(), [](double v) { return v <= 0.; });
-  if (capture) {
+  if (capture && !command.precision_encoding) {
     if (!sample.motor_position || !sample.has_velocity_torque || !fresh(sample.motor_age, .2)) {
       throw std::runtime_error("Shutdown hold requires fresh motor positions to stop velocity/force control");
     }
@@ -463,9 +463,11 @@ bool Controller::shutdown_hold() {
     throw std::runtime_error("Shutdown position hold requires positive joint stiffness");
   }
   command.velocity.fill(0.);
-  command.torque.fill(0.);
-  command.position_quantization_compensation_scale = 0.;
-  command.direct_analytic_velocity = false;
+  if (!command.precision_encoding) {
+    command.torque.fill(0.);
+    command.position_quantization_compensation_scale = 0.;
+    command.direct_analytic_velocity = false;
+  }
   cartesian_mit_target.reset();
   // Keep the existing motor position loop and compensation, never switch to
   // Leader/drag, power off, or enter the firmware joint-trajectory controller.
@@ -1345,6 +1347,8 @@ MitTarget Controller::send_mit(
   applied_kp = effective_kp;
   applied_kd = resolved_kd;
 
+  // The calibrated precision model already includes the fitted terminal.
+  if (command.precision_encoding) { eff_mass.reset(); eff_com.reset(); }
   const Vec6 raw_gravity = gravity_model.has_value()
     ? gravity_model->torques(q_meas, eff_mass, eff_com)
     : gravity_torques(q_meas, eff_mass, eff_com);
@@ -1406,6 +1410,7 @@ MitTarget Controller::send_mit(
   MitTarget out;
   out.velocity = (mit_velocity_reference_only && !command.direct_analytic_velocity) ? Vec6{} : command.velocity;
   out.direct_analytic_velocity = command.direct_analytic_velocity;
+  out.precision_encoding = command.precision_encoding;
   out.kp = effective_kp;
   out.kd = resolved_kd;
   out.position_quantization_compensation_scale = command.position_quantization_compensation_scale;
@@ -1590,9 +1595,11 @@ Feedback Controller::watchdog(bool compute_wrench) {
         // and friction are still recomputed from feedback by send_mit below.
         command = mit_target.value_or(gravity_command(*sample));
         command.velocity.fill(0.0);
-        command.torque.fill(0.0);
-        command.position_quantization_compensation_scale = 0.;
-        command.direct_analytic_velocity = false;
+        if (!command.precision_encoding) {
+          command.torque.fill(0.0);
+          command.position_quantization_compensation_scale = 0.;
+          command.direct_analytic_velocity = false;
+        }
         mit_target = command;
         cartesian_mit_target.reset();
       } else {

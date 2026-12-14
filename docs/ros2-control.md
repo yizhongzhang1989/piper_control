@@ -22,7 +22,8 @@ flowchart LR
 硬件插件导出 joint1..joint6 的 position 命令，以及 position/velocity/effort 状态，
 单位 rad、rad/s、Nm。它直接链接 `piper_x_driver_core`，没有中间 ROS MIT 命令进程，
 没有第二个 Python 轨迹执行循环。应用适配只负责规划、工具坐标、任务结果及兼容界面。
-硬件 position/velocity/effort 使用 `0x251..0x256` 电机反馈，与 MIT 的命令参考一致；
+[精度模式](precision-mit.md) 使用固件输出角作为关节位置反馈，映射后的电机位置仅用于 MIT；速度、力矩仍为电机反馈。
+普通配置的硬件 position/velocity/effort 使用 `0x251..0x256` 电机反馈，与 MIT 的命令参考一致；
 旧执行器使用的 `0x2A5..0x2A7` 固件关节角单独保留为 `firmware_joint_positions`。
 状态明确携带 `position_source`。两路角度不能混用：旧路径采集的工具／相机标定和
 轨迹需核对坐标来源后再复用；切换测量来源不代表物理 TCP 精度已被重新验收。
@@ -75,7 +76,7 @@ ros2 control switch_controllers -c /piper/controller_manager \
 ros2 service call /piper/stop std_srvs/srv/Trigger '{}'
 ```
 
-停止先关闭硬件命令门，再停用两个运动控制器，捕获反馈位置保持，不失能。
+停止先关闭硬件命令门，再停用两个运动控制器，不失能。普通配置捕获反馈位置；精度模式冻结已写入的电机目标和支撑。
 新一轮标准控制需显式调用 enable，再激活所需控制器；应用适配会在新请求中完成该过程。
 控制器名称是本包的接入契约，覆盖 YAML 时不要重命名这两个运动控制器。
 

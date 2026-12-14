@@ -29,3 +29,22 @@ def test_model_exposes_six_position_resources_and_measured_states():
 def test_invalid_hardware_description_fails_before_launch(options):
     with pytest.raises(ValueError):
         robot_description(default_config(), **options)
+
+
+def test_hardware_precision_binds_exact_gravity_and_rejects_legacy_loader(tmp_path):
+    import yaml
+    from piper_control.__main__ import load_control_profile
+
+    arm = default_config()
+    profile = arm.parent / "profiles/arm_2_line.yaml"
+    xml, _ = robot_description(arm, "hardware", control_profile=profile, max_velocity=".1")
+    assert "gravity_sha256" in xml
+    with pytest.raises(ValueError, match="partial gains"):
+        load_control_profile(profile)
+    data = yaml.safe_load(profile.read_text())
+    bad = tmp_path/"review.yaml"
+    for digest in ("0"*64, None):
+        data["precision_mit"]["gravity_sha256"] = digest
+        bad.write_text(yaml.safe_dump(data))
+        with pytest.raises(ValueError, match="gravity"):
+            robot_description(arm, "hardware", control_profile=bad, max_velocity=".1")

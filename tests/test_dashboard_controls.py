@@ -62,7 +62,11 @@ def test_gripper_has_physical_feedback_and_preserves_arm_target(robot):
 def test_frame_and_gripper_transport_validation(robot):
     with TestClient(create_app(robot)) as client:
         assert client.get('/api/frames').status_code == 200
-        assert client.post('/api/frames', json={'tool':{'position':[0,0,.2],'orientation':[0,0,0,0]}}).status_code == 422
+        bad = {'position':[0,0,.2],'orientation':[0,0,0,0]}
+        response = client.post('/api/frames', json={'tool': bad})
+        assert response.status_code == 409 and "set_parameters_atomically" in response.text
+        with pytest.raises(ValueError):
+            robot.configure_frames(tool=bad)
         assert client.post('/api/gripper', json={'width':.03,'effort':1}).json()['accepted']
         assert client.post('/api/gripper', json={'width':.1}).status_code == 422
         assert client.post('/api/stream/tcp', json={'pose':robot.state()['tcp_pose'], 'frame':'bad'}).status_code == 422

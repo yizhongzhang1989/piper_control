@@ -22,6 +22,34 @@ def create_dashboard(namespace="/piper"):
     spacemouse = SpaceMouseInput(proxy.client._node)
     app = create_app(proxy, request_scope=proxy.scope, manage_controller=False, assets=False)
 
+    from std_msgs.msg import String
+    from .precision_calibration import Capture, fit, fit_gravity
+
+    recorder = Capture()
+    proxy.client._node.create_subscription(String, "hardware/state", recorder.observe, 1)
+
+    @app.post("/api/precision/start")
+    def precision_start():
+        return recorder.start(proxy.info()["end_effector"])
+
+    @app.post("/api/precision/finish")
+    def precision_finish(body: dict):
+        return recorder.finish(body["run_id"])
+
+    @app.post("/api/precision/gravity")
+    def precision_gravity(body: dict):
+        try:
+            return fit_gravity(body["runs"])
+        except (TypeError, IndexError, OverflowError) as exc:
+            raise ValueError("Invalid gravity data") from exc
+
+    @app.post("/api/precision/fit")
+    def precision_fit(body: dict):
+        try:
+            return fit(body["train"], body["validation"])
+        except (TypeError, IndexError, OverflowError) as exc:
+            raise ValueError("Invalid commissioning data") from exc
+
     @app.get("/api/input/spacemouse")
     def spacemouse_input():
         return JSONResponse(spacemouse.snapshot(), headers={"Cache-Control": "no-store"})

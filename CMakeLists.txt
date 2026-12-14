@@ -14,7 +14,7 @@ find_package(std_srvs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-add_library(piper_hardware SHARED src/system.cpp)
+add_library(piper_hardware SHARED src/system.cpp src/precision_mit.cpp)
 target_compile_features(piper_hardware PUBLIC cxx_std_17)
 target_compile_options(piper_hardware PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(piper_hardware PUBLIC

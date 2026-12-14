@@ -202,9 +202,24 @@ CallbackReturn PiperSystem::on_configure(const rclcpp_lifecycle::State &) {
     joint_velocity_alignment_ = ReferenceAlignment{};
     lead_horizon_.fill(0.); lead_limit_.fill(0.); lead_rate_.fill(0.); lead_torque_.fill(0.);
     cartesian_feedback_.reset();
+    precision_.reset();
+    precision_hold_.reset();
     const auto profile_path = parameter("control_profile");
     if (!profile_path.empty() && profile_path != "source") {
       const auto profile = YAML::LoadFile(profile_path);
+      if (profile["precision_mit"]) {
+        if (!fleet_->gravity_model(config.id) || !velocity_interface_available_ ||
+            max_velocity_ <= 0. || max_velocity_ > 3.)
+          throw std::invalid_argument("Precision MIT requires calibrated gravity and max_velocity in (0,3]");
+        const auto binding = profile["precision_mit"]["gravity_sha256"];
+        if (!simulation_ && (!binding || binding.as<std::string>() != parameter("gravity_sha256") ||
+                             parameter("gravity_sha256").size() != 64))
+          throw std::invalid_argument("Precision MIT requires the verified gravity model digest");
+        precision_ = std::make_unique<PrecisionMit>(profile, config.id, config.end_effector);
+        gravity = 1.;
+        friction = 0.;
+        gravity_position_fraction_.fill(0.);
+      }
       if (profile["actuation_mode"]) {
         const auto mode = profile["actuation_mode"].as<std::string>();
         if (mode != "mit" && mode != "firmware_position")
@@ -866,6 +881,12 @@ CallbackReturn PiperSystem::on_configure(const rclcpp_lifecycle::State &) {
       firmware_position_ = position_;
       connected_ = true;
     } else {
+      // Match the service/experimental writer lock as well as the native
+      // network-namespace reservation. Acquire before the firmware query.
+      const auto path = "/tmp/piper_control_" + config.can_port + ".lock";
+      writer_fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (writer_fd_ < 0 || ::flock(writer_fd_, LOCK_EX | LOCK_NB) != 0)
+        throw std::runtime_error("CAN port is owned by another Piper controller");
       // Socket construction identifies firmware and obtains feedback, but never
       // enables motors. MIT is entered only by an explicit enable request.
       arm_ = std::make_unique<piper_x_driver::SocketCanArm>(config.can_port,
@@ -878,7 +899,7 @@ CallbackReturn PiperSystem::on_configure(const rclcpp_lifecycle::State &) {
       native_ = std::make_unique<piper_x_driver::Controller>(*arm_, &PiperSystem::now,
         fleet_->effectors.at(config.end_effector), gravity, gm, friction, fm,
         config.friction_error_epsilon, config.friction_velocity_epsilon,
-        config.target_velocity_cutoff_hz, config.s_a, config.adaptive_stiffness_b,
+        config.target_velocity_cutoff_hz, precision_ ? 0. : config.s_a, config.adaptive_stiffness_b,
         config.adaptive_stiffness_power, config.offset_ramp_s, kp_, kd_, stiffness_limits_,
         gravity_position_fraction_);
       native_->position_hold_on_timeout = true;
@@ -1009,6 +1030,7 @@ void PiperSystem::declare_impedance_parameters() {
           std::copy(values.begin(), values.end(), target->begin());
         }
         if (!parameters.empty()) {
+          if (precision_) throw std::runtime_error("Precision gains are frozen; load a new validated profile");
           if (firmware_position_control_) throw std::runtime_error("MIT gains are unavailable in firmware position control");
           if (physical_pending_) throw std::runtime_error("Physical teaching owns control; recover before tuning");
           if (!connected_ || !fault_.empty()) throw std::runtime_error("Healthy feedback required before tuning");
@@ -1070,13 +1092,16 @@ void PiperSystem::sample() {
                s.has_velocity_torque && piper_x_driver::fresh(s.motor_age, .2);
   feedback_age_ = std::max(*std::max_element(s.age.begin(), s.age.end()),
                          *std::max_element(s.motor_age.begin(), s.motor_age.end()));
+  if (precision_ && (!piper_x_driver::fresh(s.motor_age, .06) ||
+                     !piper_x_driver::fresh_ages(s.age.data(), 3, .06))) connected_ = false;
   enabled_ = std::all_of(s.enabled.begin(), s.enabled.begin() + 6, [](bool x) { return x; });
   if (s.position) std::copy_n(s.position->begin(), 6, firmware_position_.begin());
   // MIT position commands close the loop against 0x251..0x256 motor position.
   // Firmware 0x2A5..0x2A7 angles have a distinct reporting/filtering path and
   // must not be mixed with the MIT command reference in trajectory tolerances.
   if (s.motor_position) {
-    position_ = *s.motor_position;
+    motor_position_ = *s.motor_position;
+    position_ = precision_ ? firmware_position_ : motor_position_;
     motor_receive_unix_ = s.motor_stamp;
     feedback_sample_unix_ = unix_now();
   }
@@ -1117,7 +1142,7 @@ hardware_interface::return_type PiperSystem::read(const rclcpp::Time &, const rc
           } else { velocity_[i] = 0.; effort_[i] = 0.; }
         }
       }
-      firmware_position_ = position_;
+      motor_position_ = firmware_position_ = position_;
       feedback_sample_unix_ = unix_now();
       motor_receive_unix_.fill(feedback_sample_unix_);
     } else { sample(); }
@@ -1341,6 +1366,19 @@ return_type PiperSystem::write(const rclcpp::Time &, const rclcpp::Duration & pe
       pending_snapshot.fixed_target_probe_torque=fixed_target_torque_probe_.torque();
       pending_snapshot.fixed_target_probe_elapsed=fixed_target_torque_probe_.elapsed();
     }
+    std::optional<PrecisionMit::Target> precision_command;
+    if (precision_ && tracking) {
+      Vec velocity{};
+      for (size_t i = 0; i < 6; ++i) {
+        // A forward target is a set point, not an analytic velocity sample.
+        // Never differentiate a discontinuous step into a velocity impulse.
+        if (velocity_claimed_ && held_[i] == command_[i])
+          velocity[i] = std::clamp(velocity_command_[i], -max_velocity_, max_velocity_);
+      }
+      precision_command = precision_->advance(held_, velocity, position_, motor_position_,
+                                             velocity_, lower_, upper_, period.seconds());
+      pending_snapshot.integral_torque = precision_->bias();
+    }
     Vec fixed_probe_position_offset{};
     if (tracking && velocity_claimed_ && fixed_target_torque_probe_position_route_) {
       fixed_probe_position_offset=FixedTargetTorqueProbe::equivalent_position_offset(
@@ -1351,7 +1389,7 @@ return_type PiperSystem::write(const rclcpp::Time &, const rclcpp::Duration & pe
       if (held_[3]-amplitude < lower_[3] || held_[3]+amplitude > upper_[3])
         throw std::runtime_error("Fixed position-route input exceeds joint limits");
     }
-    pending_snapshot.integral_torque = integral_torque_;
+    if (!precision_) pending_snapshot.integral_torque = integral_torque_;
     pending_snapshot.lead_torque = lead_torque_;
     pending_snapshot.spatial_torque = motion_spatial_torque_;
     pending_snapshot.j4_spatial_phase_position = motion_spatial_j4_phase_position_;
@@ -1385,9 +1423,18 @@ return_type PiperSystem::write(const rclcpp::Time &, const rclcpp::Duration & pe
         reference_dither_torque_[i] + (fixed_target_torque_probe_position_route_ ? 0. : fixed_target_torque_probe_.torque()[i]) + joint_velocity_feedback_torque_[i] +
         (reference_dynamics_ ? reference_dynamics_->torque()[i] : 0.);
       for (size_t i=0;i<6;++i) target.position[i]+=fixed_probe_position_offset[i];
-      if (freedrive_) { target.kp.fill(0.); target.kd = freedrive_kd_; }
+      if (precision_) {
+        if (!precision_hold_) return return_type::OK;
+        target = precision_command.value_or(*precision_hold_);
+      }
+      if (freedrive_) {
+        target = piper_x_driver::MitTarget{};
+        target.position = motor_position_;
+        target.kd = freedrive_kd_;
+      }
       native_->mit(target);
       native_->watchdog(false);
+      if (precision_command) precision_hold_ = precision_command;
       applied_impedance_revision_ = impedance_revision_;
       impedance_applied_ = true;
       if (tracking && velocity_claimed_) {
@@ -1396,6 +1443,7 @@ return_type PiperSystem::write(const rclcpp::Time &, const rclcpp::Duration & pe
         record_tracking_reference();
       }
     } else if (simulation_ && enabled_ && !physical_pending_) {
+      if (precision_command) precision_hold_ = precision_command;
       applied_impedance_revision_ = impedance_revision_;
       impedance_applied_ = true;
       if (tracking && velocity_claimed_) {
@@ -1694,6 +1742,14 @@ void PiperSystem::hold() {
   lead_torque_.fill(0.);
   reset_cartesian_feedback();
   reset_motion_friction();
+  if (precision_ && precision_hold_) {
+    if (freedrive_ && connected_ && !physical_pending_) {
+      precision_->seed(position_, motor_position_, kp_, kd_);
+      precision_hold_ = precision_->target();
+    }
+    precision_->freeze();
+    precision_hold_->velocity.fill(0.);
+  }
   freedrive_ = false;
   if (native_ && native_->mode == "joint_stream" && !physical_pending_) {
     // Firmware already owns a target within its configured lead bound. Retain that
@@ -1710,6 +1766,10 @@ void PiperSystem::hold() {
   if (native_ && enabled_ && !physical_pending_ && connected_ && native_->mode == "mit") {
     piper_x_driver::MitTarget target;
     target.position = held_; target.kp = kp_; target.kd = kd_;
+    if (precision_) {
+      if (!precision_hold_) return;
+      target = *precision_hold_;
+    }
     native_->mit(target);
     native_->watchdog(false);
   }
@@ -1731,6 +1791,13 @@ void PiperSystem::enable(bool value) {
   if (claimed_ || switch_pending_) throw std::runtime_error("Deactivate motion controllers before changing enable state");
   if (!connected_) throw std::runtime_error("Fresh feedback required");
   if (value) {
+    if (precision_ && !simulation_ &&
+        std::any_of(velocity_.begin(), velocity_.end(), [](double v) { return !std::isfinite(v) || std::abs(v) > .005; }))
+      throw std::runtime_error("Stationary feedback required before enabling precision MIT");
+    if (precision_ && (!precision_hold_ || physical_pending_ || !enabled_)) {
+      precision_->seed(position_, motor_position_, kp_, kd_);
+      precision_hold_ = precision_->target();
+    }
     reset_motion_spatial_torque();
     firmware_correction_.fill(0.); firmware_velocity_lead_.fill(0.);
     reset_motion_friction();
@@ -1752,6 +1819,12 @@ void PiperSystem::enable(bool value) {
         }
         piper_x_driver::MitTarget seed;
         seed.position = *snapshot.motor_position; seed.kp = kp_; seed.kd = kd_;
+        if (precision_) {
+          Vec q{};
+          std::copy_n(snapshot.position->begin(), 6, q.begin());
+          precision_->seed(q, *snapshot.motor_position, kp_, kd_);
+          seed = *precision_hold_ = precision_->target();
+        }
         native_->mit(seed);
         native_->set_mode("mit");
       }
@@ -1778,6 +1851,7 @@ void PiperSystem::enable(bool value) {
     firmware_correction_.fill(0.); firmware_velocity_lead_.fill(0.);
     armed_ = false; freedrive_ = false; stop_requested_ = false;
     if (native_) native_->power(false);
+    precision_hold_.reset();
     enabled_ = false;
   }
 }
@@ -1871,7 +1945,8 @@ void PiperSystem::record_tracking_reference() {
      s.firmware_feedback_reference,s.firmware_feedback_error,s.firmware_feedback_request,
      s.firmware_feedback_alignment_ready,s.firmware_feedback_reference_velocity,s.firmware_feedback_velocity_error,
      s.j4_spatial_phase_position,s.j4_spatial_calculation_unix,s.j4_spatial_motor_ready,
-     s.j3_spatial_phase_position,s.j3_spatial_calculation_unix,s.j3_spatial_motor_ready};
+     s.j3_spatial_phase_position,s.j3_spatial_calculation_unix,s.j3_spatial_motor_ready,
+     motor_position_,firmware_position_,native_ ? native_->gravity : Vec{},effort_};
   tracking_reference_next_ = (tracking_reference_next_ + 1) % tracking_reference_history_.size();
   tracking_reference_count_ = std::min(tracking_reference_count_ + 1, tracking_reference_history_.size());
 }
@@ -1897,7 +1972,9 @@ void PiperSystem::publish() {
   const double age = std::max(0., feedback_age_) + (last_read_ > 0. ? std::max(0., now() - last_read_) : 0.);
   const bool fresh = connected_ && age < .2;
   const double published_unix = unix_now();
-  out << "{\"backend\":" << json_quote(simulation_ ? "ros2_control_sim" : "ros2_control_hardware")
+  out << "{\"arm_id\":" << json_quote(parameter("arm_id"))
+      << ",\"gravity_sha256\":" << json_quote(parameter("gravity_sha256", "none"))
+      << ",\"backend\":" << json_quote(simulation_ ? "ros2_control_sim" : "ros2_control_hardware")
       << ",\"enabled\":" << enabled_ << ",\"connected\":" << fresh
       << ",\"command_ready\":" << (armed_ && fresh && enabled_ && !physical_pending_ && fault_.empty() &&
           (!native_ || (firmware_position_control_ ?
@@ -1925,7 +2002,23 @@ void PiperSystem::publish() {
   out << ",\"target_positions\":"; array(out, tracking_snapshot_.reference_position);
   out << ",\"target_velocities\":"; array(out, tracking_snapshot_.reference_velocity);
   out << '}';
-  out << ",\"position_source\":" << json_quote(simulation_ ? "simulated_motor" : "motor_0x251_0x256");
+  out << ",\"position_source\":" << json_quote(precision_ ?
+    (simulation_ ? "simulated_output" : "firmware_0x2a5_0x2a7") :
+    (simulation_ ? "simulated_motor" : "motor_0x251_0x256"));
+  if (precision_) {
+    out << ",\"precision_mit\":{\"version\":1,\"motor_position_rad\":";
+    array(out, motor_position_);
+    out << ",\"map_offset_rad\":"; array(out, precision_->offset());
+    out << ",\"integral_nm\":"; array(out, precision_->bias());
+    out << ",\"outer_nm\":"; array(out, precision_->outer());
+    out << ",\"seeded\":" << precision_hold_.has_value();
+    if (precision_hold_) {
+      out << ",\"motor_target_rad\":"; array(out, precision_hold_->position);
+      out << ",\"velocity_rad_s\":"; array(out, precision_hold_->velocity);
+      out << ",\"support_nm\":"; array(out, precision_hold_->torque);
+    }
+    out << '}';
+  }
   out << ",\"firmware_joint_positions\":"; array(out, firmware_position_);
   out << ",\"actuation_mode\":" << json_quote(firmware_position_control_ ? "firmware_position" : "mit");
   out << ",\"firmware_position_control\":{\"offset_valid\":" << firmware_offset_valid_
@@ -2234,6 +2327,10 @@ void PiperSystem::publish() {
         << ",\"motor_receive_unix_s\":"; array(out, reference.motor_receive_unix);
     out << ",\"positions\":"; array(out, reference.measured_position);
     out << ",\"velocities\":"; array(out, reference.measured_velocity);
+    out << ",\"motor_rad\":"; array(out, reference.motor);
+    out << ",\"output_rad\":"; array(out, reference.output);
+    out << ",\"gravity_nm\":"; array(out, reference.gravity);
+    out << ",\"effort_nm\":"; array(out, reference.effort);
     out << ",\"position_integral_torque_nm\":"; array(out, reference.integral_torque);
     out << ",\"velocity_lead_torque_nm\":"; array(out, reference.lead_torque);
     out << ",\"motion_spatial_torque_nm\":"; array(out, reference.spatial_torque);
@@ -2301,6 +2398,7 @@ void PiperSystem::teardown() {
   timer_.reset(); enable_srv_.reset(); freedrive_srv_.reset(); stop_srv_.reset(); simulate_button_srv_.reset();
   watchdog_srv_.reset(); heartbeat_sub_.reset();
   switch_client_.reset(); state_pub_.reset(); parameters_callback_.reset(); executor_.reset(); node_.reset();
+  if (writer_fd_ >= 0) { ::close(writer_fd_); writer_fd_ = -1; }
   if (identity_fd_ >= 0) { ::close(identity_fd_); identity_fd_ = -1; }
 }
 }  // namespace piper_control

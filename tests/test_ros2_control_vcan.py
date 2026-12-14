@@ -26,6 +26,9 @@ pytestmark = pytest.mark.skipif(os.environ.get("PIPER_TEST_ROS2_VCAN") != "1",
 @pytest.mark.parametrize('use_spatial', [False, True, 'j3', 'j3_fast', 'j3_bandwidth', 'j3_taper', 'j3_phase_lead', 'j3_quant_j4', 'friction_gate', 'cartesian_hold', 'torque_dither'])
 @pytest.mark.parametrize('initial_control,initial_motion', [(2, 6), (0, 5)])
 def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial_control, initial_motion, use_spatial, cartesian_stiffness, *, fixed_probe_damping=1.5, joint_feedback_gains=(.5,.08,10.)):
+    precision = cartesian_stiffness == 'precision'
+    if precision:
+        cartesian_stiffness = 500.
     fixed_probe = str(cartesian_stiffness).startswith('fixed_probe_')
     fixed_probe_scenario = str(cartesian_stiffness).removeprefix('fixed_probe_')
     fixed_probe_j3 = fixed_probe_scenario.startswith('j3_')
@@ -175,6 +178,9 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
                 kp=[500,500,750,96,45,36],stiffness_limits=[500,500,750,500,500,500])
         if fixed_probe_gravity:
             contents.update(gravity_scale=1.,gravity_position_fraction=[1.,1.,1.,0.,1.,1.])
+    if precision:
+        contents = yaml.safe_load((default_config().parent/"profiles/arm_2_precision.yaml").read_text())
+        contents["precision_mit"]["arm_id"] = config["id"]
     profile.write_text(yaml.safe_dump(contents))
     bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
     bus.bind(("testcan0",)); bus.setblocking(False)
@@ -277,6 +283,38 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
         t = Ros2Transport(config["namespace"], node_name="can_test_client")
         t.ready()
         if requested_rate: wait_for(lambda:.9*requested_rate<=t.read().get("control_rate_hz",0)<=1.1*requested_rate,log.read_text)
+        if precision:
+            assert not t.read()["command_ready"]
+            assert not any(0x15A <= i <= 0x15F for i, _ in frames)
+            assert t.read()["positions"] == pytest.approx([x-.015 for x in q], abs=.00002)
+            assert t.read()["position_source"] == "firmware_0x2a5_0x2a7"
+            t.set_enabled(True)
+            t.select("forward_position_controller")
+            target = list(t.read()["positions"])
+            target[0] += .006
+            t.position(target)
+            wait_for(lambda: t.read()["precision_mit"]["motor_target_rad"][0] > .105, log.read_text)
+            t.hold()
+            wait_for(lambda: not t.read()["ros2_control"]["claimed"], log.read_text)
+            held = t.read()["precision_mit"]
+            assert held["velocity_rad_s"] == [0.]*6
+            assert held["support_nm"][0] > 0.
+            start = len(frames)
+            time.sleep(.1)
+            after = frames[start:]
+            for j in range(6):
+                commands = [data for identifier,data in after if identifier == 0x15A+j]
+                assert commands and len(set(commands)) == 1
+                data = commands[-1]
+                assert (data[2] << 4 | data[3] >> 4) == 2047
+                assert abs(int.from_bytes(data[:2],"big")*25/65535-12.5-held["motor_target_rad"][j]) < .000382
+            assert not any(i in (0x155,0x156,0x157) for i,_ in frames)
+            state["feedback"] = False
+            wait_for(lambda: not t.read()["connected"], log.read_text)
+            state["feedback"] = True
+            wait_for(lambda: t.read()["connected"], log.read_text)
+            assert not t.read()["command_ready"]
+            return
         assert t.read()["positions"] == pytest.approx(q)
         assert t.read()["firmware_joint_positions"] == pytest.approx([x - .015 for x in q], abs=.00002)
         assert t.read()["position_source"] == "motor_0x251_0x256"
@@ -799,3 +837,7 @@ def test_carrier040_fixed_target_probe_native_lifecycle(tmp_path,scenario):
 @pytest.mark.parametrize('scenario',['complete','cancel','stale','teach','target','bound'])
 def test_low_frequency_fixed_target_probe_native_lifecycle(tmp_path,scenario):
     test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path,0,5,False,"fixed_probe_lowsine_"+scenario)
+
+
+def test_precision_dual_encoder_gravity_and_frozen_stop(tmp_path):
+    test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, 0, 5, False, "precision")

@@ -295,7 +295,9 @@ def test_http_status_and_owned_explicit_clear_keep_failure_evidence(controller, 
         headers = {'X-Control-Token': lease['token']}
         body = {'changes': {'motion.motor_velocity_guard': .15}, 'revision': 0}
         assert client.post('/api/settings', json=body).status_code == 409
-        assert client.post('/api/settings', json=body, headers=headers).status_code == 200
+        assert client.post('/api/settings', json=body, headers=headers).status_code == 409
+        with control_scope(lease["token"]):
+            c.configure_settings(**body)
         assert client.post('/api/movej', json={'positions':list(Q)}, headers=headers).status_code == 409
         clock.now += .001
         r.refresh(clock.now)
@@ -316,7 +318,9 @@ def test_http_status_and_owned_explicit_clear_keep_failure_evidence(controller, 
         lease = client.post('/api/control/acquire', json={'owner':'guard-http-recovery','ttl_s':3.}).json()
         headers = {'X-Control-Token':lease['token']}
         cleared = client.post('/api/settings', json={'changes':{'motion.motor_velocity_guard':None},'revision':1}, headers=headers)
-        assert cleared.status_code == 200
+        assert cleared.status_code == 409
+        with control_scope(lease["token"]):
+            c.configure_settings({'motion.motor_velocity_guard':None}, revision=1)
         state = client.get('/api/state').json()
         assert not state['motor_velocity_guard']['armed'] and state['motor_velocity_guard']['event'] is not None
         assert client.post('/api/control/release', headers=headers).status_code == 200

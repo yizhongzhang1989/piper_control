@@ -14,10 +14,16 @@ def load_control_profile(path, source_config=None):
         return {"friction_scale": float(config.get("friction_scale", 0.0)),
                 "gravity_scale": float(config.get("gravity_scale", 1.0))}
     profile = yaml.safe_load(Path(path).expanduser().read_text()) or {}
+    if "precision_mit" in profile:
+        raise ValueError("Precision MIT requires ros2_control control.launch.py; refusing partial gains")
     return {key: profile[key] for key in ("kp", "kd", "friction_scale", "gravity_scale", "tracking") if key in profile}
 
 
 def main():
+    import sys
+    if "--ros2-control" in sys.argv[1:]:
+        from .ros2_launch import station_main
+        return station_main()
     from .runtime import startup_stop_signals
 
     with startup_stop_signals():

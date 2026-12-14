@@ -78,6 +78,8 @@ class ManagedController(Ros2ManagedControllerMixin, RobotController):
     def info(self):
         data = super().info()
         measured = self.backend.read()
+        data['precision_mit'] = 'precision_mit' in measured
+        data['arm_id'] = measured.get('arm_id')
         data['actuation_mode'] = measured.get('actuation_mode', 'mit')
         if not measured.get('freedrive', {}).get('available', True):
             data['capabilities'] = [name for name in data['capabilities'] if name != 'freedrive']
@@ -96,7 +98,7 @@ class ManagedController(Ros2ManagedControllerMixin, RobotController):
             key = "motion." + name
             self._settings.fields.pop(key, None)
         hardware = self.backend.read()
-        impedance = hardware.get('impedance') if hardware.get('actuation_mode', 'mit') == 'mit' else None
+        impedance = hardware.get('impedance') if hardware.get('actuation_mode', 'mit') == 'mit' and 'precision_mit' not in hardware else None
         if impedance is None:
             for name in ('impedance.stiffness', 'impedance.damping', 'freedrive.damping'):
                 self._settings.fields.pop('driver.' + name, None)
@@ -164,11 +166,15 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--max-velocity", type=float, default=0.)
     parser.add_argument("--kinematic-calibration", default="")
+    parser.add_argument("--tcp-config-json", default="")
     from rclpy.utilities import remove_ros_args
     args = parser.parse_args(remove_ros_args()[1:])
     _, config = load_config(args.config)
-    model = RobotModel(end_effector=config["end_effector"], tcp_config=config.get("tcp"),
+    from robot_application_toolkit.tcp_configuration import startup_configuration, verify_startup_bindings
+    tcp, bindings = startup_configuration(args.tcp_config_json or None, config.get("tcp"))
+    model = RobotModel(end_effector=config["end_effector"], tcp_config=tcp,
                        calibration_file=args.kinematic_calibration, instance_id=config["id"])
+    verify_startup_bindings(model, bindings)
     identity = reserve_namespace(args.namespace)
     transport = controller = None
     stopped = threading.Event()

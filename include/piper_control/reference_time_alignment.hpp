@@ -34,6 +34,7 @@ struct TimedReference {
   bool j4_spatial_motor_ready{false};
     double j3_spatial_phase_position{0.}, j3_spatial_calculation_unix{0.};
     bool j3_spatial_motor_ready{false};
+  std::array<double, 6> motor{}, output{}, gravity{}, effort{};
 };
 
 struct ReferenceAlignment {

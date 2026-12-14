@@ -5,7 +5,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     exit 1
 fi
 PIPER_CONTROL_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)" || return
-if [[ -f "$PIPER_CONTROL_ROOT/install/setup.bash" ]]; then
+# A station overlay already supplies the plugin and messages. An older
+# standalone build must not replace that selected implementation.
+if [[ -f "$PIPER_CONTROL_ROOT/install/setup.bash" ]] && ! ros2 pkg prefix piper_control >/dev/null 2>&1; then
     source "$PIPER_CONTROL_ROOT/install/setup.bash" || return
 fi
 if [[ -f "$PIPER_CONTROL_ROOT/.venv/bin/activate" ]]; then

@@ -489,3 +489,13 @@ body.disconnected .pose-values b, body.disconnected .joint-current { color: #829
   #stop { grid-column: 1 / -1; width: 100%; }
   #freedrive-toggle { padding-inline: 7px; }
 }
+.precision-card { margin-bottom: 20px; }
+.precision-card .card-body { padding: 0 20px 18px; }
+.precision-inputs { display:flex; flex-wrap:wrap; align-items:end; gap:16px; margin:16px 0; }
+.precision-inputs label { display:grid; gap:8px; min-width:0; flex:1 1 220px; }
+.precision-inputs input { width:100%; padding:8px; }
+.precision-table { overflow-x:auto; }
+.precision-table table { width:100%; border-collapse:collapse; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.precision-table th, .precision-table td { padding:9px; text-align:right; border-bottom:1px solid var(--line); }
+.precision-table th { background:#f4f7f8; color:var(--muted); }
+.precision-card p { font-size:13px; line-height:1.65; margin:12px 0; }

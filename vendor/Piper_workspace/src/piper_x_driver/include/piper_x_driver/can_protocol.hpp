@@ -93,6 +93,7 @@ struct MitTarget {
   // Analytic velocity on the MIT wire, with the residual between requested
   // Kd*v and encoded Kd*v folded into torque. Default retains legacy encoding.
   bool direct_analytic_velocity{false};
+  bool precision_encoding{false};
 
   bool operator==(const MitTarget & other) const noexcept {
     return position == other.position && velocity == other.velocity &&
@@ -100,7 +101,8 @@ struct MitTarget {
            gravity_offset == other.gravity_offset &&
            position_quantization_compensation_scale == other.position_quantization_compensation_scale &&
            position_quantization_compensation_mask == other.position_quantization_compensation_mask &&
-           direct_analytic_velocity == other.direct_analytic_velocity;
+           direct_analytic_velocity == other.direct_analytic_velocity &&
+           precision_encoding == other.precision_encoding;
   }
 };
 

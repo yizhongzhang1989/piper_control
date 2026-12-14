@@ -1,9 +1,12 @@
 """Standard ros2_control bringup. Importing/generating a launch never enables hardware."""
 
+import hashlib
 import math
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
+
+import yaml
 
 from .configuration import config_directory, load_config
 from .launching import runtime_defaults
@@ -43,10 +46,19 @@ def robot_description(config_file, backend="sim", namespace=None, control_profil
     hardware = ET.SubElement(system, "hardware")
     ET.SubElement(hardware, "plugin").text = "piper_control/PiperSystem"
     profile = control_profile or str(config_directory() / "profiles/position_control.yaml")
+    gravity_file = path.parent / config["gravity_config"] if config.get("gravity_config") else None
+    digest = hashlib.sha256(gravity_file.read_bytes()).hexdigest() if gravity_file else ""
     if profile != "source":
         profile = str(Path(profile).expanduser().resolve(strict=True))
+        settings = yaml.safe_load(Path(profile).read_text()) or {}
+        if isinstance(settings, dict) and "precision_mit" in settings:
+            precision = settings["precision_mit"]
+            if precision.get("gravity_sha256", digest) != digest:
+                raise ValueError("Precision MIT gravity calibration changed")
+            if backend == "hardware" and not precision.get("gravity_sha256"):
+                raise ValueError("Bind the verified gravity_sha256 before hardware commissioning")
     parameters = dict(backend=backend, config_file=str(path), arm_id=config["id"], namespace=namespace,
-                      control_profile=profile, max_velocity=str(limit))
+                      control_profile=profile, max_velocity=str(limit), gravity_sha256=digest or "none")
     for name, value in parameters.items():
         ET.SubElement(hardware, "param", name=name).text = value
     for i in range(1, 7):
@@ -69,7 +81,7 @@ def description():
     from launch import LaunchDescription
     from launch.actions import DeclareLaunchArgument, OpaqueFunction
     defaults = dict(runtime_defaults(), backend="sim", namespace="", dashboard_port="", host="127.0.0.1",
-                    control_profile="", max_velocity="", kinematic_calibration="", controllers=str(config_directory() / "ros2_controllers.yaml"))
+                    control_profile="", max_velocity="", kinematic_calibration="", tcp_config_json="", controllers=str(config_directory() / "ros2_controllers.yaml"))
     return LaunchDescription([
         *(DeclareLaunchArgument(key, default_value=value) for key, value in defaults.items()),
         OpaqueFunction(function=lambda context: build(context, defaults)),
@@ -105,7 +117,8 @@ def build(context, defaults):
     supervisor = ExecuteProcess(cmd=[options["python"], "-m", "piper_control.ros2_runtime",
                                     "--namespace", namespace, "--config", options["config"],
                                     "--max-velocity", options["max_velocity"] or "0",
-                                    "--kinematic-calibration", options["kinematic_calibration"]],
+                                    "--kinematic-calibration", options["kinematic_calibration"],
+                                    "--tcp-config-json", options["tcp_config_json"]],
                                 name="piper_supervisor", output="screen", sigterm_timeout="10")
 
     def exit_required(event, launch_context):
@@ -128,3 +141,27 @@ def build(context, defaults):
         actions.append(ExecuteProcess(cmd=[options["python"], "-m", "piper_control.dashboard", "--namespace", namespace,
                                            "--host", options["host"], "--port", port], name="piper_dashboard", output="screen"))
     return actions
+
+def station_main():
+    """Launch the same standard stack from the station's module/argv contract."""
+    import argparse
+    import sys
+    import os
+    from rclpy.utilities import remove_ros_args
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ros2-control", action="store_true", required=True)
+    parser.add_argument("--ros", action="store_true", required=True)
+    parser.add_argument("--backend", choices=("sim", "hardware"), default="sim")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--ros-namespace", dest="namespace", required=True)
+    parser.add_argument("--max-velocity", default="")
+    parser.add_argument("--control-profile", default="")
+    parser.add_argument("--tcp-config-json", default="")
+    args = parser.parse_args(remove_ros_args()[1:])
+    # Use the ROS distribution interpreter for launch (lark/launch_ros);
+    # the application supervisor keeps the caller's robot environment.
+    options = [f"{k}:={v}" for k, v in vars(args).items()
+               if k not in {"ros2_control", "ros"} and v]
+    os.execvp("ros2", ["ros2", "launch", "piper_control", "control.launch.py",
+                       f"python:={sys.executable}", *options])

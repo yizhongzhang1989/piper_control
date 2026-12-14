@@ -448,7 +448,8 @@ def test_physical_button_cancels_and_drops_old_commands(runtime):
     wait_for(lambda: client.motion(motion["id"])["status"] == "aborted", log.read_text)
     wait_for(lambda: controllers(t)["joint_trajectory_controller"] == "inactive", log.read_text)
     assert not t.read()["command_ready"]
-    assert not client.state()["control_lease"]["active"]
+    # The application status topic is asynchronous to the motion RPC and manager.
+    wait_for(lambda: not client.state()["control_lease"]["active"], log.read_text, timeout=1.)
     assert not t.call(t.enable_client, SetBool.Request(data=True)).success
     t.position(target)  # Queued pre-recovery target must not survive activation.
     assert t.call(button, SetBool.Request(data=False)).success

@@ -8,6 +8,8 @@ AgileX Piper X 的 ROS 2 Humble / `ros2_control` 控制模块。
 Dashboard 是 ROS 客户端，关闭网页不会关闭机械臂控制器。
 模块不设置 ROS domain；由调用方或工位设置，多臂用 namespace 区分。
 
+新臂标定、双编码器映射、显式重力补偿、标准接口与实例选择见 [MIT 运动精度标定](docs/precision-mit.md)。
+
 ## 构建与启动
 
 第一次接入 USB-CAN，按 [USB-CAN 首次配置](docs/usb-can-setup.md) 配置驱动、

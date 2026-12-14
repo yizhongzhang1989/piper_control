@@ -163,8 +163,15 @@ def test_cartesian_line_arc_and_tool_frame_without_hold_jump(ui):
     motion = click_request(page, '#execute-arc', 'movec')
     finished(page, client, motion)
     assert abs(client.state()['tcp_pose']['position'][0]-x-.002) < .001
-    held = client.state()['target_positions']
+    # Changing a frame while armed must be rejected. Stop explicitly, then
+    # check that the transaction leaves the captured hold unchanged.
     page.locator('[data-workspace="frames"]').click()
+    page.locator('#reference-current').click()
+    click_request(page, '#apply-frames', 'frames', status=409)
+    click_request(page, '#stop', 'stop')
+    wait_for(lambda: not client.state()['ros2_control']['armed'] and
+             not client.state()['ros2_control']['claimed'])
+    held = client.state()['target_positions']
     page.locator('#reference-current').click()
     click_request(page, '#apply-frames', 'frames')
     expect(page.locator('#frame-status')).to_contain_text('版本 1')
@@ -192,6 +199,8 @@ def test_parameter_edits_saved_configuration_and_optional_speed_cap(ui):
     click_request(page, '#settings-apply', 'settings')
     page.locator('#settings-preview').click()
     expect(caps.first).to_have_value('0.05')
+    click_request(page, '#stop', 'stop')
+    wait_for(lambda: not client.state()['ros2_control']['armed'])
     click_request(page, '#settings-apply', 'settings/restore')
     target = np.asarray(client.state()['positions']); target[0] += .04
     motion = joints(page, target)
@@ -259,6 +268,7 @@ def test_two_browser_sessions_exclude_commands_and_release_on_close(ui):
     from playwright.sync_api import expect
     page, client, _, context, port = ui
     click_request(page, '#enable', 'enable')
+    wait_for(lambda: client.state()['control_lease']['active'], timeout=1.)
     owner = client.state()['control_lease']['owner']
     second = context.new_page(); second.goto(f'http://127.0.0.1:{port}')
     expect(second.locator('#connection-text')).to_have_text('实时连接')
@@ -282,8 +292,8 @@ def test_browser_network_loss_stops_task_and_reconnect_never_replays(ui):
     motion = joints(page, target, 8.)
     context.set_offline(True)
     wait_for(lambda: client.motion(motion['id'])['status'] != 'running', timeout=5.)
-    assert not client.state()['control_lease']['active']
-    assert controllers(t)['joint_trajectory_controller'] == 'inactive'
+    wait_for(lambda: not client.state()['control_lease']['active'], timeout=1.)
+    wait_for(lambda: controllers(t)['joint_trajectory_controller'] == 'inactive', timeout=1.)
     wait_for(lambda: max(abs(v) for v in t.read()['velocities']) < .002)
     held = np.asarray(client.state()['positions'])
     held_target = np.asarray(t.read()['target_positions'])
