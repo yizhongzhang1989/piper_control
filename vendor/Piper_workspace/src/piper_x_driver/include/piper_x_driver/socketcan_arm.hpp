@@ -1,5 +1,9 @@
 #pragma once
 
+#include "piper_x_driver/firmware_linear_hold.hpp"
+#include "piper_x_driver/cpv_velocity_zero.hpp"
+#include "piper_x_driver/cpv_ack_window.hpp"
+
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -19,8 +23,32 @@
 #include "piper_x_driver/can_tx_confirmation.hpp"
 #include "piper_x_driver/mit_handoff.hpp"
 #include "piper_x_driver/controlled_startup.hpp"
+#include "piper_x_driver/joint_hold_observation.hpp"
 
 namespace piper_x_driver {
+
+void validate_cpv_ki_change(int joint, double expected, double requested);
+void validate_cpv_velocity_gain_change(const std::string & parameter, int joint,
+  double expected, double requested);
+void validate_cpv_gain_change(const std::string & parameter, int joint,
+  double expected, double requested);
+void validate_cpv_profile_velocity_change(int joint, double expected, double requested);
+void validate_cpv_profile_acceleration_change(const std::string & parameter,
+  int joint, double expected, double requested);
+
+struct CpvKiTransactionResult {
+  bool write_attempted{false}, tx_confirmed{false}, acknowledged{false};
+  bool readback_confirmed{false}, post_hold_confirmed{false}, success{false};
+  int32_t before_raw{-1}, requested_raw{-1}, after_raw{-1};
+  int32_t context_pp_raw{-1}, context_kp_raw{-1};
+  bool low_ki_restoration{false}, pp_restoration{false}, kp_restoration{false};
+  int32_t context_ki_raw{-1};
+  double write_time{0.}, initial_wait_s{0.};
+  std::optional<Feedback> initial_feedback, last_feedback;
+  double initial_snapshot_time{0.}, last_snapshot_time{0.};
+  std::string phase{"validation"};
+  std::string error;
+};
 
 namespace detail {
 // Nonblocking datagram transport. Strict calls report partial acceptance too;
@@ -75,6 +103,7 @@ public:
   virtual void leave_drag() = 0;
   virtual void enter_drag() = 0;
   virtual void joints(const Vec6 & position, uint8_t speed_percent) = 0;
+  virtual int joint_stream_mode() const { return 1; }
   virtual void enter_joint_hold(const Vec6 & position, uint8_t speed_percent) = 0;
   virtual void cartesian(const Vec6 & pose, uint8_t speed_percent, const std::string & move_mode) = 0;
   virtual void mit(const MitTarget & command) = 0;
@@ -91,7 +120,8 @@ class SocketCanArm final : public ArmBackend {
 public:
   enum class Access { Control, Observe, Prepared, ControlledStartup };
   enum class Adoption { None, Prepared, Holding, Committed, Failed };
-  explicit SocketCanArm(const std::string & channel, Access access = Access::Control);
+  explicit SocketCanArm(const std::string & channel, Access access = Access::Control,
+                        bool direct_joint_stream = false, bool cpv_joint_stream = false);
   ~SocketCanArm() override;
 
   SocketCanArm(const SocketCanArm &) = delete;
@@ -142,8 +172,155 @@ public:
   void leave_drag() override;
   void enter_drag() override;
   void joints(const Vec6 & position, uint8_t speed_percent) override;
+  int joint_stream_mode() const override { return cpv_joint_stream_ ? 5 : 1; }
   void enter_joint_hold(const Vec6 & position, uint8_t speed_percent) override;
+  // Explicit maintenance operation for a standalone exclusive CAN owner.
+  // No mode, power, position, persistence or automatic retry writes. Requires
+  // existing CPV holding and frozen geometry; result preserves uncertain writes.
+  CpvKiTransactionResult tune_cpv_ki_held(int joint, double expected, double requested,
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult restore_cpv_j4_kp195_held(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  // Fixed holding-stability reduction, not motion adoption: PP5/Ki20 unchanged,
+  // J4 velocity Kp1.56 ->1.25 only, same bounded recovery observation.
+  CpvKiTransactionResult reduce_cpv_j4_kp156_held(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult restore_cpv_j4_pp625_held(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult restore_cpv_j4_ki900_held(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult restore_cpv_j4_low_ki_held(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult tune_cpv_velocity_gain_held(int joint, const std::string & parameter,
+    double expected, double requested, std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult tune_cpv_gain_held(int joint, const std::string & parameter,
+    double expected, double requested, std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult set_cpv_profile_velocity_held(int joint, double expected, double requested,
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  CpvKiTransactionResult set_cpv_profile_acceleration_held(int joint,
+    const std::string & parameter, double expected, double requested,
+    std::shared_ptr<const detail::JointHoldGeometry> geometry);
+  // Standalone, explicit J4 zero-velocity diagnostic; never called by startup
+  // or ROS streaming. Fixed stationary MIT entry, motor-coordinate CPV seed,
+  // one-second zero observation, then measured position hold and strict stop.
+  // It neither implements nor establishes a watchdog for nonzero CPV speed.
+  // Exact J1/J6 SP0 only, from verified existing CPV hold, fixed 5s
+  // observation then original all-axis strict stop. Never writes PO or gains.
+  CpvAuxiliaryZeroResult probe_cpv_j1_j4_j6_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  CpvAuxiliaryZeroResult probe_cpv_j1_j6_zero_from_hold(
+      std::shared_ptr<const detail::JointHoldGeometry> geometry,
+      const std::function<bool()> & cancelled = {});
+
+  CpvVelocityZeroResult probe_cpv_j4_zero_velocity(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Explicit single +0.010 rad/s / 250 ms J4 pulse after a full zero baseline.
+  // An independent host timer sends zero on deadline or cancellation; this is
+  // not a firmware timeout or permission for arbitrary velocity streaming.
+  CpvVelocityPulseResult probe_cpv_j4_finite_velocity_pulse(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Same finite pulse, but only from an existing verified CPV position hold.
+  // Fixed native bounded hold proof, no position preload. A released ctrl0
+  // hold requires one same-mode selector and fresh ctrl1 acknowledgement.
+  CpvVelocityPulseResult probe_cpv_j4_finite_velocity_pulse_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Separate +0.040 rad/s / 250ms finite diagnostic, held CPV entry only.
+  CpvVelocityPulseResult probe_cpv_j4_finite_velocity_pulse040_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  CpvVelocityPulseResult probe_cpv_j4_finite_velocity_pulse_negative040_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Same negative pulse, then fixed 500ms zero-SP observation before PO hold.
+  CpvVelocityPulseResult probe_cpv_j4_negative040_brake500_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Fixed -10mrad quintic J4 identification, source-clock position-to-velocity
+  // correction,1s independent zero deadline, then the same500ms braking.
+  CpvVelocityPulseResult probe_cpv_j4_smooth010_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Same smooth reference, fixed5s zero-SP endpoint observation before PO.
+  CpvVelocityPulseResult probe_cpv_j4_smooth010_zero5000_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Positive10mrad counterpart with the same five-second zero observation.
+  CpvVelocityPulseResult probe_cpv_j4_smooth_positive010_zero5000_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Fixed signed10mrad reference, full5s zero braking, then retain confirmed
+  // SP0 on normal completion instead of a PO handoff. Faults before qualified
+  // braking retain the original zero+measured-position restoration path.
+  CpvVelocityPulseResult probe_cpv_j4_smooth010_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
+  // Explicit20mrad counterpart only; same finite timing and retained-zero stop.
+  CpvVelocityPulseResult probe_cpv_j4_smooth020_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
+  // Explicit40ms velocity-feedforward advance; position reference clock unchanged.
+  CpvVelocityPulseResult probe_cpv_j4_smooth020_lead040_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
+  // Explicit40mrad,40ms velocity FF lead; same one-second zero deadline.
+  CpvVelocityPulseResult probe_cpv_j4_smooth040_lead040_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
+  // Same finite40mrad path with explicit60ms velocity-only FF advance.
+  CpvVelocityPulseResult probe_cpv_j4_smooth040_lead060_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
+  // Exact40mrad/lead60 counterpart with source-time position correction15/s.
+  CpvVelocityPulseResult probe_cpv_j4_smooth040_lead060_p15_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
+  // Exact40mrad/lead60 counterpart with source-time position correction20/s.
+  CpvVelocityPulseResult probe_cpv_j4_smooth040_lead060_p20_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
+  // Exact60mrad/0.6s plus0.4s source correction, P20/FF1.15/lead60ms.
+  CpvVelocityPulseResult probe_cpv_j4_smooth060_lead060_p20_ff115_retain_zero_from_hold(
+      std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+      const std::function<bool()> & cancelled = {});
+  // Same finite60mrad reference, only velocity lead changes to30ms.
+  CpvVelocityPulseResult probe_cpv_j4_smooth060_lead030_retain_zero_from_hold(
+      std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+      const std::function<bool()> & cancelled = {});
+  CpvVelocityPulseResult probe_cpv_j4_smooth060_correction_filter20_from_hold(
+      std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+      const std::function<bool()> & cancelled = {});
+  CpvVelocityPulseResult probe_cpv_j4_smooth040_lead060_p20_ff115_retain_zero_from_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, bool positive,
+    const std::function<bool()> & cancelled = {});
   void cartesian(const Vec6 & pose, uint8_t speed_percent, const std::string & move_mode) override;
+  // Explicit standalone diagnostic, only at the measured firmware flange pose.
+  // Existing stationary MIT or enabled ctrl0/mode0 standby only.
+  // No displacement/enable/gain command. Own TX confirmation, fresh L feedback,
+  // actual trajectory termination, strict stop and standby are separately reported.
+  // Import/construction never invokes this operation. Ordinary ROS holds do not
+  // call it. The caller must exclusively supervise the previous writer's exit.
+  LinearHoldProbeResult probe_firmware_linear_hold(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {});
+  // Same current-pose handoff, then one relative translation <=5 mm at 1%.
+  // Explicit bounded diagnostic, with a five-second endpoint deadline.
+  LinearHoldProbeResult probe_firmware_linear_step(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, const Vec3 & displacement,
+    const std::function<bool()> & cancelled = {});
+  LinearHoldProbeResult probe_firmware_linear_step_from_bounded_standby(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, const Vec3 & displacement,
+    const std::function<bool()> & cancelled = {});
+  // Only for already ctrl0/mode2 holding. Fixed5s bounded-position proof,
+  // then ctrl0/mode0 and another1s observation. No target/enable/abort replay.
+  LinearHoldProbeResult recover_bounded_linear_standby(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled = {}, bool close_terminated_control = false,
+    bool terminated_linear_margin = false, bool terminated_origin_margin = false,
+    bool terminated_auxiliary_margin = false);
   void mit(const MitTarget & command) override;
   void finish_mit_hold(const MitTarget & command) override;
   void retain_mit() override;
@@ -152,6 +329,19 @@ public:
   void recover_physical_teach(uint64_t generation, const std::function<void()> & recovery) override;
 
 private:
+  CpvAuxiliaryZeroResult probe_cpv_selected_zero_impl(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled, bool include_j4);
+  CpvVelocityPulseResult probe_cpv_j4_velocity_impl(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    const std::function<bool()> & cancelled, bool pulse, bool existing_cpv = false, int32_t pulse_raw = 10, bool brake500 = false, bool smooth = false, bool zero5000 = false, bool positive = false, bool retain_zero = false, bool double_displacement = false, bool lead40 = false, bool forty_displacement = false, bool lead60 = false, double position_gain = 10., bool ff115 = false, bool sixty_displacement = false, bool correction_filter20 = false, bool lead30 = false);
+  LinearHoldSample linear_sample();
+  LinearHoldProbeResult probe_firmware_linear_impl(
+    std::shared_ptr<const detail::JointHoldGeometry> geometry, const Vec3 & displacement,
+    const std::function<bool()> & cancelled, bool bounded_standby_entry = false);
+  CpvKiTransactionResult change_cpv_parameter_held(int joint, const std::string & parameter,
+    double expected, double requested, std::shared_ptr<const detail::JointHoldGeometry> geometry,
+    bool low_ki_restoration = false, bool pp_restoration = false);
   // Defined only in the isolated native test executable; no runtime override
   // can manufacture hardware ECHO capability in an installed driver.
   friend struct SocketCanArmTestPeer;
@@ -221,6 +411,14 @@ private:
   mutable std::mutex rx_mu_;
   std::condition_variable rx_cv_;
   uint64_t rx_frame_counter_{0};
+  std::array<int32_t, 6> cpv_ki_raw_{}, cpv_kp_raw_{}, cpv_pp_raw_{}, cpv_vv_raw_{};
+  Vec6 cpv_ki_stamp_{}, cpv_kp_stamp_{}, cpv_pp_stamp_{}, cpv_vv_stamp_{}, cpv_ack_stamp_{};
+  std::array<detail::CpvAckWindow,6> cpv_ack_history_;
+  std::array<int32_t, 6> cpv_sp_raw_{};
+  Vec6 cpv_sp_stamp_{};
+  std::array<int32_t, 6> cpv_ac_raw_{}, cpv_dc_raw_{};
+  Vec6 cpv_ac_stamp_{}, cpv_dc_stamp_{};
+  uint64_t foreign_actuator_revision_{0};
   bool tx_confirmation_supported_{false};
   detail::CanTxConfirmation tx_confirmation_;
 
@@ -275,6 +473,10 @@ private:
   uint8_t cached_move_mode_{0};
   uint8_t cached_speed_percent_{50};
   uint8_t cached_mit_mode_{0};
+  // Startup-only choice for bounded joint_stream: J with firmware planning,
+  // or JS with direct position response. Never changes ordinary joint mode.
+  bool direct_joint_stream_{false};
+  bool cpv_joint_stream_{false};
   RawCanFrame last_0x151_{};
   double last_0x151_tx_mono_{-1.0};
   std::atomic<bool> in_drag_mode_{false};

@@ -87,8 +87,8 @@ def test_arm_configuration_reuses_calibrated_loads_and_compensation():
         calibration = state["simulation"]
         assert calibration["friction_scale"] == 0.88
         # Source arm_2 gravity fit at this known pose differs materially from
-        # nominal URDF gravity; verify it is active in both plant and controller.
-        assert calibration["gravity_compensation"][2] == pytest.approx(-8.3754762, abs=1e-6)
+        # nominal URDF gravity; the selected factory gripper excludes sensor/adapter mass.
+        assert calibration["gravity_compensation"][2] == pytest.approx(-7.519796354, abs=1e-6)
         assert np.allclose(state["positions"], initial, atol=1e-10)
         assert np.allclose(calibration["effective_kp"], np.array(kp) * 1.001)
         assert np.allclose(calibration["effective_kd"], np.array(kd) * np.sqrt(1.001))
@@ -113,7 +113,7 @@ def test_arm_configuration_reuses_calibrated_loads_and_compensation():
         assert calibration["friction_scale"] == 0
         assert np.array_equal(calibration["friction_compensation"], np.zeros(6))
         assert calibration["friction_load"][0] > 0.01
-        assert abs(calibration["gravity_compensation"][2]) > 8
+        assert abs(calibration["gravity_compensation"][2]) > 7
         assert calibration["effective_kp"][0] > kp[0]
     finally:
         sim.close()

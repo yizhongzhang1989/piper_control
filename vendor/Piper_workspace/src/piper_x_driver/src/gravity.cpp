@@ -117,6 +117,15 @@ ArmChainModel parse_arm_chain_urdf(const std::string & path) {
       {{ixy, iyy, iyz}},
       {{ixz, iyz, izz}},
     }};
+    // URDF tensors are expressed in the inertial frame, not necessarily the
+    // link frame. Keep the public chain representation in link coordinates.
+    const auto ir = euler_xyz_matrix(i_orig ? parse_vec3_attr(i_orig->Attribute("rpy")) : Vec3{});
+    const auto tensor = model.link_inertia[i];
+    for (size_t a=0; a<3; ++a) for (size_t b=0; b<3; ++b) {
+      model.link_inertia[i][a][b]=0.;
+      for (size_t u=0; u<3; ++u) for (size_t v=0; v<3; ++v)
+        model.link_inertia[i][a][b] += ir[a][u]*tensor[u][v]*ir[b][v];
+    }
   }
   return model;
 }
@@ -299,7 +308,13 @@ const std::array<Mat3, 6> & link_inertias() {
 }
 
 FkResult fast_fk(const Vec6 & position, std::optional<Vec3> effector_com) {
-  const auto & chain = load_arm_chain_model();
+  return fast_fk_with_model(load_arm_chain_model(), position,
+    effector_com.value_or(default_effector_com_m()));
+}
+
+FkResult fast_fk_with_model(
+  const ArmChainModel & chain, const Vec6 & position, const Vec3 & tool_offset_m)
+{
   FkResult out;
   double r00 = 1.0, r01 = 0.0, r02 = 0.0;
   double r10 = 0.0, r11 = 1.0, r12 = 0.0;
@@ -351,7 +366,7 @@ FkResult fast_fk(const Vec6 & position, std::optional<Vec3> effector_com) {
     }};
     out.rots[i] = {{{{r00, r01, r02}}, {{r10, r11, r12}}, {{r20, r21, r22}}}};
   }
-  const Vec3 ec = effector_com.value_or(default_effector_com_m());
+  const Vec3 ec = tool_offset_m;
   out.centers[6] = {{
     tx + r00 * ec[0] + r01 * ec[1] + r02 * ec[2],
     ty + r10 * ec[0] + r11 * ec[1] + r12 * ec[2],

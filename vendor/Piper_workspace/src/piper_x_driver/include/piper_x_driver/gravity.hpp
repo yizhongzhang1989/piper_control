@@ -37,6 +37,9 @@ const std::array<double, 7> & link_masses_default();
 const std::array<Mat3, 6> & link_inertias();
 
 FkResult fast_fk(const Vec6 & position, std::optional<Vec3> effector_com = std::nullopt);
+// Explicit calibrated Piper chain; does not replace the nominal global model.
+FkResult fast_fk_with_model(
+  const ArmChainModel & model, const Vec6 & position, const Vec3 & tool_offset_m);
 Mat3 link6_rotation_in_base(const Vec6 & position);
 
 Vec6 gravity_torques(

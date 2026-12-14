@@ -28,8 +28,10 @@ class BulletModel:
             fixedTimeStep=0.001, numSolverIterations=80, physicsClientId=self._client
         )
         urdf_path = self.model.urdf_path
-        if np.any(self.model.angle_offsets):
-            root = ET.parse(urdf_path).getroot()
+        if np.any(self.model.angle_offsets) or self.model.calibration is not None:
+            # Instance corrections live in description; urdf_path still points
+            # at the nominal asset. Use the same geometry as the public FK.
+            root = ET.fromstring(self.model.description)
             for name, offset in zip(self.model.names, self.model.angle_offsets):
                 origin = root.find(f"joint[@name='{name}']/origin")
                 rotation = Rotation.from_euler("xyz", np.fromstring(origin.get("rpy"), sep=" "))

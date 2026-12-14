@@ -105,15 +105,17 @@ def test_save_restore_is_explicit_robot_scoped_and_validates_frames_first(robot,
     with pytest.raises(ValueError,match='different robot'):robot.load_settings('foreign')
 
 
-def test_http_settings_and_profile_workflow(robot):
+def test_http_configuration_writes_retired_but_profile_export_remains(robot):
     with TestClient(create_app(robot)) as client:
         settings=client.get('/api/settings').json()
         assert settings['fields']['motor.kp']['mode']=='disabled'
-        assert client.post('/api/settings',json={'changes':{'motor.kp':[21.]*6},'revision':0}).status_code==200
+        response=client.post('/api/settings',json={'changes':{'motor.kp':[21.]*6},'revision':0})
+        assert response.status_code==409 and 'set_parameters_atomically' in response.text
+        assert robot.settings()['values']==settings['values']
         assert client.post('/api/settings/save',json={'name':'test'}).json()['saved']=='test'
-        assert client.get('/api/settings/profiles/test').json()['values']['motor.kp']==[21.]*6
-        assert client.post('/api/settings/restore',json={'name':'test','revision':1}).status_code==200
-        assert client.post('/api/settings',json={'changes':{'motor.kp':[True]*6}}).status_code==422
+        assert client.get('/api/settings/profiles/test').json()['values']==settings['values']
+        assert client.post('/api/settings/restore',json={'name':'test','revision':0}).status_code==409
+        assert client.post('/api/settings',json={'changes':{'motor.kp':[True]*6}}).status_code==409
         assert client.post('/api/settings/save',json={'name':'../escape'}).status_code==422
 
 

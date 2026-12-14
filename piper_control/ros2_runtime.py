@@ -7,6 +7,7 @@ owns execution. Native ROS clients can use the same standard controllers directl
 
 import argparse
 import copy
+import time
 import signal
 import threading
 
@@ -24,12 +25,63 @@ from robot_application_toolkit.ros2_control import Ros2ControlTransport as Ros2T
 class ManagedController(Ros2ManagedControllerMixin, RobotController):
     """Piper settings/model bindings for the shared standard-controller lifecycle."""
 
+    # Native state (including32 successful writes) updates at20Hz. Republishing
+    # at the100Hz application watchdog cadence adds no new motor information.
+    _state_publication_period_s = .05
+
     def __init__(self, transport, model, max_velocity=None):
         super().__init__(transport, model, max_velocity=max_velocity)
         self._action_handle = self._action_result = None
         self._action_succeeded = False
         self._q = np.asarray(transport.read()["positions"], dtype=float)
         self._mode = "idle"
+
+    def trajectory(self, points, joint_names=None):
+        # A fixed probe starts when the standard controller claims interfaces.
+        # Its activation hold can differ by one encoder code from the earlier
+        # enable target. Capture that actual native reference before submitting
+        # the constant trajectory, instead of interpolating back to a stale seed.
+        with self._lock:
+            if not self.backend.read().get('fixed_target_torque_probe', {}).get('configured'):
+                return super().trajectory(points, joint_names)
+            from .fixed_probe_handoff import requested_fixed_target, captured_fixed_target
+            requested = requested_fixed_target(points, joint_names, self.model.names)
+            _, epoch = self._prepare()
+            started_unix, started_monotonic = time.time(), time.monotonic()
+            try:
+                self.backend.select(self.backend.trajectory_controller)
+                deadline = started_monotonic + .5
+                while True:
+                    if self._epoch != epoch:
+                        raise RuntimeError('Fixed probe command state changed during handoff')
+                    evidence = captured_fixed_target(
+                        self.backend.read(), requested, self.model,
+                        started_unix, started_monotonic, time.time())
+                    if evidence is not None:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('Fresh native fixed probe capture did not arrive before deadline')
+                    time.sleep(.005)
+                actual = evidence['captured_positions']
+                fixed_points = [dict(time_from_start=t, positions=actual, velocities=[0.] * 6)
+                                for t in (0., 18.)]
+                plan = self.planner.trajectory(actual, fixed_points, self.model.names)
+                result = self._submit(plan, 'trajectory', epoch)
+                self._motion['fixed_target_probe_handoff'] = evidence
+                result['fixed_target_probe_handoff'] = copy.deepcopy(evidence)
+                return result
+            except BaseException:
+                self._cancel()
+                self.backend.hold()
+                raise
+
+    def info(self):
+        data = super().info()
+        measured = self.backend.read()
+        data['actuation_mode'] = measured.get('actuation_mode', 'mit')
+        if not measured.get('freedrive', {}).get('available', True):
+            data['capabilities'] = [name for name in data['capabilities'] if name != 'freedrive']
+        return data
 
 
     def settings(self):
@@ -43,17 +95,23 @@ class ManagedController(Ros2ManagedControllerMixin, RobotController):
         for name in ("goal_velocity_window", "tcp_position_tolerance"):
             key = "motion." + name
             self._settings.fields.pop(key, None)
-        impedance = self.backend.read().get('impedance')
+        hardware = self.backend.read()
+        impedance = hardware.get('impedance') if hardware.get('actuation_mode', 'mit') == 'mit' else None
+        if impedance is None:
+            for name in ('impedance.stiffness', 'impedance.damping', 'freedrive.damping'):
+                self._settings.fields.pop('driver.' + name, None)
         if impedance is not None:
             self._settings_impedance = copy.deepcopy(impedance)
             for name, state_key, label, maximum, unit in (
-                    ('impedance.stiffness', 'stiffness', '关节刚度', 500., 'Nm/rad'),
+                    ('impedance.stiffness', 'stiffness', '关节刚度', max(impedance.get('stiffness_limits', [500.])), 'Nm/rad'),
                     ('impedance.damping', 'damping', '关节阻尼', 100., 'Nm/(rad/s)'),
                     ('freedrive.damping', 'freedrive_damping', '拖动阻尼', 100., 'Nm/(rad/s)')):
                 self._settings.fields['driver.' + name] = dict(
                     label=label, group='电机增益', min=.0001, max=maximum, unit=unit,
                     mode='live', type='number', nullable=False, size=len(impedance[state_key]),
                     read=lambda key=state_key: copy.deepcopy(self._settings_impedance[key]), write=None)
+            self._settings.fields['driver.impedance.stiffness']['element_max'] = copy.deepcopy(
+                impedance.get('stiffness_limits', [500.] * len(impedance['stiffness'])))
             revision = impedance['revision']
             previous = getattr(self, '_hardware_settings_revision', revision)
             if revision != previous:
@@ -64,6 +122,13 @@ class ManagedController(Ros2ManagedControllerMixin, RobotController):
 
     def configure_settings(self, changes, revision=None):
         with self._lock:
+            if isinstance(changes, dict) and 'driver.impedance.stiffness' in changes:
+                values = changes['driver.impedance.stiffness']
+                limits = self.backend.read().get('impedance', {}).get('stiffness_limits', [500.]*6)
+                if (not isinstance(values, list) or len(values) != len(limits) or
+                        any(type(v) not in (int, float) or not np.isfinite(v) or not 0 < v <= limit
+                            for v, limit in zip(values, limits))):
+                    raise ValueError('Stiffness exceeds configured per-joint bounds')
             result = super().configure_settings(changes, revision)
             return {**result, **self.settings()}
 
@@ -99,9 +164,10 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--max-velocity", type=float, default=0.)
     parser.add_argument("--kinematic-calibration", default="")
-    args = parser.parse_args()
+    from rclpy.utilities import remove_ros_args
+    args = parser.parse_args(remove_ros_args()[1:])
     _, config = load_config(args.config)
-    model = RobotModel(end_effector=config["end_effector"],
+    model = RobotModel(end_effector=config["end_effector"], tcp_config=config.get("tcp"),
                        calibration_file=args.kinematic_calibration, instance_id=config["id"])
     identity = reserve_namespace(args.namespace)
     transport = controller = None

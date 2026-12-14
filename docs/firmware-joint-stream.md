@@ -173,3 +173,40 @@ PIPER_TEST_ROS=1 ROS_DOMAIN_ID=187 ROS_LOCALHOST_ONLY=1 PYTEST_DISABLE_PLUGIN_AU
 
 Python 控制器与公共客户端 wheel 均已构建，在仓库外的新 venv 安装及导入新模块通过；
 导入检查未创建机器人或连接，也未覆盖现场安装。
+
+## Explicit CPV velocity-integral maintenance
+
+The native Python extension exposes `tune_cpv_ki_held(channel, joint, expected_ki,
+requested_ki, model_urdf, tool_offset)`. It is an explicit standalone maintenance
+transaction: first stop and release the application, close its native CAN owner,
+and record fresh bounded holding evidence. The kernel writer reservation must
+exclude any other native controller. Loading the extension performs no action.
+The constructor checks firmware/reporting; this operation sends no enable,
+position, mode selector or explicit persistence command. Firmware persistence
+across reboot is not established by this API.
+
+Only verified S-V1.9-1 CPV holding is accepted. A fixed 120 ms observation uses
+fresh motor/fine feedback, existing owner/mode, per-axis speeds and the declared
+URDF/tool's combined 0.75 mm holding budget. Ki values use exact 0.01 units in
+20–80; each decrease is at most 25%, and its reciprocal restoration is allowed.
+These are finite experimental bounds, not manufacturer-certified tuning limits.
+A fresh read must equal `expected_ki` before a single write. Own-socket TX echo,
+a fresh 0xAC acknowledgement, a separate `aki` readback and post-write holding
+are recorded separately. Missing ACK/readback never resends the write. Foreign
+actuator commands, receive overflow, stale feedback, ownership changes, clock
+steps and the 2 mm / 100 mm/s transaction envelope terminate the transaction.
+
+The returned record preserves whether a write was attempted and whether its
+actual value was confirmed. A failed or interrupted transaction requires reading
+its actual state before any new action. Restoration is a separate explicit
+transaction with the new measured value as its expected value. Restarting a
+controller neither writes Ki nor proves that the default gains were restored.
+No new position target is sent; the firmware remains responsible for CPV holding.
+This does not certify physical stillness or trajectory accuracy.
+
+Before the fixed 120 ms observation, a cold transport may passively wait up to
+500 ms for the staggered driver status frames to satisfy the unchanged 200 ms
+age bound. Critical motor/fine-position/status freshness, mode, ownership and
+motion envelopes remain checked throughout. This initial wait selects fresh
+feedback, not a quiet velocity window. Results include its duration, transaction
+phase, initial/last component ages and motor kernel timestamps.

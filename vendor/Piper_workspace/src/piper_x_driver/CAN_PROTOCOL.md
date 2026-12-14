@@ -17,6 +17,11 @@
   “ROS 已开放”只指自有 `piper_x_driver`；[官方 ROS 源码](https://github.com/agilexrobotics/agx_arm_ros/tree/286633e0d2edb038ee3a1047d9feb7f614a1c076)
   是参考，不是默认启动的另一个接口集合。
 
+实测频率须与上述标称周期分开记录。本工位精度实验的独立内核时间戳显示：
+`0x251..0x256` 各轴电机反馈约 100 Hz（约 10 ms），而 `0x2A5..0x2A7`
+关节反馈约 200 Hz。动态速度合成、覆盖率和停止观察使用各帧的实际时间戳，
+不把电机反馈按标称 200 Hz 补成独立测量。
+
 ### 单位与转换
 
 |量|CAN 原始值的单位|SDK / 自有 ROS|
@@ -85,6 +90,10 @@
 SDK `set_motion_mode('j'/'p'/'l'/'c'/'mit'/'js'/'cpv')` 选择运动方式；
 `mit` 使用 `B1=6, B3=0xAD`，`js` 使用 J 目标帧和 MIT 子模式，不是同一入口。
 `set_speed_percent()` 仍发 `0x151`，但临时以 `B1=0xFF` 表示只更新 `move_spd_rate_ctrl`、不改运动方式，并缓存在 SDK 的 `_msg_mode` 中供后续 `0x151` 帧复用。
+
+本站依赖内的实验性原生 `joint_stream` 使用明确 J/JS 与速度同帧的 `0x151`，
+避免 `0xFF` 被固件状态回报采样为中间模式。交接完成且速度不变后，仅发
+三组 `0x155..157` 目标；模式确认、外部接管及部分写入故障检查保持有效。
 由于 `p / j / l / c` 的目标帧（`0x152`～`0x157`）只含位置/姿态、不含速度字段，这些模式的运动速度由 `move_spd_rate_ctrl` 控制；`mit`（帧内自带 `v_des`/`kd`）、`js`（无轨迹规划快速响应）、`cpv`（通过 `0x181`～`0x186` 设 `sp`/`vv`）则各自管理响应或速度参数。
 `set_installation_pos()` 也复用该消息。字段接受某种传输模式不等于本工程实现了对应网络控制。
 
@@ -398,7 +407,69 @@ PiPER-X V189 的 SDK 对 **CPV 位置 J4/J5** 取反、对 **CPV 速度 J2/J3** 
 这是该型号调用入口的补丁，不应复制到普通 J 目标、MIT 或所有 CPV 读回。
 自动切模式开启时，SDK 会选择 `0x151.B1=5`；自有适配器已关闭自动切模式。
 
-**ROS：未开放**，没有 `command/cpv` 或 CPV 参数服务。
+**ROS：没有通用 `command/cpv` 速度入口**。`piper_control` 的显式
+`firmware_position` / CPV 响应配置使用 `po` 位置目标，超时保留最后一个有界
+位置目标；这不构成 `sp` 非零速度的断流停止保证。
+
+原生维护接口 `set_cpv_profile_acceleration_held` 仅修改 `ac` 或 `dc`，
+使用 `0.01 rad/s²` 报文单位和 `[2.5, 10] rad/s²` 诊断范围。调用者必须
+显式声明预期旧值、新值及冻结的保持模型；接口要求独占 CAN 控制、已有健康
+CPV 保持和完整保持观察。它只发送一次参数写入，分别报告发送确认、ACK、
+新鲜读回和写后保持结果；不自动重试、不切模式、不写位置、速度或持久配置。
+这个范围来自已读参数配置，不是额定范围，也不保证连续位置流的实际加速度
+受该值限制。启动和常规 ROS 运动不调用此维护接口。
+
+独立 `cpv_zero_probe --execute-j4-zero REQUEST.yaml` 仅用于首次 J4 零速度交接
+诊断：固定静止的 MIT 入口、以电机坐标预载六轴 CPV 位置、确认模式、观察
+0.5 s 位置保持，再发送一次 J4 `sp=0`、查询并观察 1 s，最后以新鲜实测电机
+位置恢复六轴 `po` 保持并确认原始低速停止。其接口没有非零速度参数，也不
+使能、不修改增益、不写持久配置。原始反馈、TX 回显、读回、取消和收尾分别
+记录；外部接管或失联不能被“已发送零速”替代。CLI 成功只代表该有限诊断的
+流程与停止证明，1 mm 模型误差另报，不能推广为非零速度看门狗或轨迹精度通过。
+
+另一个独立选项 `--execute-j4-pulse010-250ms` 在上述完整 1 s 零速度读回之后，
+增加固定 250 ms 位置基线观察（TCP 相对基线位移不超过 0.75 mm、速度不超过
+60 mm/s、每轴至少 20 个新电机帧），然后仅写一次 J4 `sp=10`，即 +0.010 rad/s。
+这个选项没有可调关节、速度或时长。独立宿主线程预先建立 250 ms 截止时间，
+到期或主观察异常/取消后发送 `sp=0`，不重新发送非零速度；单独记录实际清零
+时间、TX 回显和新鲜 `asp=0`，恢复电机坐标位置保持并检查严格停止。
+脉冲期间在 150 ms 后仅查询一次 `rsp`，保留前段不查询的响应记录。`asp` 按 SDK
+所述的速度反馈处理，不能假定为目标寄存器回显：新鲜响应及其数值、非零写入的
+新鲜 ACK、每轴实际观察帧数分别记录。反馈等于 10 仅是诊断字段，不是协议成功的
+必要条件；反馈为零也不证明执行了要求的速度。定时清零后另行查询并确认新鲜速度反馈；
+有限脉冲的初始、最终近零诊断沿用 0.02 rad/s 原始静止速度界限，整数精确零
+仍独立记录。ACK、响应、近零、覆盖和完整严格停稳分别报告；健康、控制权和
+取消异常仍立即结束主观察。
+主观察线程阻塞不续期，超过 260 ms 才开始清零仍记录诊断失败并完成必要收尾。
+物理或外部控制接管禁止夺回控制；反馈丢失不阻止仍属本控制权的零速度停止
+尝试，但不允许据此宣称位置恢复或停稳。取消后即使收尾成功也返回失败。
+
+显式 `--execute-j4-pulse010-250ms-from-hold` 仅接受已有 ctrl0/1、mode5 保持，
+先完成原生固定 120 ms `JointHoldObservation`；不发送位置预载。若是 ctrl0，
+仅发送一次相同 CPV 模式的 CAN 控制请求，并等待新鲜 ctrl1 确认；确认失败不
+发送速度或新位置，不跳过执行中的 ctrl1 检查。
+其它零速度基线、脉冲、清零、恢复和停止步骤相同。调用者仍须独立证明前一个
+写入者已退出及保持目标连续，不能将此入口用作外部接管或恢复证明替代。
+
+另一个精确选项 `--execute-j4-pulse040-250ms-from-hold` 仅从上述已有 CPV
+保持入口发送一次 +0.040 rad/s，保留同一 250 ms 独立清零、150 ms 查询和
+全部观察界限；名义关节位移 10 mrad，调用者须按实测起点重算 TCP 路径。
+配对的 `--execute-j4-pulse-negative040-250ms-from-hold` 仅使用 −0.040 rad/s，
+按有符号大端编码，保留同一入口、时长和全部界限，用于方向比较。
+没有任意幅值、时长或关节参数。它用于区分小速度脉冲下的无可分辨位移与实际
+速度响应，不据软件成功推断运动跟踪或固件断流停止能力。
+
+`--execute-j4-pulse-negative040-brake500-from-hold` 是相同负向脉冲的交接诊断：
+250 ms 清零及新鲜速度反馈后（此时不要求已近零），固定 500 ms 保持 SP=0、不发 PO，只观察原模式、
+健康、控制权、运动包络及每轴完整反馈。分别报告该窗口与 J4 末 120 ms 低于
+0.02 rad/s 的证据，再恢复新鲜位置保持。取消/反馈/包络异常仍进入必要清零和
+保持收尾，不延长非零脉冲；最终全轴严格停止规则不变。
+
+该有限选项单独使用 5 mm TCP 位移、150 mm/s TCP 瞬态观察上限、15 mrad
+关节位移，J4 速度观察上限 0.5 rad/s、其余轴 0.25 rad/s。这些是诊断中止界，
+1 mm/100 mm/s 精度与速度验收保持独立。旧零速度选项仍为 3 mm/80 mm/s 和
+所有轴 0.25 rad/s，不被本选项扩展。宿主线程不是固件断流看门狗，不能保证
+整个进程或主机失效后的截止时间；因此这个接口不开放为普通 ROS 速度流。
 
 ---
 
@@ -667,3 +738,143 @@ SDK 的正运动学、法兰/TCP 坐标变换、工具偏移等可在主机计�
 不应虚构成“查询某条 CAN ID 得到任意 TCP”的协议。
 同样，主机的重力模型、MIT 目标缓存、调试会话与四臂耦合，
 都复用前面的目标/使能/反馈帧，不是额外的 CAN 控制模式。
+
+### Optional position quantization compensation
+
+`MitTarget.position_quantization_compensation_scale` defaults to zero. A finite
+value in [0,1] adds `scale * encoded_joint_Kp * (bounded_position - decoded_position)`
+to torque after the existing gravity-offset mapping. All other wire fields are
+unchanged. The loss is bounded to one 16-bit position LSB (25/65535 rad), and the
+existing per-axis torque clipping still applies. Position saturation is applied
+before calculating the loss. Native command validation rejects invalid scales;
+timeout and shutdown holds clear this experimental compensation. The ros2_control
+profile additionally gates it on healthy tracking with an analytic velocity interface.
+This addresses command encoding only; it is not a motor encoder calibration.
+
+### Bounded CPV position-loop identification
+
+The explicit held-parameter maintenance interface permits J4 `pp` up to 8.33
+for finite position-input identification. Other joints retain the 6.25 bound.
+Each transaction still requires `min(old,new) >= 0.75 * max(old,new)`, exact
+0.01 wire units, fresh expected-value readback, exclusive ownership, unchanged
+bounded holding, one write, and independent ACK/readback reporting. Thus the
+reviewed 5 → 6.25 → 8.33 comparison and reciprocal restoration use separate
+transactions; a direct 5 → 8.33 request is rejected before CAN access. These
+are experiment limits, not vendor gain ratings or motion-accuracy guarantees.
+
+### Explicit low-Ki restoration holding proof
+
+`restore_cpv_j4_low_ki_held` restores only J4 Ki 11.25 → 15.00, after fresh
+wire reads confirm PP=5.00, Kp=1.56 and Ki=11.25. It retains exclusive access,
+mode/health/freshness checks, the complete 120 ms windows before and after the
+single write, motor span and 0.75 mm combined TCP budgets. Only this recovery
+proof permits a full-window J4 fine-position span up to 3 mrad; its separate
+fine joint-box TCP bound must also stay within 0.75 mm. Other fine axes retain
+50 µrad full-span bounds. The ordinary motion-adoption proof is unchanged and
+rejects a recovery proof. This is bounded holding, not strict stationary or
+motion-accuracy acceptance. Missing ACK/readback never retries the write.
+
+### Fixed J4 smooth velocity diagnostic
+
+`cpv_zero_probe --execute-j4-smooth010-from-hold REQUEST.yaml` is an explicit
+finite diagnostic, never a startup/ROS velocity endpoint. It retains the CPV
+held-entry proof and all original freshness/ownership/space checks. J4 follows
+a fixed -0.010rad quintic over0.6s plus0.4s endpoint correction:
+`sp=clip(qdot_ref(now)+10*(qref(motor_source_time)-q_motor),±0.08)`.
+Each successful encoded write and its actual reference/source clocks are saved.
+Writes are spaced at least10ms, with20ms maximum gap and motor source age;
+a fresh preceding ACK and own TX echo are required. There is no catchup.
+For unfiltered retain-zero diagnostics, an actual SP0 reference transmitted
+at or after 0.98 seconds and already acknowledged can replace a later
+identical SP0 candidate before the one-second deadline. The candidate is not
+recorded as a write or acknowledgement. Feedback, ownership, cancellation and
+the original maximum gap are still checked; the independent deadline still
+transmits its zero. A nonzero candidate or an unconfirmed previous write is
+never coalesced. Results record the coalesced count and first candidate time.
+If the preceding ACK has not arrived at the next 10ms opportunity, the loop
+may wait only within the existing 20ms write-gap budget. It keeps checking
+fresh feedback and ownership, then recomputes the reference before the next
+write. It neither retransmits the old command nor extends the independent
+deadline. Each write records ACK timing; a timer-zero ACK cannot confirm the
+last reference command. Missing ACK beyond the budget still fails and zeros.
+A separate host timer sends zero after1s; faults/cancellation request zero sooner.
+This does not establish a firmware deadman or survival of whole-host failure.
+The existing500ms zero-SP braking observation precedes measured-position PO
+restoration; original full-axis strict stop and actual1mm/100mm_s acceptance
+are independent. It neither enables motors nor changes native gains.
+
+The separate `--execute-j4-smooth010-zero5000-from-hold` option preserves the
+identical1s reference and timer, but observes fixed5s of zero SP before any
+position restoration. At least450 new motor samples per axis must originate
+inside that window; the same final120ms J4 quiet test and final whole-arm
+strict-stop test remain. Position accuracy throughout the5s is independently
+audited against the requested endpoint, never inferred from zero command.
+
+`--execute-j4-smooth-positive010-zero5000-from-hold` is the fixed positive
+10mrad counterpart only. Its declared reference sign, source-time correction,
+independent1s zero timer and5s zero-only endpoint observation are recorded
+separately. Negative and positive actual starts must both be retained; this
+does not establish direction-independent control performance.
+
+### Fixed J4 holding-stability gain reduction
+
+`reduce_cpv_j4_kp156_held` is a separate maintenance-only operation: fresh
+J4 PP=5, Ki=20 and Kp=1.56 are required; only one Kp=1.25 write is permitted.
+It uses the existing recovery-only 120ms holding proof (J4 speed <=0.70rad/s,
+TCP speed <=0.2m/s, J4 motor span <=3.1mrad, fine span <=50urad, combined
+120ms TCP box <=1.5mm). These are recovery observation limits, not accuracy
+or motion acceptance. Ordinary maintenance and motion adoption retain their
+original checks; recovery observations remain inadmissible as motion proof.
+The operation sends no mode, enable, position, velocity or Flash writes.
+Missing ACK remains failure even with a matching subsequent readback, and
+never causes a repeated write. New independent holding/stop evidence is
+required after this transaction; decreasing the gain does not prove stability.
+
+### Qualified zero-velocity retention comparison
+
+The two explicit `--execute-j4-smooth010-zero5000-retain-zero` and
+`--execute-j4-smooth-positive010-zero5000-retain-zero` finite diagnostics
+retain the same signed10mrad/1s reference, independent1s zero deadline,
+full5s braking observation and final120ms J4 quiet test. Only when all these
+complete normally, with confirmed zero TX/ACK and fresh velocity response,
+they omit the final PO handoff and leave the already-confirmed J4 SP0.
+Other axes retain their existing position holds. Whole-arm strict raw stop
+is still required for success. Its failure remains failure even if J4 is quiet.
+
+A fault/cancellation before that qualification keeps the original zero and
+measured-position restoration procedure. Lost ownership never reclaims the
+arm. `zero_hold_retained` and `retained_zero_motor_reference` explicitly
+distinguish this state from position restoration; neither implies physical
+accuracy, indefinite position stability or a firmware watchdog. A new fixed
+observation and explicit mode-aware handoff are required before later control.
+No gain, mode, power or persistent setting is changed by these options.
+
+The finite retained-zero comparison additionally queries measured J4 velocity at
+the final50ms of the existing250ms bounded baseline, following the one-second
+initial SP0 observation. It records both the
+initial transient and new response. This exact finite retention diagnostic uses
+confirmed SP0 TX/ACK, fresh final measured response, and the full existing250ms
+bounded baseline (0.75mm displacement/60mm/s TCP) for entry. Initial measured
+near-zero remains a separate diagnostic, not a strict-stop claim. Missing ACK,
+missing fresh response, or any original baseline/health/owner/coverage violation
+refuses the reference. It neither repeats SP0 nor extends the combined1.25s.
+Post-motion5s braking/final120ms J4 quiet/full-arm strict stop remain unchanged.
+
+The finite CPV reference retains32 received ACK timestamps per axis. A final
+observer snapshot after the independent deadline may use only an ACK whose
+kernel time precedes both that deadline and the timer-zero send. Kernel time
+and native receive monotonic time are recorded separately. No additional wait,
+command, timer extension, or later zero/position ACK substitutes for it.
+
+`restore_cpv_j4_ki900_held` is a separate recovery operation for J4 Ki 9.00 → 11.25.
+Fresh PP=5 and Kp=1.95 are required before the write. The full 120 ms fixed
+holding windows and 0.75 mm motor/fine combined spans remain mandatory;
+J4 fine span may reach 3 mrad as in the existing low-Ki recovery. Only this
+recovery permits measured speeds [.1,.1,.1,.70,.3,.5] rad/s and model TCP
+speed .2 m/s, for recovery from bounded position oscillation. It does not
+permit a motion adoption: its proof retains the low-Ki recovery flag. The
+ordinary parameter and trajectory limits are unchanged. One write, no retry,
+fresh readback, foreign-command rejection and post-write observation remain.
+A missing ACK is still a failed transaction even when independent readback
+shows that the value was applied. This operation sends no target, mode or
+Flash write and is not a strict-stop or motion-accuracy assertion.

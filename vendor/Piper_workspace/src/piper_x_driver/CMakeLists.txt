@@ -50,6 +50,9 @@ add_library(piper_x_driver_core STATIC
   src/configuration.cpp
   src/can_protocol.cpp
   src/socketcan_arm.cpp
+  src/socketcan_cpv.cpp
+  src/socketcan_cpv_zero.cpp
+  src/socketcan_linear_probe.cpp
   src/socketcan_startup.cpp
   src/controller.cpp
   src/mit_shadow.cpp
@@ -92,7 +95,15 @@ add_executable(power_off src/power_off_main.cpp)
 target_link_libraries(power_off PRIVATE piper_x_driver_core)
 target_compile_options(power_off PRIVATE ${PIPER_PERF_COMPILE_FLAGS})
 
-install(TARGETS driver power_off
+add_executable(linear_hold_probe src/linear_hold_probe_main.cpp)
+target_link_libraries(linear_hold_probe PRIVATE piper_x_driver_core)
+target_compile_options(linear_hold_probe PRIVATE ${PIPER_PERF_COMPILE_FLAGS})
+
+add_executable(cpv_zero_probe src/cpv_zero_probe_main.cpp)
+target_link_libraries(cpv_zero_probe PRIVATE piper_x_driver_core)
+target_compile_options(cpv_zero_probe PRIVATE ${PIPER_PERF_COMPILE_FLAGS})
+
+install(TARGETS driver power_off linear_hold_probe cpv_zero_probe
   DESTINATION lib/${PROJECT_NAME}
 )
 install(TARGETS piper_x_driver_core
@@ -113,7 +124,7 @@ install(TARGETS _core
 )
 
 if(PIPER_IPO_SUPPORTED)
-  set_target_properties(piper_x_driver_core driver power_off _core PROPERTIES
+  set_target_properties(piper_x_driver_core driver power_off linear_hold_probe cpv_zero_probe _core PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION TRUE
   )
 endif()
@@ -144,6 +155,14 @@ if(BUILD_TESTING)
     ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../../../config/examples
       ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1)
   target_link_libraries(test_startup_transport piper_x_driver_core)
+  ament_add_gtest(test_cpv_parameter_transport test/test_cpv_parameter_transport.cpp
+    ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../../../config/examples
+      ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1)
+  target_link_libraries(test_cpv_parameter_transport piper_x_driver_core)
+  ament_add_gtest(test_linear_hold_transport test/test_linear_hold_transport.cpp
+    ENV PIPER_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../../../../config/examples
+      ROS_DOMAIN_ID=198 ROS_LOCALHOST_ONLY=1)
+  target_link_libraries(test_linear_hold_transport piper_x_driver_core)
 endif()
 
 ament_export_include_directories(include)

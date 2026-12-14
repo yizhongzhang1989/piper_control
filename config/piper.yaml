@@ -2,7 +2,7 @@ id: piper
 name: Piper
 namespace: /piper
 can_port: can1
-end_effector: gripper_with_wrench
+end_effector: gripper
 gravity_scale: 1
 mounting: upright
 kp: [17.0, 16.0, 15.0, 4.0, 3.0, 3.0]

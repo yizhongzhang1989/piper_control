@@ -381,3 +381,248 @@ $$
 - [四臂主从与双向示教 (`piper_teaching`)](../piper_teaching/README.md)
 - [关节重力与静摩擦标定 (`piper_gravity`)](../piper_gravity/README.md)
 - [四臂 Web 控制台 (`state_dashboard`)](../state_dashboard/README.md)
+
+### Explicit zero-displacement firmware L diagnostic
+
+`linear_hold_probe --execute-zero-hold REQUEST.yaml` is a finite diagnostic for
+an already enabled, stationary MIT hold (or fresh ctrl0/mode0 standby) after its previous control owner has
+released and exited. It is not started by any launch file and does not enable
+motors, tune gains, or accept a displacement/orientation target. The request has
+exactly four keys: `channel`, `model_urdf`, `tool_offset` (three metres), and
+`output` (a new YAML evidence file). The explicit model and tool only evaluate
+measured motor motion; commands use the actual fresh firmware flange pose.
+
+The native transaction requires exclusive CAN ownership, physical-teach
+interlocks, fresh feedback and TX echo. It observes 120 ms of stationary motor
+feedback, preloads the current firmware pose, selects L at speed percentage 1,
+repeats that same pose, and observes 0.5 s. Observation bounds are 3 mm TCP,
+15 mrad per joint, 0.25 rad/s per joint and 80 mm/s model TCP; the zero-hold
+acceptance remains 1 mm. Percentage 1 is not an actual TCP speed guarantee.
+
+After any attempted mode selection, cancellation or failure, it attempts the
+protocol's trajectory terminate command (0x150 byte 1 = 6), unless physical or
+foreign ownership prevents transmission. It separately records transmission,
+fresh idle acknowledgement and a complete one-second low-velocity motor window.
+Only after those confirmations does it select standby and confirm it for a
+subsequent controlled MIT startup. Legacy `mode("hold")` ends teaching recording
+and is not used as trajectory termination. Missing feedback/echo, foreign control
+and unconfirmed stopping remain failures; closing a socket never proves a stop.
+
+SIGINT/SIGTERM set a cancellation flag while the native transaction retains its
+cleanup path. A `.started.yaml` file precedes CAN ownership; the result preserves
+all observed samples, command phases, original and cleanup failures. Independent
+passive CAN recording is still required for physical commissioning. Isolated
+vCAN tests prove software ordering and failure semantics, not firmware motion,
+physical stopping, or millimetre accuracy. A successful zero-hold diagnostic does
+not qualify trajectory abort during motion or larger L paths.
+
+After commissioning zero-hold and recovery, the separate explicit
+`--execute-relative-step` option adds `displacement_m: [dx, dy, dz]` to the request.
+Exactly one coordinate must be nonzero, its magnitude at most 5 mm. It first
+performs the same current-pose handoff and 0.5 s zero-hold observation, then sends
+one relative flange translation without changing orientation. A five-second
+endpoint deadline requires motor-model error at most 1 mm and fresh idle/low-speed
+feedback for 0.15 s. The step envelope is 8 mm TCP and 40 mrad per joint, with the
+same 80 mm/s TCP and 0.25 rad/s joint observation bounds and URDF joint limits.
+Termination/strict-stop/standby cleanup is unchanged. The caller must preflight
+the entire local path, freeze its geometry and supervise exclusive ownership;
+this command does not claim calibrated equality of firmware and model coordinates,
+a requested Cartesian speed in m/s, or complete trajectory accuracy.
+
+L entry also transmits the documented `track_ctrl=0` (0x150 all-zero payload)
+after current-pose preload and before selecting L. This closes the previous
+trajectory-control request; it is not `continue`, trajectory playback, or an
+emergency-stop reset. Re-entry after a prior termination is verified by fresh
+mode feedback and the zero-displacement observation, never inferred from TX echo.
+A physical failure before the relative target is still recorded as an incomplete
+trial even when termination, standby and subsequent MIT service recovery succeed.
+
+`--recover-bounded-linear-standby` is a separate recovery-only operation. It
+requires existing fresh ctrl0/mode2 holding; it sends no target, enable, replay,
+continue or abort command. The caller preserves the original abort transmission
+and failed-trial evidence. One fixed five-second window checks health, ownership,
+motor and fine feedback, per-axis speeds [0.1,0.1,0.1,0.2,0.2,0.2] rad/s,
+model TCP speed 50 mm/s, motor spans 2.1 mrad, fine spans 2 mrad, each combined
+joint-box TCP bound 0.75 mm, and motor displacement/dual-feedback displacement
+agreement within 1 mm. At least 450 distinct motor samples per axis and 850 fine
+samples per pair are required, with gaps at most 25 ms. Only then is ctrl0/mode0
+standby sent and acknowledged, followed by another second under the same bounds.
+`position_hold_confirmed` is separate from `stationary_confirmed`; velocity pulses
+are not labelled noise. This recovery does not approve the interrupted path or
+its endpoint. Status B4=1 means the endpoint is unreached, not that motion is
+ongoing; normal abort confirmation therefore checks fresh control standby and
+measured stopping independently of that arrival bit.
+
+`--recover-terminated-standby` is an explicit variant for a caller with preserved
+prior trajectory-terminate TX evidence, including a failed subsequent MIT mode
+acknowledgement. It accepts only fresh healthy ctrl0 holding in mode0/2/6 and
+freezes that mode during the same fixed five-second bounded observation. After
+one standby selector and fresh ctrl0/mode0 confirmation, it closes the retained
+trajectory-control request with one all-zero 0x150 frame, then observes another
+second under the same geometry, speed and ownership constraints. It does not
+send a target, enable, resume or active mode selector. The closed-control flag
+records confirmed transmission; later mode entry separately establishes actual
+firmware behavior. Cancellation after standby skips this optional close and
+still completes bounded observation. Unexpected movement/feedback failure after
+the close attempts trajectory termination, preserves failure, and does not
+claim recovery. Foreign or physical control is never reclaimed.
+
+For the finite <=5 mm relative diagnostic only, the active-step TCP observation
+ceiling is 150 mm/s, based on the earlier 110.990 mm/s first-command transient
+being truncated at 80 mm/s before 0.533 mm displacement. The preliminary zero
+hold remains 80 mm/s; independent 0.25 rad/s joint, 8 mm TCP and 0.04 rad joint
+excursion constraints are unchanged. Reports separate these diagnostic bounds
+from unchanged 1 mm and actual 100 mm/s acceptance. The old aborted trajectory
+and strict-stop failure are not changed by this prospective observation margin.
+
+
+The linear diagnostic records the complete 0.5 s zero-displacement observation
+within its original 3 mm / 80 mm/s envelope. A peak above 1 mm is retained as
+an accuracy failure and prevents submission of the optional relative step.
+Reports distinguish window completion, measured maximum displacement and
+accuracy. Independent CAN auditing remains necessary between native samples.
+
+`linear_bounded_hold_v2` keeps the motor joint-box TCP budget at 0.75 mm and
+uses a separate 1 mm auxiliary fine-feedback joint-box budget. Both streams
+retain their per-joint spans, fixed first five-second window, timestamps,
+health and ownership checks. Motor displacement and relative displacement
+agreement remain bounded by 1 mm. This recovery policy does not certify
+trajectory accuracy or strict stillness; after a confirmed standby transition,
+the explicit terminated-control recovery closes the retained request and
+observes another full second before any separately requested mode entry.
+
+`--recover-terminated-linear-v3` is a separate recovery-only option for a known
+terminated trajectory already held in healthy ctrl0/L mode2. The caller must
+bind it to its original confirmed abort evidence. It requires the complete
+standby/close protocol and cannot adopt mode0, MIT, or an active controller.
+Its fixed-window motor joint-box budget is 2 mm and only J4 motor/fine spans
+may reach 5 mrad. Actual motor displacement from the initial point, auxiliary
+fine-feedback joint-box size and dual-feedback relative displacement remain
+limited to 1 mm each. Other joint spans, speed, freshness, ownership, five-second
+pre-write and one-second post-close checks are unchanged. This option does not
+change ordinary recovery, motion entry, endpoint or trajectory acceptance.
+
+`--recover-terminated-linear-v4` retains that recovery-only protocol and permits
+at most 1.5 mm actual motor displacement from the initial sample. It is an
+explicit alternative to v3, whose 1 mm limit remains unchanged. This distinction
+prevents the requested trajectory's accuracy criterion from indefinitely blocking
+recovery from an already terminated, measured bounded 1.173 mm hold response.
+The 1 mm dual-feedback and auxiliary fine-box budgets and all other v3 limits
+remain mandatory. The new first fixed window may still fail; no historical
+result changes and no automatic trajectory replay follow from this option.
+
+`--recover-terminated-linear-v5` changes only two further recovery observation
+limits: J5 speed to 0.30 rad/s and the auxiliary fine-feedback joint-box budget
+to 1.25 mm. A complete independent first-five-second record measured 0.245 rad/s
+and 1.018 mm respectively, while motor displacement, dual displacement, TCP
+speed and the other v4 checks stayed within their budgets. Other axes retain
+their earlier speed limits. This option still requires a new complete window;
+it does not alter v2/v3/v4, ordinary motion entry, or 1 mm trajectory acceptance.
+
+
+`--execute-bounded-standby-x5` is a separate explicit diagnostic entry for
+existing healthy enabled ctrl0/mode0 standby and exactly +X 5 mm at 1% firmware
+speed. It does not reclaim MIT, another firmware mode, or physical control.
+Before any target it collects a new fixed first five-second bounded hold using
+`linear_bounded_hold_v2`; it then uses the same preload, complete zero hold,
+relative-step checks and termination protocol. The observed entry velocity
+result is separate from the legacy one-encoder-step strict entry rule. The
+ordinary zero-hold and relative-step options retain their strict entry.
+
+Only this +X 5 mm active step uses the separately reviewed J4 diagnostic
+velocity margin of 0.50 rad/s; other joints and the zero-displacement phase stay
+at 0.25 rad/s. Actual TCP speed and position acceptance remain 100 mm/s and
+1 mm. A completed diagnostic or bounded recovery does not imply acceptance.
+
+The explicit finite J4 smooth-reference retain-zero diagnostic keeps its confirmed
+SP=0 after the full five-second braking window, even when the last 120 ms J4
+quiet indicator is false. That indicator remains in the result. Continuation
+requires complete reference/zero acknowledgements, fresh full-window coverage,
+unchanged ownership and the existing motion envelope; no PO is sent on this
+qualified path. Success still requires the separate original all-axis strict
+stop observation (one second at <=0.02 rad/s within its four-second bound).
+The ordinary PO handoff path retains its 120 ms prerequisite. Cancellation,
+incomplete coverage and unknown writes retain their original recovery behavior.
+This diagnostic is neither an indefinite velocity-hold guarantee nor accuracy
+acceptance. Results declare `retain_zero_final_strict_stop_v3` explicitly.
+
+The explicit `smooth020` retain-zero counterpart uses only signed20mrad,
+0.6s quintic plus0.4s correction,120mrad/s command cap. Its J4 excursion
+diagnostic is30mrad and TCP displacement8mm; other axes remain15mrad,
+all speed/feedback/ownership/timed-zero and final strict-stop criteria stay
+the same. It does not extend the original10mrad variants. Physical precision
+requires separately recorded full-path validation from the actual start.
+
+The explicit `smooth020-lead040-zero5000-retain-zero` diagnostic advances only the analytic velocity feedforward by40ms. The nominal position reference, source-clock position-error feedback and acceptance clocks are unchanged. Signed20mrad, cap120mrad/s, the independent1s zero timer, fixed5s zero observation and original all-axis strictstop remain. This finite candidate is not general velocity streaming or a hardware accuracy claim.
+
+The explicit `probe_cpv_j4_smooth040_lead040_retain_zero_from_hold` diagnostic
+is a signed 40 mrad counterpart of the 20 mrad velocity-only 40 ms lead
+experiment. It keeps the unshifted nominal/source position clock, P10 correction,
+0.6 s quintic, 0.4 s correction, independent 1 s zero deadline, 5 s zero
+observation and final strict stop. Its explicit command cap is 0.20 rad/s,
+J4 excursion 55 mrad and TCP excursion 14 mm; other axes remain 15 mrad.
+Raw speed limits and 1 mm / 100 mm/s acceptance are unchanged. This finite
+standalone diagnostic is not a general streaming interface or validated
+physical performance, and does not write gains or flash.
+
+The separate signed40mrad `lead060` counterpart advances only the analytic
+velocity feedforward by 60 ms. Nominal position, source-time error, all command
+caps, geometry and stop windows remain identical to `lead040`. This is a
+finite comparison, not a fitted shift of the accuracy clock.
+
+The explicit `smooth040-lead060-p15` diagnostic changes only the source-time
+position correction from 10/s to 15/s on the same signed 40 mrad reference.
+It retains the 60 ms velocity-only advance, 200 mrad/s command cap, one-second
+independent zero timer, five-second zero observation and original strict stop.
+The nominal position clock and 1 mm / 100 mm/s acceptance are unchanged.
+
+The `smooth040-lead060-p20` counterpart uses 20/s source-time position
+correction. The finite helper accepts only the declared 10/15/20 gains, with
+15/20 confined to the same 40 mrad, 60 ms lead diagnostic. Native motor gains
+are untouched; command/observation caps, reference clocks and stop are unchanged.
+
+Only this P20 diagnostic has a separate missing-reference-ACK cleanup path.
+The independent timer still sends zero immediately when the observer aborts.
+With unchanged ownership, healthy fresh feedback and the original motion
+envelope, a fresh measured-velocity reply and an observed post-zero AC allow
+a fixed five-second zero-only observation before the original all-axis strict
+stop check. No new velocity reference or PO command is sent in that qualified
+path. The generic AC is unsequenced and is not retrospectively assigned to
+the missing reference or uniquely identified as the zero command's ACK.
+The original motion remains failed and incomplete. Its retained hold reference
+is the measured pose at the start of the abort observation, not the uncompleted
+endpoint. Missing evidence, cancellation or an envelope violation preserve the
+original recovery path; other diagnostics retain their previous behavior.
+
+The separate `smooth040-lead060-p20-ff115` comparison multiplies only the
+velocity feedforward by 1.15. It keeps the P20 correction, nominal reference
+and source clocks, 60 ms lead, 200 mrad/s cap, geometry, timer and strict stop.
+It also uses the explicitly recorded P20 missing-ACK cleanup above. The
+helper rejects this option outside the finite P20 / 40 mrad / lead60 scope;
+neither persistent motor gains nor the accuracy reference are changed.
+
+The explicit `cpv_zero_probe --execute-j1-j6-zero-from-hold REQUEST.yaml` diagnostic sends one zero CPV velocity command to each of J1 and J6 from a newly observed existing CPV hold. It exposes no nonzero velocity, position, enable or gain input. Each axis needs TX echo, a fresh AC and measured ASP response; ASP is not interpreted as a target register. A fixed five-second observation precedes the unchanged all-axis one-second/0.02 rad/s strict stop check (four-second deadline). Cancellation, missing responses, foreign control and incomplete feedback remain failures without retries or new position targets. Already transmitted zeros are retained; unattempted axes keep their prior commands. This is finite diagnostic evidence, not an indefinite position-hold or firmware communication-loss guarantee. Ordinary motion entry and accuracy acceptance are unchanged.
+
+The explicit signed `smooth060-lead060-p20-ff115` flags extend only the finite J4 comparison to 60 mrad in 0.6 seconds, plus the existing 0.4-second correction. FF1.15/P20/lead60ms are fixed, nominal position/source-error clocks are unchanged, and encoded SP is capped at 0.30 rad/s. Runtime J4 excursion75mrad/TCP20mm are separate from unchanged actual1mm/100mm/s acceptance; the independent1s zero, fixed5s observation, ownership/freshness and strict stop remain. Other finite variants keep their original bounds.
+
+The finite `--execute-j4-smooth060-correction-filter20` and positive counterpart
+retain the 60 mrad reference, P20, FF1.15 and 60 ms velocity lead. They filter only
+the source-time position correction using a 20 ms exponential time constant and
+the actual bounded write clock. The first correction seeds a fresh local filter.
+The independent 1 s zero timer bypasses this state; ACK, cancellation, envelope,
+5 s retained-zero observation and final strict stop remain required. This is a
+diagnostic option, with no accuracy or firmware-deadman guarantee.
+
+`--execute-j1-j4-j6-zero-from-hold` is a separate finite recovery diagnostic
+from fresh, bounded existing CPV hold: one SP0 per axis in that exact order,
+ACK and fresh measured ASP, fixed 5 s observation, then the original strict
+stop. No nonzero velocity, position target, gain or enable write is allowed.
+Partial failures preserve known zero writes without retry or PO cleanup.
+
+The explicit signed `smooth060-lead030` comparison changes only the velocity
+feedforward advance from 60 ms to 30 ms. It retains the 60 mrad/0.6 s nominal
+position trajectory, unshifted source-time P20 correction, FF1.15, 0.30 rad/s
+encoded command cap, one-second independent zero and five-second observation.
+No correction filter or additional gain is enabled. Original raw motion,
+ownership, feedback and strict-stop checks apply; the new lead is a diagnostic
+candidate, not evidence of improved physical accuracy.

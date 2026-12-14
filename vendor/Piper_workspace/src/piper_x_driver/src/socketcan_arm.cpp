@@ -89,9 +89,13 @@ bool detail::interface_supports_tx_echo(const std::string & channel) {
   return supported;
 }
 
-SocketCanArm::SocketCanArm(const std::string & channel, Access access)
+SocketCanArm::SocketCanArm(const std::string & channel, Access access, bool direct_joint_stream, bool cpv_joint_stream)
 : channel_(channel), access_(access)
 {
+  if (cpv_joint_stream && (direct_joint_stream || access != Access::Control))
+    throw std::invalid_argument("CPV stream requires exclusive ordinary control access");
+  direct_joint_stream_ = direct_joint_stream;
+  cpv_joint_stream_ = cpv_joint_stream;
   if (access_ == Access::Prepared) adoption_.store(Adoption::Prepared);
   if (access_ == Access::ControlledStartup) tx_confirmation_ = detail::CanTxConfirmation(true);
   try {
@@ -166,6 +170,9 @@ SocketCanArm::SocketCanArm(const std::string & channel, Access access)
       throw std::runtime_error(
         channel_ + ": expected ('S-V1.9-0', 'S-V1.9-1'), received '" + sw_version + "'");
     }
+
+    if (cpv_joint_stream_ && sw_version != "S-V1.9-1")
+      throw std::runtime_error("Experimental CPV position requires verified S-V1.9-1 firmware");
 
     // Leader/Follower is the reporting/linkage role, distinct from 0x150
     // teaching and 0x151 motion mode. Do not send enable, target, reset, or
@@ -251,6 +258,7 @@ void SocketCanArm::open_and_configure_socket() {
     0x150, 0x151, 0x152, 0x153, 0x154, 0x155, 0x156, 0x157, 0x158, 0x159,
     0x191, 0x470, 0x471, 0x477,
     0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F,
+    0x181, 0x182, 0x183, 0x184, 0x185, 0x186,
     0x251, 0x252, 0x253, 0x254, 0x255, 0x256,
     0x261, 0x262, 0x263, 0x264, 0x265, 0x266,
     0x2A1, 0x2A2, 0x2A3, 0x2A4, 0x2A5, 0x2A6, 0x2A7, 0x2A8,
@@ -376,7 +384,8 @@ void SocketCanArm::rx_loop() {
           }
         }
         const uint32_t cid = cf.can_id & CAN_SFF_MASK;
-        const bool actuator_command = detail::ControlledStartup::actuator_command(cid);
+        const bool actuator_command = detail::ControlledStartup::actuator_command(cid) ||
+          (cid >= 0x181 && cid <= 0x186 && cf.can_dlc >= 1 && cf.data[0] == 'w');
         const bool own = (msgs[i].msg_hdr.msg_flags & MSG_CONFIRM) != 0;
         RawCanFrame raw;
         raw.can_id = cid; raw.dlc = cf.can_dlc;
@@ -409,6 +418,7 @@ void SocketCanArm::rx_loop() {
           wake_waiters = true;
           continue;  // A local TX echo is never a measured robot state.
         }
+        if (actuator_command) ++foreign_actuator_revision_;
         if (actuator_command && access_ == Access::Prepared && adoption_started_wall_ > 0 &&
             (!kernel_stamp || stamp >= adoption_started_wall_)) {
           adoption_.store(Adoption::Failed);  // Any competing actuator writer.
@@ -427,6 +437,7 @@ void SocketCanArm::rx_loop() {
           wake_waiters = true;
         }
         if (cid == 0x4AF && startup_watch_ && stamp < startup_firmware_after_) continue;
+        if (cid >= 0x181 && cid <= 0x186 && (!kernel_stamp || stamp > fallback_ts+.001)) continue;
         parse_frame(cid, cf.can_dlc, cf.data, stamp);
         ++rx_frame_counter_;
       }
@@ -443,6 +454,32 @@ void SocketCanArm::rx_loop() {
 void SocketCanArm::parse_frame(
   uint32_t can_id, uint8_t dlc, const uint8_t * d, double rx_stamp)
 {
+  if (can_id >= 0x181 && can_id <= 0x186) {
+    const size_t joint = can_id-0x181;
+    if (dlc == 1 && d[0] == 0xAC) {cpv_ack_stamp_[joint] = rx_stamp;cpv_ack_history_[joint].observe(rx_stamp,mono_now());}
+    if (dlc == 7 && d[0] == 'a' && d[1] == 'k' && d[2] == 'i') {
+      cpv_ki_raw_[joint] = get_be_i32(d+3); cpv_ki_stamp_[joint] = rx_stamp;
+    }
+    if (dlc == 7 && d[0] == 'a' && d[1] == 'k' && d[2] == 'p') {
+      cpv_kp_raw_[joint] = get_be_i32(d+3); cpv_kp_stamp_[joint] = rx_stamp;
+    }
+    if (dlc == 7 && d[0] == 'a' && d[1] == 'p' && d[2] == 'p') {
+      cpv_pp_raw_[joint] = get_be_i32(d+3); cpv_pp_stamp_[joint] = rx_stamp;
+    }
+    if (dlc == 7 && d[0] == 'a' && d[1] == 'v' && d[2] == 'v') {
+      cpv_vv_raw_[joint] = get_be_i32(d+3); cpv_vv_stamp_[joint] = rx_stamp;
+    }
+    if (dlc == 7 && d[0] == 'a' && d[1] == 's' && d[2] == 'p') {
+      cpv_sp_raw_[joint] = get_be_i32(d+3); cpv_sp_stamp_[joint] = rx_stamp;
+    }
+    if (dlc == 7 && d[0] == 'a' && d[1] == 'a' && d[2] == 'c') {
+      cpv_ac_raw_[joint] = get_be_i32(d+3); cpv_ac_stamp_[joint] = rx_stamp;
+    }
+    if (dlc == 7 && d[0] == 'a' && d[1] == 'd' && d[2] == 'c') {
+      cpv_dc_raw_[joint] = get_be_i32(d+3); cpv_dc_stamp_[joint] = rx_stamp;
+    }
+    return;
+  }
   switch (can_id) {
     case 0x2A5:
     case 0x2A6:
@@ -664,6 +701,7 @@ Feedback SocketCanArm::snapshot() {
   for (int i = 0; i < 6; ++i) {
     const double ma = compute_age(has_motor_[i] ? motor_stamp_[i] : -1.0);
     out.motor_age[i] = ma;
+    out.motor_stamp[i] = has_motor_[i] ? motor_stamp_[i] : -1.;
     if (ma < 0.0 || ma > 1.0) {
       motors_fresh = false;
       break;
@@ -974,12 +1012,13 @@ void SocketCanArm::send_frames_batch(const RawCanFrame * frames, size_t count, b
       [this](const RawCanFrame * queued, size_t n) {
         tx_frames_.fetch_add(n, std::memory_order_relaxed);
         tx_confirmation_.accepted(queued, n);
-      });
+      }, !cpv_joint_stream_);
   } else {
     std::lock_guard<std::mutex> lock(rx_mu_);
     require_control();
     (void)detail::send_can_batch(sock_, frames, count, require_all,
-      [this](const RawCanFrame *, size_t n) { tx_frames_.fetch_add(n, std::memory_order_relaxed); });
+      [this](const RawCanFrame *, size_t n) { tx_frames_.fetch_add(n, std::memory_order_relaxed); },
+      !cpv_joint_stream_);
   }
 }
 
@@ -1253,10 +1292,39 @@ void SocketCanArm::joints(const Vec6 & position, uint8_t speed_percent) {
     throw std::invalid_argument("Percent should be between 0 and 100");
   }
   std::lock_guard<std::mutex> tlock(tx_mu_);
-  const auto frames = encode_joint_move_batch(position, speed_percent, cached_mit_mode_);
+  const bool direct = current_mode_ == "joint_stream" && direct_joint_stream_;
+  if (current_mode_ == "joint_stream") {
+    if (cpv_joint_stream_) {
+      if (speed_percent != 1)
+        throw std::invalid_argument("CPV position does not use a firmware speed percentage; require placeholder 1");
+      const auto target = encode_cpv_position(position);
+      send_frames_batch(target.data(), target.size(), true);
+      return;
+    }
+    if (speed_percent < 1 || speed_percent > (direct ? 5 : 20))
+      throw std::invalid_argument("Joint stream speed requires 1..20 for planned J, 1..5 for direct JS");
+    // Entry already selected and confirmed J/JS. Repeating speed-only 0xff
+    // selectors can be echoed as mode feedback between the two selectors and
+    // legitimately trip the controller's ownership check. Stream targets only;
+    // when the speed changes, send one explicit J/JS selector carrying it.
+    const auto target = encode_joint_ctrl(position);
+    if (speed_percent != cached_speed_percent_) {
+      const std::array<RawCanFrame, 4> frames{{
+        encode_mode_ctrl(1, 1, speed_percent, direct ? 0xAD : 0),
+        target[0], target[1], target[2]}};
+      send_frames_batch(frames.data(), frames.size(), true);
+    } else {
+      send_frames_batch(target.data(), target.size(), true);
+    }
+    // Cache only completely accepted transactions; partial batches still throw
+    // and latch in Controller, with no suffix retry or implicit mode recovery.
+    cached_speed_percent_ = speed_percent;
+    return;
+  }
+  const auto frames = encode_joint_move_batch(position, speed_percent, cached_mit_mode_, direct);
   cached_speed_percent_ = speed_percent;
   cached_move_mode_ = 1;
-  cached_mit_mode_ = 0x00;
+  cached_mit_mode_ = direct ? 0xAD : 0x00;
   send_frames_batch(frames.data(), frames.size(), current_mode_ == "joint_stream");
 }
 
@@ -1268,7 +1336,28 @@ void SocketCanArm::enter_joint_hold(const Vec6 & position, uint8_t speed_percent
   // Keep the entire preload/mode/target transaction under the same CAN writer.
   // Firmware acknowledgement is checked by Controller, not inferred from TX.
   std::lock_guard<std::mutex> tlock(tx_mu_);
-  const auto frames = encode_joint_hold_entry_batch(position, speed_percent, cached_mit_mode_);
+  if (cpv_joint_stream_) {
+    if (speed_percent != 1) throw std::invalid_argument("CPV entry requires speed placeholder 1");
+    const auto target = encode_cpv_position(position);
+    const auto selector = encode_mode_ctrl(1, 5, 1, 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    // Four drained stages, never a 19-frame queue burst. Preload the measured
+    // seed, select CPV, then repeat twice as required by the V189 SDK's first
+    // position transaction. TX echo is not firmware mode/position confirmation.
+    wait_for_tx_confirmation(deadline);
+    send_frames_batch(target.data(), target.size(), true);
+    wait_for_tx_confirmation(deadline);
+    send_frames_batch(&selector, 1, true);
+    wait_for_tx_confirmation(deadline);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      send_frames_batch(target.data(), target.size(), true);
+      wait_for_tx_confirmation(deadline);
+    }
+    cached_speed_percent_ = 1; cached_move_mode_ = 5; cached_mit_mode_ = 0;
+    current_mode_ = "joint_stream";
+    return;
+  }
+  const auto frames = encode_joint_hold_entry_batch(position, speed_percent, cached_mit_mode_, direct_joint_stream_);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
   // Drain earlier tracked TX before starting a new transaction. Every stage
   // requires driver-level own-socket echoes; no mode is queued behind merely
@@ -1276,15 +1365,14 @@ void SocketCanArm::enter_joint_hold(const Vec6 & position, uint8_t speed_percent
   wait_for_tx_confirmation(deadline);
   send_frames_batch(frames.data(), 3, true);
   wait_for_tx_confirmation(deadline);
-  for (size_t i = 3; i < 5; ++i) {
-    send_frames_batch(frames.data() + i, 1, true);
-    wait_for_tx_confirmation(deadline);
-  }
-  send_frames_batch(frames.data() + 5, frames.size() - 5, true);
+  // Select mode and speed together; never expose a speed-only 0xff sentinel.
+  send_frames_batch(frames.data() + 3, 1, true);
+  wait_for_tx_confirmation(deadline);
+  send_frames_batch(frames.data() + 4, frames.size() - 4, true);
   wait_for_tx_confirmation(deadline);
   cached_speed_percent_ = speed_percent;
   cached_move_mode_ = 1;
-  cached_mit_mode_ = 0;
+  cached_mit_mode_ = direct_joint_stream_ ? 0xAD : 0;
   current_mode_ = "joint_stream";
 }
 

@@ -85,11 +85,22 @@ struct MitTarget {
   Vec6 kd{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 torque{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 gravity_offset{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  // Experimental, opt-in compensation of the transmitted position's floor
+  // quantization through equivalent joint torque. The position word is unchanged.
+  double position_quantization_compensation_scale{0.0};
+  // Bit i selects joint i+1; default preserves the existing all-axis option.
+  unsigned position_quantization_compensation_mask{0x3f};
+  // Analytic velocity on the MIT wire, with the residual between requested
+  // Kd*v and encoded Kd*v folded into torque. Default retains legacy encoding.
+  bool direct_analytic_velocity{false};
 
   bool operator==(const MitTarget & other) const noexcept {
     return position == other.position && velocity == other.velocity &&
            kp == other.kp && kd == other.kd && torque == other.torque &&
-           gravity_offset == other.gravity_offset;
+           gravity_offset == other.gravity_offset &&
+           position_quantization_compensation_scale == other.position_quantization_compensation_scale &&
+           position_quantization_compensation_mask == other.position_quantization_compensation_mask &&
+           direct_analytic_velocity == other.direct_analytic_velocity;
   }
 };
 
@@ -113,6 +124,8 @@ struct Feedback {
   std::optional<Vec6> pose;
   bool has_velocity_torque{false};
   Vec6 motor_age{{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0}};
+  // Kernel receive timestamps distinguish new feedback from repeated snapshots.
+  Vec6 motor_stamp{{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0}};
   Vec6 velocity{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 torque{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   double gripper_velocity{0.0};
@@ -143,7 +156,7 @@ RawCanFrame encode_mit_joint_wire(
   double kp_wire,
   double kd_wire,
   double t_ff_joint) noexcept;
-std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) noexcept;
+std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command);
 RawCanFrame encode_mode_ctrl(
   uint8_t ctrl_mode,
   uint8_t move_mode,
@@ -175,13 +188,18 @@ RawCanFrame encode_gripper_ctrl(
   uint8_t status_code,
   uint8_t set_zero = 0) noexcept;
 std::array<RawCanFrame, 3> encode_joint_ctrl(const Vec6 & joints_rad) noexcept;
+// Piper X >= V189 position convention: J4/J5 are negated on CPV wire.
+// Only position references; this API cannot write servo gains or velocity mode.
+std::array<RawCanFrame, 6> encode_cpv_position(const Vec6 & joints_rad);
 std::array<RawCanFrame, 3> encode_end_pose_ctrl(const Vec6 & pose_xyz_rpy) noexcept;
 std::array<RawCanFrame, 5> encode_joint_move_batch(
-  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode = 0) noexcept;
+  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode = 0,
+  bool direct_response = false) noexcept;
 // Experimental mode entry: preload all joint pairs before selecting position
 // control, then repeat them after selection. Does not enable any motor.
-std::array<RawCanFrame, 8> encode_joint_hold_entry_batch(
-  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode) noexcept;
+std::array<RawCanFrame, 7> encode_joint_hold_entry_batch(
+  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode,
+  bool direct_response = false) noexcept;
 std::array<RawCanFrame, 5> encode_cartesian_move_batch(
   const Vec6 & pose_xyz_rpy, uint8_t speed_percent, bool linear, uint8_t cached_mit_mode = 0) noexcept;
 

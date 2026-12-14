@@ -10,10 +10,14 @@ This preserves the force-sensor assembly geometry while making FK, tool offsets,
 simulation and dashboard use the same flange coordinates. The arm uses the
 driver's no-gripper URDF limits, including ±170 degrees for joint6.
 
-`gripper_with_wrench.urdf` is the default model; no duplicate model.urdf is stored.
+`gripper.urdf` is the default factory-gripper model; no duplicate model.urdf is stored.
+The force sensor and its adapters remain available only through explicit
+`end_effector: gripper_with_wrench` selection.
 The server serves the selected RobotModel.urdf_path at `/robot/model.urdf` and meshes beneath
-`/robot/meshes`. API TCP defaults to 0.16 m along the driver link6 z-axis; it is a
-configurable tool reference, not a measured tool-tip calibration.
+`/robot/meshes`. The default TCP coincides with the driver link6 flange frame. Named TCP poses
+are runtime/startup configuration, independent of the mechanical URDF. No
+implicit 160 mm offset remains; explicit older link6-relative offsets retain
+their meaning.
 
 Simulation integrates these rigid bodies under gravity. Nominal gains match the
 arm_2 MIT configuration. Optional arm configuration reuses fitted gravity and

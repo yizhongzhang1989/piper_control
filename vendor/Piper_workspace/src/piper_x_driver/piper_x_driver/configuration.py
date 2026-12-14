@@ -152,6 +152,11 @@ class FleetConfig:
             values['friction_config'] = ''
         if values.get('gravity_config') is None:
             values['gravity_config'] = ''
+        # Application TCP metadata shares the file but is not a motor setting.
+        # The application validates the complete TCP schema before launch.
+        if 'tcp' in values:
+            if not isinstance(values.pop('tcp'), dict):
+                raise ValueError('tcp application configuration must be a mapping')
         if set(values) != set(ArmConfig.__dataclass_fields__):
             raise ValueError('Invalid arm configuration fields')
         if not isinstance(values['friction_config'], str):

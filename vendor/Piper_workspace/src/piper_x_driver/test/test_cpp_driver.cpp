@@ -31,8 +31,10 @@
 #include "piper_x_driver/can_protocol.hpp"
 #include "piper_x_driver/configuration.hpp"
 #include "piper_x_driver/controller.hpp"
+#include "piper_x_driver/reference_friction.hpp"
 #include "piper_x_driver/node.hpp"
 #include "piper_x_driver/mit_shadow.hpp"
+#include "piper_x_driver/firmware_linear_hold.hpp"
 #include "piper_x_driver/mit_handoff.hpp"
 #include "piper_x_driver/socketcan_arm.hpp"
 #include "piper_x_interfaces/msg/cartesian_command.hpp"
@@ -86,6 +88,7 @@ public:
     fb.has_velocity_torque = true;
     fb.velocity = velocity_;
     fb.motor_age = motor_ages_;
+    fb.motor_stamp = motor_stamps_;
     fb.motor_position = motor_position_;
     return fb;
   }
@@ -136,11 +139,18 @@ public:
     mit_out_.reset();
   }
 
+  int joint_stream_mode() const override { return stream_mode_; }
+
   void joints(const Vec6 & p, uint8_t /*speed*/) override {
     calls.emplace_back("joints");
     status_.ctrl_mode = 1;
-    status_.mode_feedback = 1;
-    for (size_t i = 0; i < 6; ++i) pos_[i] = p[i];
+    status_.mode_feedback = stream_mode_;
+    for (size_t i = 0; i < 6; ++i) {
+      if (stream_mode_ == 5 && motor_position_) {
+        const double offset = pos_[i] - (*motor_position_)[i];
+        pos_[i] = p[i] + offset; (*motor_position_)[i] = p[i];
+      } else pos_[i] = p[i];
+    }
   }
 
   void enter_joint_hold(const Vec6 & p, uint8_t speed) override {
@@ -182,9 +192,11 @@ public:
   Vec6 pose_{{0.2, 0.0, 0.2, 0.0, 0.0, 0.0}};
   Vec6 velocity_{};
   Vec6 motor_ages_{{-1., -1., -1., -1., -1., -1.}};
+  Vec6 motor_stamps_{{-1., -1., -1., -1., -1., -1.}};
   std::optional<Vec6> motor_position_;
   std::array<double, 11> ages_{};
   bool fail_joint_entry_{false};
+  int stream_mode_{1};
   std::array<bool, 7> enabled_{{false, false, false, false, false, false, false}};
   ArmStatusFields status_{};
   bool powered_{false};
@@ -194,6 +206,55 @@ public:
   uint64_t updates_{1};
   std::vector<std::string> calls;
 };
+
+TEST(PiperXDriverCppTest, ExplicitJointStiffnessLimitsKeepDefaultsAndWireScaling) {
+  MockArm arm; double now = 1.;
+  arm.enabled_.fill(true); arm.motor_ages_.fill(0.);
+  arm.status_ = ArmStatusFields{1, 0, 6, 2, 0, 0, 0};
+  for (const Vec6 limits : {DEFAULT_JOINT_STIFFNESS_LIMITS,
+                            Vec6{{750., 500., 600., 500., 500., 500.}}}) {
+    Controller control(arm, [&] { return now; }, std::nullopt, 0., std::nullopt,
+      0., std::nullopt, .05, .02, 5., 0., .08, 3., 0.,
+      Vec6{{100., 100., 100., 30., 10., 10.}}, Vec6{{5., 5., 5., 1., 1., 1.}}, limits);
+    EXPECT_EQ(control.stiffness_limits(), limits);
+    control.position_hold_on_timeout = true;
+    control.start_mit();
+    auto command = *control.mit_target;
+    command.kp.fill(1000.);
+    now += .01; control.mit(command); control.watchdog(false);
+    EXPECT_EQ(control.mit_target->kp, limits);
+    EXPECT_EQ(control.applied_kp, limits);
+    const auto frames = encode_mit_command(*arm.mit_out_);
+    for (size_t j = 0; j < 6; ++j) {
+      const auto & frame = frames[j];
+      const double decoded = (((frame.data[3] & 15) << 8) | frame.data[4]) * MIT_KP_LSB[j];
+      EXPECT_NEAR(decoded, limits[j], MIT_KP_LSB[j]);
+    }
+    command.kp.fill(300.);
+    command.position[0] += .02;  // Adaptive gain is strongest near the target.
+    control.adaptive_stiffness_scale_val = 20.;
+    control.adaptive_stiffness_scale_applied = 20.;
+    now += .01; control.mit(command); control.watchdog(false);
+    EXPECT_DOUBLE_EQ(control.applied_kp[0], limits[0]);
+  }
+}
+
+TEST(PiperXDriverCppTest, JointStiffnessLimitValidationRejectsBeforeActuation) {
+  for (size_t j = 0; j < 6; ++j) {
+    auto limits = DEFAULT_JOINT_STIFFNESS_LIMITS;
+    limits[j] = EXPERIMENTAL_JOINT_STIFFNESS_CEILINGS[j] + 1.;
+    EXPECT_THROW(validate_joint_stiffness_limits(limits), std::invalid_argument);
+    limits[j] = 0.;
+    EXPECT_THROW(validate_joint_stiffness_limits(limits), std::invalid_argument);
+    limits[j] = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(validate_joint_stiffness_limits(limits), std::invalid_argument);
+  }
+  MockArm arm;
+  EXPECT_THROW((Controller(arm, [] { return 1.; }, std::nullopt, 0., std::nullopt,
+    0., std::nullopt, .05, .02, 5., 0., .08, 3., 0.,
+    Vec6{{600., 100., 100., 30., 10., 10.}}, Vec6{{5., 5., 5., 1., 1., 1.}})), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+}
 
 TEST(PiperXDriverCppTest, StartupComputationMatchesProductionCompensationWithoutAnyWrite) {
   MockArm passive, ordinary;
@@ -298,6 +359,132 @@ TEST(PiperXDriverCppTest, StartupUsesMotorCoordinatesDespiteJointEncoderOffset) 
   EXPECT_EQ(control.mit_target->position, *arm.motor_position_);
 }
 
+TEST(PiperXDriverCppTest, MotorReferenceDoesNotTurnEncoderOffsetIntoStictionTorque) {
+  MockArm arm; double now = 1.;
+  arm.enabled_.fill(true); arm.motor_ages_.fill(0.);
+  arm.status_ = ArmStatusFields{1, 0, 6, 2, 0, 0, 0};
+  arm.motor_position_ = Vec6{{.02, .498, -.508, .005, -.004, .001}};
+  JointFrictionModel friction; friction.fc = .2; friction.fs = .4;
+  ArmFrictionModel model; model.joints[1] = friction;
+  for (bool motor_reference : {false, true}) {
+    Controller control(arm, [&] { return now; }, std::nullopt, 0., std::nullopt,
+      1., model, .05, .02, 5., 0., .08, 3., 0.,
+      Vec6{{17., 16., 15., 4., 3., 3.}}, Vec6{{6., 6., 3., .6, .4, .1}});
+    control.mit_motor_position_reference = motor_reference;
+    const auto output = control.prepare_startup_hold(true);
+    if (motor_reference) EXPECT_NEAR(output.torque[0], 0., 1e-12);
+    else EXPECT_GT(output.torque[0], .01);
+    EXPECT_TRUE(arm.calls.empty());
+  }
+}
+
+TEST(PiperXDriverCppTest, TargetVelocityFrictionDoesNotAmplifyStationaryAxisSpeedNoise) {
+  MockArm arm; double now = 1.;
+  arm.enabled_.fill(true); arm.motor_ages_.fill(0.);
+  arm.status_ = ArmStatusFields{1, 0, 6, 2, 0, 0, 0};
+  arm.motor_position_ = Vec6{{0., .5, -.5, 0., 0., 0.}};
+  JointFrictionModel friction; friction.fc = .2; friction.fs = .4;
+  ArmFrictionModel model; model.joints[1] = friction;
+  for (bool target_velocity : {false, true}) {
+    Controller control(arm, [&] { return now; }, std::nullopt, 0., std::nullopt,
+      1., model, 0., .02, 5., 0., .08, 3., 0.,
+      Vec6{{17., 16., 15., 4., 3., 3.}}, Vec6{{6., 6., 3., .6, .4, .1}});
+    control.mit_motor_position_reference = true;
+    control.mit_target_velocity_friction = target_velocity;
+    control.mit_velocity_reference_only = target_velocity;
+    arm.velocity_.fill(0.);
+    control.position_hold_on_timeout = true;
+    control.start_mit();
+    auto command = *control.mit_target;
+    arm.velocity_[0] = .08;  // Inject only after entry, with a stationary target.
+    now += .01; control.mit(command); control.watchdog(false);
+    const auto output = *arm.mit_out_;
+    if (target_velocity) EXPECT_NEAR(output.torque[0], 0., 1e-12);
+    else EXPECT_GT(output.torque[0], .1);
+    command.velocity[0] = .03;
+    now += .01; control.mit(command); control.watchdog(false);
+    EXPECT_GT(arm.mit_out_->torque[0], .1);
+    if (target_velocity) EXPECT_EQ(arm.mit_out_->velocity, Vec6{});
+    else EXPECT_DOUBLE_EQ(arm.mit_out_->velocity[0], .03);
+    command.velocity.fill(0.); command.position[0] += .003;
+    now += .01; control.mit(command); control.watchdog(false);
+    if (target_velocity) EXPECT_NEAR(arm.mit_out_->torque[0], 0., 1e-12);
+  }
+}
+
+TEST(PiperXDriverCppTest, ReferenceFrictionVelocityAttenuationOnlyRemovesDrivingEffort) {
+  Vec6 margins{}; margins[3] = .02;
+  for (double direction : {-1., 1.}) {
+    Vec6 torque{}, reference{}, velocity{}, ages{};
+    torque.fill(direction*.2); reference.fill(direction*.03);
+    for (const auto & point : {std::pair{.02,1.}, {.03,1.}, {.04,.5}, {.05,0.}, {.2,0.}}) {
+      velocity.fill(direction*point.first);
+      const auto gain = reference_friction_velocity_gains(torque, reference, velocity, margins, ages, true);
+      EXPECT_NEAR(gain[3], point.second, 1e-12);
+      for (size_t j : {0u,1u,2u,4u,5u}) EXPECT_DOUBLE_EQ(gain[j], 1.);
+      EXPECT_LE(torque[3]*gain[3]*velocity[3], torque[3]*velocity[3]+1e-12);
+    }
+    torque[3] *= -1.; velocity.fill(direction*.2);
+    EXPECT_DOUBLE_EQ(reference_friction_velocity_gains(torque,reference,velocity,margins,ages,true)[3], 1.);
+  }
+  for (double invalid : {-.001,.0009,.1001,std::numeric_limits<double>::quiet_NaN()}) {
+    margins[3]=invalid;
+    EXPECT_THROW(validate_reference_friction_velocity_margin(margins), std::invalid_argument);
+  }
+}
+
+TEST(PiperXDriverCppTest, ReferenceFrictionVelocityAttenuationUsesFreshSelectedMotorOnly) {
+  Vec6 margins{}, reference{}, torque{}, measured{}, ages{};
+  margins[3]=.02; reference[3]=.03; torque[3]=.2; measured[3]=.04;
+  ages[0]=.1;  // An unselected axis retains its original freshness contract.
+  EXPECT_NEAR(reference_friction_velocity_gains(torque,reference,measured,margins,ages,true)[3], .5, 1e-12);
+  for (double age : {-.001,.030001,std::numeric_limits<double>::infinity()}) {
+    ages[3]=age;
+    EXPECT_THROW(reference_friction_velocity_gains(torque,reference,measured,margins,ages,true), std::runtime_error);
+  }
+  ages[3]=0.;
+  EXPECT_THROW(reference_friction_velocity_gains(torque,reference,measured,margins,ages,false), std::runtime_error);
+  reference[3]=0.; ages[3]=.1;
+  EXPECT_DOUBLE_EQ(reference_friction_velocity_gains(torque,reference,measured,margins,ages,false)[3],1.);
+  margins.fill(0.); reference[3]=.03;
+  EXPECT_DOUBLE_EQ(reference_friction_velocity_gains(torque,reference,measured,margins,ages,false)[3],1.);
+}
+
+TEST(PiperXDriverCppTest, ReferenceFrictionVelocityAttenuationNativeOutputAndTimeoutReset) {
+  MockArm arm; double now=1.;
+  arm.enabled_.fill(true); arm.motor_ages_.fill(0.);
+  arm.status_=ArmStatusFields{1,0,6,2,0,0,0};
+  arm.motor_position_=Vec6{{0.,.5,-.5,0.,0.,0.}};
+  JointFrictionModel friction;friction.fc=.2;friction.fs=.4;
+  ArmFrictionModel model;model.joints[1]=friction;model.joints[4]=friction;
+  Controller control(arm,[&]{return now;},std::nullopt,0.,std::nullopt,1.,model,
+    0.,.02,5.,0.,.08,3.,0.,Vec6{{17.,16.,15.,4.,3.,3.}},Vec6{{6.,6.,3.,.6,.4,.1}});
+  control.mit_motor_position_reference=true;control.mit_target_velocity_friction=true;
+  control.mit_velocity_reference_only=true;control.position_hold_on_timeout=true;
+  control.start_mit();auto command=*control.mit_target;
+  command.velocity[0]=command.velocity[3]=.03;arm.velocity_[3]=.04;
+  now+=.01;control.mit(command);control.watchdog(false);const auto before=*arm.mit_out_;
+  Vec6 margins{};margins[3]=.02;control.set_reference_friction_velocity_margin(margins);
+  control.set_reference_friction_velocity_attenuation(true);
+  now+=.01;control.mit(command);control.watchdog(false);
+  EXPECT_EQ(arm.mit_out_->position,before.position);EXPECT_EQ(arm.mit_out_->velocity,before.velocity);
+  EXPECT_EQ(arm.mit_out_->kp,before.kp);EXPECT_EQ(arm.mit_out_->kd,before.kd);
+  EXPECT_NEAR(arm.mit_out_->torque[3],before.torque[3]*.5,1e-12);
+  EXPECT_NEAR(arm.mit_out_->torque[0],before.torque[0],1e-12);
+  EXPECT_NEAR(control.reference_friction_velocity_gain()[3],.5,1e-12);
+  const auto count=arm.mit_history.size();arm.motor_ages_[3]=.04;
+  now+=.01;control.mit(command);EXPECT_THROW(control.watchdog(false),std::invalid_argument);
+  EXPECT_EQ(arm.mit_history.size(),count);EXPECT_FALSE(control.mit_ready);
+  EXPECT_NE(control.hold_reason.find("30 ms"),std::string::npos);
+  EXPECT_FALSE(control.reference_friction_velocity_attenuation_active());
+  arm.motor_ages_[3]=0.;control.set_reference_friction_velocity_attenuation(true);
+  now+=.01;control.mit(command);control.watchdog(false);
+  now+=.3;control.watchdog(false);
+  EXPECT_FALSE(control.reference_friction_velocity_attenuation_active());
+  EXPECT_EQ(control.reference_friction_velocity_gain(),(Vec6{{1.,1.,1.,1.,1.,1.}}));
+  EXPECT_EQ(control.mit_target->velocity,Vec6{});
+}
+
 TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
   MockArm arm;
   double now = 0.0;
@@ -318,8 +505,21 @@ TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
   command.position[0] += 0.01;
   command.velocity.fill(0.1);
   command.torque.fill(0.2);
+  arm.calls.clear();
+  for (double invalid : {-0.1, 1.1, std::numeric_limits<double>::quiet_NaN()}) {
+    command.position_quantization_compensation_scale = invalid;
+    EXPECT_THROW(ctrl.mit(command), std::invalid_argument);
+    EXPECT_TRUE(arm.calls.empty());
+  }
+  command.position_quantization_compensation_scale = .5;
+  command.position_quantization_compensation_mask = 0x40;
+  EXPECT_THROW(ctrl.mit(command), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  command.position_quantization_compensation_mask = 1u << 3;
   ctrl.mit(command);
   ctrl.watchdog(false);
+  EXPECT_EQ(arm.mit_out_->position_quantization_compensation_scale, .5);
+  EXPECT_EQ(arm.mit_out_->position_quantization_compensation_mask, 1u << 3);
   const auto gravity_before = ctrl.gravity;
   arm.calls.clear();
   arm.pos_[2] -= 0.03;
@@ -331,6 +531,7 @@ TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
   EXPECT_EQ(ctrl.mit_target->kd, command.kd);
   EXPECT_EQ(arm.mit_out_->velocity, Vec6{});
   EXPECT_EQ(ctrl.mit_target->torque, Vec6{});
+  EXPECT_EQ(arm.mit_out_->position_quantization_compensation_scale, 0.);
   EXPECT_NE(ctrl.gravity, gravity_before);
   EXPECT_EQ(arm.calls, std::vector<std::string>{"mit"});
   now += 10.0;
@@ -340,6 +541,77 @@ TEST(PiperXDriverCppTest, PositionHoldTimeoutKeepsPositionWithoutModeSwitch) {
   ctrl.mit(command);
   ctrl.watchdog(false);
   EXPECT_EQ(arm.mit_out_->velocity, command.velocity);
+}
+
+TEST(PiperXDriverCppTest, PositionQuantizationCompensationPreservesWordsAndEquivalentSpringTorque) {
+  // Decode the wire independently: full compensation should recover the
+  // pre-quantization spring force to within one feedforward-torque LSB.
+  for (double position : {-.712345, 0., .123456, 1.234567}) {
+    for (double kp : {0., 45., 240., 350., 500.}) {
+      MitTarget command;
+      command.position.fill(position); command.kp.fill(kp); command.kd.fill(1.);
+      command.torque.fill(.073);
+      const auto baseline = encode_mit_command(command);
+      command.position_quantization_compensation_scale = 1.;
+      const auto compensated = encode_mit_command(command);
+      command.position_quantization_compensation_mask = 1u << 3;
+      const auto selected = encode_mit_command(command);
+      for (size_t j = 0; j < 6; ++j)
+        EXPECT_EQ(selected[j].data, j == 3 ? compensated[j].data : baseline[j].data);
+      command.position_quantization_compensation_scale = 0.;
+      const auto disabled = encode_mit_command(command);
+      for (size_t j = 0; j < 6; ++j) EXPECT_EQ(disabled[j].data, baseline[j].data);
+      command.position_quantization_compensation_mask = 0x40;
+      EXPECT_THROW(encode_mit_command(command), std::invalid_argument);
+      for (size_t j = 0; j < 6; ++j) {
+        const auto & b = baseline[j].data;
+        const auto & c = compensated[j].data;
+        for (size_t k = 0; k < 6; ++k) EXPECT_EQ(b[k], c[k]);
+        EXPECT_EQ(b[6] & 0xf0, c[6] & 0xf0);
+        const double wire_q = ((c[0] << 8) | c[1]) * 25. / 65535. - 12.5;
+        const double wire_kp = ((c[3] & 15) << 8 | c[4]) * 500. / 4095. * MIT_GAIN_SCALE[j];
+        const double wire_tau = (((c[6] & 15) << 8 | c[7]) * 32. / 4095. - 16.) * JOINT_TORQUE_C[j];
+        const double loss = wire_kp * (position - wire_q);
+        EXPECT_GE(loss, -1e-10);
+        EXPECT_LE(loss, wire_kp * 25. / 65535. + 1e-10);
+        EXPECT_NEAR(wire_tau - loss, .073, 32. * JOINT_TORQUE_C[j] / 4095. + 1e-10);
+        if (kp == 0.) EXPECT_EQ(b, c);
+      }
+    }
+  }
+}
+
+TEST(PiperXDriverCppTest, PositionQuantizationCompensationRetainsBoundsAndGravityMapping) {
+  MitTarget command;
+  command.kp.fill(500.); command.kd.fill(1.);
+  command.position_quantization_compensation_scale = 1.;
+  for (double torque : {-100., 100.}) {
+    command.torque.fill(torque);
+    const auto frames = encode_mit_command(command);
+    for (const auto & f : frames)
+      EXPECT_EQ(((f.data[6] & 15) << 8) | f.data[7], torque > 0. ? 4095 : 0);
+  }
+  command.torque.fill(0.);
+  for (double position : {-100., 100.}) {
+    command.position.fill(position);
+    const auto bounded = encode_mit_command(command);
+    command.position.fill(std::clamp(position, -12.5, 12.5));
+    EXPECT_TRUE(detail::same_mit_frames(bounded, encode_mit_command(command)));
+  }
+  command.position.fill(.723456); command.gravity_offset.fill(.123456);
+  const auto compensated = encode_mit_command(command);
+  command.position_quantization_compensation_scale = 0.;
+  const auto baseline = encode_mit_command(command);
+  for (size_t j = 0; j < 6; ++j) {
+    const auto & b = baseline[j].data; const auto & c = compensated[j].data;
+    const double wire_kp = ((c[3] & 15) << 8 | c[4]) * 500. / 4095. * MIT_GAIN_SCALE[j];
+    const double wire_q = ((c[0] << 8) | c[1]) * 25. / 65535. - 12.5;
+    const double tau = (((c[6] & 15) << 8 | c[7]) * 32. / 4095. - 16.) * JOINT_TORQUE_C[j];
+    // At nominal q=.6, gravity from offset contributes exactly Kp*offset.
+    EXPECT_NEAR(wire_kp * (wire_q - .6) + tau, 500. * .123456,
+                32. * JOINT_TORQUE_C[j] / 4095. + 1e-10);
+    for (size_t k = 0; k < 6; ++k) EXPECT_EQ(b[k], c[k]);
+  }
 }
 
 TEST(PiperXDriverCppTest, JointStreamTimeoutRetainsTargetAndRequiresExplicitRecovery) {
@@ -425,7 +697,9 @@ TEST(PiperXDriverCppTest, JointStreamRejectsUnsafeCommandsAndForeignControlWitho
   // An old MIT target with the same clock value is still an old command.
   EXPECT_THROW(ctrl.set_mode("mit", true), std::invalid_argument);
   ctrl.set_mode("joint_stream");
-  EXPECT_THROW(ctrl.joints(*ctrl.joint_stream_target, 6), std::invalid_argument);
+  EXPECT_NO_THROW(ctrl.joints(*ctrl.joint_stream_target, 10));
+  EXPECT_NO_THROW(ctrl.joints(*ctrl.joint_stream_target, 20));
+  EXPECT_THROW(ctrl.joints(*ctrl.joint_stream_target, 21), std::invalid_argument);
   ctrl.set_mode("joint_stream");
   now += 1.01;  // A missed watchdog tick must not allow a late first command.
   EXPECT_THROW(ctrl.joints(*ctrl.joint_stream_target, 1), std::invalid_argument);
@@ -440,6 +714,226 @@ TEST(PiperXDriverCppTest, JointStreamRejectsUnsafeCommandsAndForeignControlWitho
   EXPECT_FALSE(ctrl.joint_stream_ready);
   EXPECT_TRUE(arm.calls.empty());  // Never force MIT or joint after takeover.
   EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, FixedBoundedJointHoldAdoptionPreservesPreloadAndOrdinaryGate) {
+  MockArm arm;
+  arm.pos_ = {{.1,.5,-.5,.2,.2,.2,.02}};
+  arm.motor_position_ = Vec6{{.098,.485,-.508,.202,.199,.201}};
+  arm.power(true,.02); arm.motor_ages_.fill(.005);
+  arm.velocity_[0] = .03; arm.velocity_[3] = .1;
+  double now=1.;
+  const Vec6 kp{{17,16,15,4,3,3}}, kd{{6,6,3,.6,.4,.1}};
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1,std::nullopt,
+                  0,std::nullopt,.05,.02,5,0,.08,3,0,kp,kd);
+  detail::JointHoldObservation observation;
+  for (int i=0;i<=13;++i) {
+    now=1.+i*.01; arm.motor_stamps_.fill(100.+i*.01);
+    observation.observe(arm.snapshot(),now);
+  }
+  ASSERT_TRUE(observation.complete());
+  arm.calls.clear();
+  EXPECT_THROW(ctrl.set_mode("joint_stream"),std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  EXPECT_NO_THROW(ctrl.adopt_bounded_joint_hold(observation));
+  EXPECT_EQ(arm.calls,(std::vector<std::string>{"joint_hold_entry","joints"}));
+  EXPECT_EQ((*ctrl.joint_stream_target)[3],arm.pos_[3]);
+  EXPECT_FALSE(ctrl.mit_target.has_value());
+}
+
+TEST(PiperXDriverCppTest, BoundedJointHoldRejectsChangedIncompleteAndExpiredEvidence) {
+  Feedback sample;
+  sample.position=std::array<double,7>{{.1,.5,-.5,.2,.2,.2,.02}};
+  sample.motor_position=Vec6{{.1,.5,-.5,.2,.2,.2}};
+  sample.status=ArmStatusFields{1,0,1,0,0,0,0};
+  sample.enabled.fill(true); sample.age.fill(.005); sample.motor_age.fill(.005);
+  sample.has_velocity_torque=true; sample.motor_stamp.fill(100.);
+  detail::JointHoldObservation duplicates;
+  for (int i=0;i<=13;++i) duplicates.observe(sample,1.+i*.01);
+  EXPECT_FALSE(duplicates.complete());
+  for (const std::string bad : {"motor","firmware","speed","mode","owner","disabled",
+       "teaching","stale","zero","offset","timestamp","nan","status","gap","generation"}) {
+    detail::JointHoldObservation observation;
+    auto current=sample; observation.observe(current,1.);
+    current.motor_stamp.fill(100.01);
+    if(bad=="motor") (*current.motor_position)[3]+=.002;
+    if(bad=="firmware") (*current.position)[3]+=.00006;
+    if(bad=="speed") current.velocity[3]=.231;
+    if(bad=="mode") current.status->mode_feedback=6;
+    if(bad=="owner") current.status->ctrl_mode=2;
+    if(bad=="disabled") current.enabled[3]=false;
+    if(bad=="teaching") current.physical_teach_pending=true;
+    if(bad=="stale") current.motor_age[3]=.026;
+    if(bad=="zero") (*current.position)[3]=.005;
+    if(bad=="offset") (*current.position)[3]+=.051;
+    if(bad=="timestamp") current.motor_stamp[3]=-1.;
+    if(bad=="nan") current.velocity[3]=NAN;
+    if(bad=="status") current.status->err_code=1;
+    if(bad=="generation") ++current.physical_teach_generation;
+    EXPECT_THROW(observation.observe(current,bad=="gap"?1.03:1.01),std::invalid_argument) << bad;
+  }
+  detail::JointHoldObservation valid;
+  for(int i=0;i<=13;++i) {sample.motor_stamp.fill(100.+i*.01);valid.observe(sample,1.+i*.01);}
+  EXPECT_NO_THROW(valid.require_current(sample,1.14));
+  EXPECT_THROW(valid.require_current(sample,1.16),std::invalid_argument);
+  (*sample.motor_position)[3]+=.002;
+  EXPECT_THROW(valid.require_current(sample,1.14),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, RecentJointHoldUsesEntireFixedWindowWithoutWaiting) {
+  Feedback sample;
+  sample.position=std::array<double,7>{{.1,.5,-.5,.2,.2,.2,.02}};
+  sample.motor_position=Vec6{{.1,.5,-.5,.2,.2,.2}};
+  sample.status=ArmStatusFields{1,0,1,0,0,0,0};
+  sample.enabled.fill(true); sample.age.fill(.005); sample.motor_age.fill(.005);
+  sample.has_velocity_torque=true; sample.velocity[3]=.1;
+  for (const std::string bad : {"none","motor","speed","owner","gap","eligible","duplicates"}) {
+    detail::RecentJointHoldObservation history;
+    for (int i=0;i<=20;++i) {
+      auto current=sample; current.motor_stamp.fill(100.+(bad=="duplicates"?0:i*.01));
+      if (i==15) {
+        if(bad=="motor") (*current.motor_position)[3]+=.002;
+        if(bad=="speed") current.velocity[3]=.3;
+        if(bad=="owner") current.status->ctrl_mode=2;
+      }
+      if (bad=="gap" && i>=14 && i<=16) continue;
+      history.record(current,1.+i*.01,!(bad=="eligible" && i==15));
+    }
+    sample.motor_stamp.fill(100.21);
+    if(bad=="none") {
+      auto proof=history.proof(sample,1.21);
+      EXPECT_TRUE(proof.complete());
+      EXPECT_THROW(history.proof(sample,1.24),std::invalid_argument);
+      history.clear();
+      EXPECT_THROW(history.proof(sample,1.21),std::invalid_argument);
+    } else EXPECT_THROW(history.proof(sample,1.21),std::invalid_argument) << bad;
+  }
+}
+
+TEST(PiperXDriverCppTest, RecentJointHoldRejectsShortWindowAndClockDiscontinuity) {
+  Feedback sample;
+  detail::RecentJointHoldObservation history;
+  history.record(sample,1.,true);
+  EXPECT_THROW(history.proof(sample,1.01),std::invalid_argument);
+  history.record(sample,.9,true);
+  EXPECT_THROW(history.proof(sample,1.01),std::invalid_argument);
+  history.record(sample,NAN,true);
+  EXPECT_THROW(history.proof(sample,1.01),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, BoundedJointHoldAllowsOnlyOneTotalJ4MotorStep) {
+  Feedback sample;
+  sample.position=std::array<double,7>{{.1,.5,-.5,.2,.2,.2,.02}};
+  sample.motor_position=Vec6{{.1,.5,-.5,.2,.2,.2}};
+  sample.status=ArmStatusFields{1,0,1,0,0,0,0};
+  sample.enabled.fill(true); sample.age.fill(.005); sample.motor_age.fill(.005);
+  sample.has_velocity_torque=true;
+  detail::JointHoldObservation observation;
+  for(int i=0;i<=13;++i) {
+    sample.motor_stamp.fill(100.+i*.01);
+    (*sample.motor_position)[3]=.2+(i%2)*.001;
+    sample.velocity[3]=i%2?.132:-.092;
+    observation.observe(sample,1.+i*.01);
+  }
+  ASSERT_TRUE(observation.complete());
+  EXPECT_NO_THROW(observation.require_current(sample,1.14));
+  // Both extremes are only 1 mrad from the first value, but together span
+  // 2 mrad. The total range, not a +/- allowance around the first, rejects.
+  (*sample.motor_position)[3]=.199;
+  EXPECT_THROW(observation.require_current(sample,1.14),std::invalid_argument);
+  (*sample.motor_position)[3]=.2;
+  (*sample.motor_position)[2]+=.001;
+  EXPECT_THROW(observation.require_current(sample,1.14),std::invalid_argument);
+  (*sample.motor_position)[2]-=.001;
+  (*sample.position)[3]+=.00006;
+  EXPECT_THROW(observation.require_current(sample,1.14),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, NewOwnerExplicitlyAdoptsConfirmedJointHoldWithoutMitDetour) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  arm.power(true, .02);
+  double now = 0.;
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  arm.calls.clear();
+  Controller ctrl(arm, [&] { return now; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  EXPECT_TRUE(arm.calls.empty());
+  arm.status_.ctrl_mode = 2;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  arm.status_.ctrl_mode = 1; arm.status_.mode_feedback = 6;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  arm.status_.mode_feedback = 1; arm.enabled_[2] = false;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  arm.enabled_[2] = true;
+  arm.status_.ctrl_mode = 0;  // Follower initialization retains enabled J hold.
+  ctrl.set_mode("joint_stream");
+  EXPECT_EQ(arm.calls, (std::vector<std::string>{"joint_hold_entry", "joints"}));
+  EXPECT_FALSE(ctrl.mit_target.has_value());
+  EXPECT_DOUBLE_EQ((*ctrl.joint_stream_target)[2], arm.pos_[2]);
+  ctrl.watchdog(false);
+  EXPECT_TRUE(ctrl.joint_stream_ready);
+  ctrl.set_mode("joint_stream_hold");
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+}
+
+TEST(PiperXDriverCppTest, UnchangedModeRecoveryRequiresOptInAndMeasuredPreload) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  arm.power(true, .02);
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  Controller ctrl(arm, [] { return 0.; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  arm.calls.clear();
+  arm.status_.ctrl_mode = 1; arm.status_.mode_feedback = 0xff;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  ctrl.joint_stream_recover_unchanged_mode = true;
+  arm.status_.ctrl_mode = 2;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  arm.status_.ctrl_mode = 0; arm.status_.mode_feedback = 5;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  arm.status_.mode_feedback = 0xff; arm.velocity_[3] = .02;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  arm.velocity_[3] = 0.; arm.enabled_[2] = false;
+  EXPECT_THROW(ctrl.set_mode("joint_stream"), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
+  arm.enabled_[2] = true;
+  ctrl.set_mode("joint_stream");
+  EXPECT_EQ(arm.calls, (std::vector<std::string>{"joint_hold_entry", "joints"}));
+  EXPECT_FALSE(ctrl.mit_target.has_value());
+  EXPECT_DOUBLE_EQ((*ctrl.joint_stream_target)[2], arm.pos_[2]);
+  EXPECT_FALSE(ctrl.joint_stream_ready);
+  ctrl.watchdog(false);
+  EXPECT_TRUE(ctrl.joint_stream_ready);
+}
+
+TEST(PiperXDriverCppTest, JointStreamExplicitLeadLimitRetainsBoundAndLatchesFailure) {
+  MockArm arm;
+  arm.pos_ = {{.1, .5, -.5, .2, .2, .2, .02}};
+  const Vec6 kp{{17, 16, 15, 4, 3, 3}}, kd{{6, 6, 3, .6, .4, .1}};
+  Controller ctrl(arm, [] { return 0.; }, std::nullopt, 1, std::nullopt,
+                  0, std::nullopt, .05, .02, 5, 0, .08, 3, 0, kp, kd);
+  ctrl.position_hold_on_timeout = true;
+  ctrl.start_mit();
+  ctrl.set_mode("joint_stream");
+  ctrl.watchdog(false);
+  const auto seed = *ctrl.joint_stream_target;
+  ctrl.joint_stream_max_lead = .015;
+  auto target = seed; target[2] += .014;
+  ctrl.joints(target, 5);
+  EXPECT_EQ(*ctrl.joint_stream_target, target);
+  arm.calls.clear();
+  arm.pos_[2] = seed[2];  // Model an actuator that has not followed the first target.
+  target[2] = seed[2] + .016;
+  EXPECT_THROW(ctrl.joints(target, 5), std::invalid_argument);
+  EXPECT_TRUE(ctrl.joint_stream_latched);
+  EXPECT_TRUE(arm.calls.empty());
+  ctrl.set_mode("joint_stream");
+  ctrl.joint_stream_max_lead = .021;
+  arm.calls.clear();
+  EXPECT_THROW(ctrl.joints(seed, 5), std::invalid_argument);
+  EXPECT_TRUE(arm.calls.empty());
 }
 
 TEST(PiperXDriverCppTest, JointStreamQueuedCommandsPreserveFirstFailureAndHeldTarget) {
@@ -567,6 +1061,7 @@ TEST(PiperXDriverCppTest, JointHoldEntryPreloadsEveryJointBeforePositionMode) {
   unsigned seen = 0;
   bool position_mode = false;
   for (const auto & frame : encode_joint_hold_entry_batch(target, 1, 0xAD)) {
+    EXPECT_FALSE(frame.can_id == 0x151u && frame.data[1] == 255u);
     if (frame.can_id >= 0x155 && frame.can_id <= 0x157) {
       const auto pair = frame.can_id - 0x155;
       stored[pair] = frame.data;
@@ -1389,6 +1884,17 @@ TEST(PiperXDriverCppTest, ProtocolMoveBatchesPreserveModeAndFrameOrder) {
   EXPECT_EQ(joint_batch[3].can_id, 0x156u);
   EXPECT_EQ(joint_batch[4].can_id, 0x157u);
   EXPECT_EQ(encode_joint_move_batch(position, 20)[0].data[3], 0x00u);
+  const auto direct = encode_joint_move_batch(position, 5, 0xAD, true);
+  EXPECT_EQ(direct[1].data[1], 1u);
+  EXPECT_EQ(direct[1].data[3], 0xADu);
+  const auto direct_entry = encode_joint_hold_entry_batch(position, 1, 0xAD, true);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(direct_entry[i].can_id, 0x155u + i);
+    EXPECT_EQ(direct_entry[i].data, direct_entry[i + 4].data);
+  }
+  EXPECT_EQ(direct_entry[3].can_id, 0x151u);
+  EXPECT_EQ(direct_entry[3].data[1], 1u);
+  EXPECT_EQ(direct_entry[3].data[3], 0xADu);
 
   const Vec6 pose{{0.28, -0.05, 0.24, 0.0, 1.2, 0.0}};
   const auto cartesian_batch = encode_cartesian_move_batch(pose, 15, true, 0xAD);
@@ -1971,4 +2477,671 @@ int main(int argc, char ** argv) {
     rclcpp::shutdown();
   }
   return ret;
+}
+
+namespace piper_x_driver { namespace {
+TEST(PiperXDriverCppTest, CpvWirePositionsMatchPiperXUnitsSignsAndEchoAccounting) {
+  const Vec6 q{{.1,.5,-.5,.2,.3,-.4}};
+  const auto frames=encode_cpv_position(q);
+  const std::array<int32_t,6> expected{{5730,28648,-28648,-11459,-17189,-22918}};
+  detail::CanTxConfirmation confirm;
+  confirm.accepted(frames.data(),frames.size());
+  EXPECT_EQ(confirm.pending(),6u);
+  for(size_t i=0;i<6;++i) {
+    EXPECT_EQ(frames[i].can_id,0x181u+i); EXPECT_EQ(frames[i].dlc,7u);
+    EXPECT_EQ(frames[i].data[0],'w'); EXPECT_EQ(frames[i].data[1],'p'); EXPECT_EQ(frames[i].data[2],'o');
+    const auto & b=frames[i].data;
+    int32_t value=static_cast<int32_t>((uint32_t(b[3])<<24)|(uint32_t(b[4])<<16)|(uint32_t(b[5])<<8)|b[6]);
+    EXPECT_EQ(value,expected[i]);
+    EXPECT_FALSE(confirm.observe(frames[i],false));
+    EXPECT_TRUE(confirm.observe(frames[i],true));
+  }
+  EXPECT_TRUE(confirm.complete());
+  // Every duplicate initial reference requires its own driver echo.
+  confirm.accepted(frames.data(),frames.size()); confirm.accepted(frames.data(),frames.size());
+  for(const auto & f:frames) confirm.observe(f,true);
+  EXPECT_EQ(confirm.pending(),6u);
+  for(const auto & f:frames) confirm.observe(f,true);
+  EXPECT_TRUE(confirm.complete());
+  auto bad=q; bad[2]=NAN; EXPECT_THROW(encode_cpv_position(bad),std::invalid_argument);
+  bad=q; bad[3]=2.; EXPECT_THROW(encode_cpv_position(bad),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, CpvUsesDistinctAcknowledgementAndRetainedStopWithOptInJRecovery) {
+  MockArm arm; arm.stream_mode_=5;
+  arm.motor_position_=Vec6{{.1,.5,-.5,.2,.2,.2}}; arm.motor_ages_.fill(.005);
+  arm.pos_={{.102,.516,-.493,.197,.201,.199,.02}}; arm.power(true,.02);
+  double now=0.;
+  const Vec6 kp{{17,16,15,4,3,3}},kd{{6,6,3,.6,.4,.1}};
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1,std::nullopt,
+                  0,std::nullopt,.05,.02,5,0,.08,3,0,kp,kd);
+  detail::JointHoldObservation observation;
+  EXPECT_THROW(ctrl.adopt_bounded_joint_hold(observation),std::invalid_argument);
+  ctrl.set_mode("joint_stream");
+  const auto held=*ctrl.joint_stream_target;
+  EXPECT_EQ(held,*arm.motor_position_);
+  EXPECT_NEAR(arm.pos_[1]-held[1],.016,1e-12);
+  arm.status_.mode_feedback=1; ctrl.watchdog(false);
+  EXPECT_FALSE(ctrl.joint_stream_ready);
+  arm.status_.mode_feedback=5; ctrl.watchdog(false);
+  EXPECT_TRUE(ctrl.joint_stream_ready);
+  auto target=held; target[2]+=.001; ctrl.joints(target,1);
+  EXPECT_EQ(*arm.motor_position_,target);
+  EXPECT_NEAR(arm.pos_[1]-target[1],.016,1e-12);
+  ctrl.set_mode("joint_stream_hold"); arm.calls.clear(); ctrl.watchdog(false);
+  EXPECT_TRUE(arm.calls.empty()); EXPECT_EQ(*ctrl.joint_stream_target,target);
+  EXPECT_THROW(ctrl.joints(target,1),std::invalid_argument);
+  ctrl.set_mode("joint_stream"); ctrl.watchdog(false);
+  arm.status_.mode_feedback=1; arm.calls.clear(); ctrl.watchdog(false);
+  EXPECT_TRUE(ctrl.joint_stream_latched); EXPECT_FALSE(ctrl.joint_stream_ready);
+  EXPECT_TRUE(arm.calls.empty());
+  // A separately configured J controller may recover only with explicit opt-in.
+  arm.stream_mode_=1; arm.status_.mode_feedback=5;
+  Controller recover(arm,[&]{return now;},std::nullopt,1,std::nullopt,
+                  0,std::nullopt,.05,.02,5,0,.08,3,0,kp,kd);
+  EXPECT_THROW(recover.set_mode("joint_stream"),std::invalid_argument);
+  recover.joint_stream_recover_cpv_mode=true;
+  arm.velocity_[3]=.02; EXPECT_THROW(recover.set_mode("joint_stream"),std::invalid_argument);
+  arm.velocity_[3]=0.; arm.status_.ctrl_mode=2;
+  EXPECT_THROW(recover.set_mode("joint_stream"),std::invalid_argument);
+  arm.status_.ctrl_mode=1; recover.set_mode("joint_stream"); recover.watchdog(false);
+  EXPECT_TRUE(recover.joint_stream_ready); EXPECT_EQ(arm.status_.mode_feedback,1);
+}
+
+TEST(PiperXDriverCppTest, CpvExtendedLeadStillLatchesOutOfBoundTargetWithoutWrite) {
+  for (double configured : {.035, .035001}) {
+    MockArm arm; arm.stream_mode_=5;
+    arm.motor_position_=Vec6{{.1,.5,-.5,.2,.2,.2}}; arm.motor_ages_.fill(.005);
+    arm.pos_={{.102,.516,-.493,.197,.201,.199,.02}}; arm.power(true,.02);
+    const Vec6 kp{{17,16,15,4,3,3}},kd{{6,6,3,.6,.4,.1}};
+    Controller ctrl(arm,[]{return 0.;},std::nullopt,1,std::nullopt,
+                    0,std::nullopt,.05,.02,5,0,.08,3,0,kp,kd);
+    ctrl.set_mode("joint_stream"); ctrl.watchdog(false);
+    ctrl.joint_stream_max_lead=configured;
+    const auto seed=*arm.motor_position_;
+    auto target=seed; target[2]+=.034;
+    arm.calls.clear();
+    if (configured>.035) {
+      EXPECT_THROW(ctrl.joints(target,1),std::invalid_argument);
+    } else {
+      ctrl.joints(target,1);
+      EXPECT_EQ(*ctrl.joint_stream_target,target);
+      arm.motor_position_=seed; // Stalled actuator: next target must fail.
+      target[2]=seed[2]+.036;
+      arm.calls.clear();
+      try { ctrl.joints(target,1); FAIL() << "overrun accepted"; }
+      catch (const std::invalid_argument & error) {
+        const std::string detail=error.what();
+        EXPECT_NE(detail.find("snapshot={\"candidate\":"),std::string::npos);
+        EXPECT_NE(detail.find("\"measured\":[0.10000000000000001,0.5,-0.5"),std::string::npos);
+        EXPECT_NE(detail.find("\"motor_kernel_stamp\":"),std::string::npos);
+        EXPECT_NE(detail.find("\"motor_age_s\":[0.005"),std::string::npos);
+        EXPECT_NE(detail.find("\"motor_coordinate\":true"),std::string::npos);
+      }
+    }
+    EXPECT_TRUE(ctrl.joint_stream_latched);
+    EXPECT_TRUE(arm.calls.empty());
+  }
+}
+
+TEST(PiperXDriverCppTest, CpvLeadBoundaryAcceptsOnlyFloatingPointRoundoff) {
+  for (bool retained : {false, true}) for (double extra : {0., 1e-12, .000001}) {
+    SCOPED_TRACE(::testing::Message() << "retained=" << retained << " extra=" << extra);
+    MockArm arm; arm.stream_mode_=5; arm.motor_ages_.fill(.005);
+    arm.motor_position_=Vec6{{-.069,1.237,-1.056,1.321,.085,-.131}};
+    std::copy_n(arm.motor_position_->begin(),6,arm.pos_.begin()); arm.power(true,.02);
+    double now=0.;
+    const Vec6 kp{{17,16,15,4,3,3}},kd{{6,6,3,.6,.4,.1}};
+    Controller ctrl(arm,[&]{return now;},std::nullopt,1,std::nullopt,
+                    0,std::nullopt,.05,.02,5,0,.08,3,0,kp,kd);
+    ctrl.set_mode("joint_stream"); ctrl.watchdog(false);
+    const auto target=*ctrl.joint_stream_target;
+    ctrl.joint_stream_max_lead=.005;
+    (*arm.motor_position_)[3]=1.3260000000000001+extra;
+    ASSERT_GT(std::abs(target[3]-(*arm.motor_position_)[3]),.005);
+    if (retained) {
+      ctrl.set_mode("joint_stream_hold");
+      auto geometry=std::make_shared<const detail::JointHoldGeometry>(
+        load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+      detail::JointHoldObservation proof(5,geometry);
+      for(int n=0;n<=13;++n) {
+        now=1.+n*.01; arm.motor_stamps_.fill(100.+n*.01);
+        proof.observe(arm.snapshot(),now);
+      }
+      ASSERT_TRUE(proof.complete()); now+=.005; arm.calls.clear();
+      if(extra==0.) {
+        EXPECT_NO_THROW(ctrl.adopt_bounded_joint_hold(proof));
+        EXPECT_TRUE(ctrl.joint_stream_ready); EXPECT_FALSE(ctrl.joint_stream_latched);
+      } else {
+        EXPECT_THROW(ctrl.adopt_bounded_joint_hold(proof),std::invalid_argument);
+        EXPECT_TRUE(ctrl.joint_stream_latched);
+      }
+      EXPECT_TRUE(arm.calls.empty());
+    } else {
+      arm.calls.clear();
+      if(extra==0.) {
+        EXPECT_NO_THROW(ctrl.joints(target,1));
+        EXPECT_FALSE(ctrl.joint_stream_latched); EXPECT_FALSE(arm.calls.empty());
+      } else {
+        EXPECT_THROW(ctrl.joints(target,1),std::invalid_argument);
+        EXPECT_TRUE(ctrl.joint_stream_latched); EXPECT_TRUE(arm.calls.empty());
+      }
+    }
+    EXPECT_EQ(*ctrl.joint_stream_target,target);
+  }
+}
+
+TEST(PiperXDriverCppTest, CpvPartialSeedDoesNotSelectModeOrRetrySuffix) {
+  DatagramPair pair;
+  ASSERT_EQ(::socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0,pair.fd),0);
+  int bytes=4096;
+  ASSERT_EQ(::setsockopt(pair.fd[0],SOL_SOCKET,SO_SNDBUF,&bytes,sizeof(bytes)),0);
+  struct can_frame filler{}; filler.can_id=0x700;
+  size_t count=0;
+  while(::send(pair.fd[0],&filler,sizeof(filler),MSG_DONTWAIT)>=0) ASSERT_LT(++count,1000u);
+  ASSERT_GT(count,0u);
+  ASSERT_EQ(::recv(pair.fd[1],&filler,sizeof(filler),MSG_DONTWAIT),sizeof(filler));
+  const auto seed=encode_cpv_position(Vec6{{.1,.5,-.5,.2,.2,.2}});
+  const auto selector=encode_mode_ctrl(1,5,1,0);
+  detail::CanTxConfirmation confirm;
+  size_t accepted=0;
+  auto recorded=[&](const RawCanFrame *frames,size_t n) {
+    accepted+=n; confirm.accepted(frames,n);
+    // Force the unsent suffix to become writable: it still must not retry.
+    while(::recv(pair.fd[1],&filler,sizeof(filler),MSG_DONTWAIT)>=0) {}
+  };
+  EXPECT_THROW({
+    detail::send_can_batch(pair.fd[0],seed.data(),seed.size(),true,recorded,false);
+    detail::send_can_batch(pair.fd[0],&selector,1,true);
+  },std::runtime_error);
+  EXPECT_GT(accepted,0u); EXPECT_LT(accepted,6u);
+  EXPECT_EQ(confirm.pending(),accepted);
+  EXPECT_EQ(::recv(pair.fd[1],&filler,sizeof(filler),MSG_DONTWAIT),-1);
+}
+
+TEST(PiperXDriverCppTest, BoundedCpvAllowsJointBoxWithinTcpBudgetAndRetainsTargetOnResume) {
+  MockArm arm; arm.stream_mode_=5; arm.motor_ages_.fill(.005);
+  arm.motor_position_=Vec6{{.1,.5,-.5,.2,.2,.2}};
+  arm.pos_={{.102,.516,-.493,.197,.201,.199,.02}}; arm.power(true,.02);
+  double now=1.; const Vec6 kp{{17,16,15,4,3,3}},kd{{6,6,3,.6,.4,.1}};
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1,std::nullopt,
+                  0,std::nullopt,.05,.02,5,0,.08,3,0,kp,kd);
+  ctrl.set_mode("joint_stream"); ctrl.watchdog(false); ctrl.set_mode("joint_stream_hold");
+  const auto held=*ctrl.joint_stream_target;
+  auto geometry=std::make_shared<const detail::JointHoldGeometry>(load_arm_chain_model(), Vec3{{-.0022,-.034,.155}});
+  detail::JointHoldObservation observation(5,geometry);
+  for(int i=0;i<=13;++i) {
+    now=1.+i*.01; arm.motor_stamps_.fill(100.+i*.01);
+    (*arm.motor_position_)[0]=.1+(i%2)*.001;
+    arm.velocity_[0]=i%2?.048:-.047;
+    observation.observe(arm.snapshot(),now);
+  }
+  ASSERT_TRUE(observation.complete()); now+=.005;
+  arm.calls.clear(); ctrl.adopt_bounded_joint_hold(observation);
+  EXPECT_TRUE(arm.calls.empty()); EXPECT_EQ(*ctrl.joint_stream_target,held);
+  EXPECT_TRUE(ctrl.joint_stream_ready); EXPECT_FALSE(ctrl.joint_stream_latched);
+  (*arm.motor_position_)[0]=.098;
+  EXPECT_THROW(observation.require_current(arm.snapshot(),now),std::invalid_argument);
+  (*arm.motor_position_)[0]=.1; (*arm.motor_position_)[3]+=.003;
+  EXPECT_THROW(observation.require_current(arm.snapshot(),now),std::invalid_argument);
+  (*arm.motor_position_)[3]-=.003; arm.velocity_[0]=.251;
+  EXPECT_THROW(observation.require_current(arm.snapshot(),now),std::invalid_argument);
+  arm.velocity_[0]=0.; arm.status_.mode_feedback=1;
+  EXPECT_THROW(observation.require_current(arm.snapshot(),now),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, CpvHoldingBoxRejectsCombinedDisplacementAndIntermediateViolation) {
+  auto geometry=std::make_shared<const detail::JointHoldGeometry>(load_arm_chain_model(), Vec3{{-.0022,-.034,.155}});
+  EXPECT_THROW(detail::JointHoldObservation(5),std::invalid_argument);
+  MockArm arm; arm.stream_mode_=5; arm.motor_ages_.fill(.005); arm.power(true,.02);
+  arm.motor_position_=Vec6{{-.070,1.244,-1.031,1.303,.089,-.135}};
+  for(size_t i=0;i<6;++i) arm.pos_[i]=(*arm.motor_position_)[i]+.002;
+  arm.status_.mode_feedback=5;
+  const auto initial=*arm.motor_position_;
+  detail::JointHoldObservation observation(5,geometry);
+  for(int n=0;n<=13;++n) {
+    arm.motor_stamps_.fill(100.+n*.01);
+    for(auto i : {0,3,5}) (*arm.motor_position_)[i]=initial[i]+(n%2)*.001;
+    observation.observe(arm.snapshot(),1.+n*.01);
+  }
+  ASSERT_TRUE(observation.complete());
+  // Individually legal one-step ranges can exceed the aggregate budget.
+  for(size_t i=0;i<6;++i) (*arm.motor_position_)[i]=initial[i]+.001;
+  EXPECT_THROW(observation.observe(arm.snapshot(),1.14),std::invalid_argument);
+  *arm.motor_position_=initial;
+  EXPECT_THROW(observation.observe(arm.snapshot(),1.15),std::invalid_argument);
+  EXPECT_FALSE(observation.complete());
+}
+
+TEST(PiperXDriverCppTest, HoldingGeometryBoundsAllBoxCornersAcrossPostures) {
+  const auto model=load_arm_chain_model(); const Vec3 tool{{-.0022,-.034,.155}};
+  detail::JointHoldGeometry geometry(model,tool);
+  // Include larger boxes to exercise the nonlinear margin, not just local FK.
+  for(int pose=0;pose<12;++pose) for(double width : {.001,.03,.2}) {
+    Vec6 lo{},hi{};
+    for(size_t i=0;i<6;++i) {
+      lo[i]=model.joint_lower[i]+(.15+.05*pose)*(model.joint_upper[i]-model.joint_lower[i]);
+      hi[i]=lo[i]+width;
+    }
+    const double bound=geometry.span_bound(lo,hi);
+    std::array<Vec3,64> points;
+    for(int mask=0;mask<64;++mask) {
+      Vec6 q; for(size_t i=0;i<6;++i) q[i]=(mask&(1<<i))?hi[i]:lo[i];
+      points[mask]=fast_fk_with_model(model,q,tool).centers[6];
+    }
+    for(const auto & a:points) for(const auto & b:points)
+      EXPECT_LE(std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]),bound+1e-12);
+  }
+}
+
+TEST(PiperXDriverCppTest, CpvTwoStepWristHoldStillRequiresCombinedBudgetAndVelocityBound) {
+  auto geometry=std::make_shared<const detail::JointHoldGeometry>(load_arm_chain_model(), Vec3{{-.0022,-.034,.155}});
+  MockArm arm; arm.stream_mode_=5; arm.motor_ages_.fill(.005); arm.power(true,.02);
+  arm.motor_position_=Vec6{{-.068,1.241,-1.054,1.324,.087,-.131}};
+  for(size_t i=0;i<6;++i) arm.pos_[i]=(*arm.motor_position_)[i]+.002;
+  arm.status_.mode_feedback=5;
+  const auto initial=*arm.motor_position_;
+  detail::JointHoldObservation observation(5,geometry);
+  for(int n=0;n<=13;++n) {
+    arm.motor_stamps_.fill(100.+n*.01);
+    (*arm.motor_position_)[4]=initial[4]+(n%2)*.002;
+    arm.velocity_[4]=n%2?.243:-.243;
+    observation.observe(arm.snapshot(),1.+n*.01);
+  }
+  ASSERT_TRUE(observation.complete());
+  arm.velocity_[4]=.501;
+  EXPECT_THROW(observation.require_current(arm.snapshot(),1.135),std::invalid_argument);
+  arm.velocity_[4]=0.; (*arm.motor_position_)[2]+=.002;
+  // Both axes separately fit two reporting steps; their TCP box does not.
+  EXPECT_THROW(observation.require_current(arm.snapshot(),1.135),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, CpvHoldingSpeedMatchesIndependentFiniteDifference) {
+  const auto chain=load_arm_chain_model(); const Vec3 tool{{-.0022,-.034,.155}};
+  detail::JointHoldGeometry geometry(chain,tool);
+  for(int pose=0;pose<12;++pose) {
+    Vec6 q{},v{},next{};
+    for(size_t i=0;i<6;++i) {
+      q[i]=chain.joint_lower[i]+(.15+.05*pose)*(chain.joint_upper[i]-chain.joint_lower[i]);
+      v[i]=.2*std::sin(double(pose+i)); next[i]=q[i]+v[i]*1e-7;
+    }
+    const auto a=fast_fk_with_model(chain,q,tool).centers[6];
+    const auto b=fast_fk_with_model(chain,next,tool).centers[6];
+    EXPECT_NEAR(geometry.tcp_speed(q,v),std::hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2])/1e-7,1e-7);
+  }
+}
+
+TEST(PiperXDriverCppTest, CpvHoldingRejectsCombinedTcpSpeedDespiteLegalAxes) {
+  auto geometry=std::make_shared<const detail::JointHoldGeometry>(load_arm_chain_model(), Vec3{{-.0022,-.034,.155}});
+  MockArm arm; arm.stream_mode_=5; arm.motor_ages_.fill(.005); arm.power(true,.02);
+  arm.motor_position_=Vec6{{-.068,1.241,-1.054,1.324,.087,-.131}};
+  for(size_t i=0;i<6;++i) arm.pos_[i]=(*arm.motor_position_)[i]+.002;
+  arm.status_.mode_feedback=5;
+  detail::JointHoldObservation observation(5,geometry);
+  for(int n=0;n<=13;++n) {
+    arm.motor_stamps_.fill(100.+n*.01);
+    arm.velocity_[0]=.083;
+    observation.observe(arm.snapshot(),1.+n*.01);
+  }
+  ASSERT_TRUE(observation.complete());
+  double maximum=0.; Vec6 worst{};
+  for(int mask=0;mask<64;++mask) {
+    Vec6 v{}; for(size_t i=0;i<6;++i) v[i]=detail::JointHoldObservation::cpv_speed_bounds[i]*((mask&(1<<i))?1:-1);
+    const double speed=geometry->tcp_speed(*arm.motor_position_,v);
+    if(speed>maximum) { maximum=speed; worst=v; }
+  }
+  ASSERT_GT(maximum,.1); arm.velocity_=worst;
+  EXPECT_THROW(observation.require_current(arm.snapshot(),1.135),std::invalid_argument);
+}
+
+} 
+TEST(PiperXDriverCppTest, LinearZeroHoldRequiresActualFreshPosePartsAndExistingStationaryMit) {
+  MockArm arm; arm.motor_ages_.fill(.005); arm.motor_stamps_.fill(100.);
+  arm.motor_position_=Vec6{{.1,.5,-.5,.2,.2,.2}};arm.power(true,.02);arm.mode("mit");
+  LinearHoldSample sample;sample.unix_time=100.005;sample.feedback=arm.snapshot();
+  sample.pose_age.fill(.005);sample.pose_stamp.fill(100.);
+  EXPECT_NO_THROW(detail::require_linear_hold_entry(sample));
+  for(size_t part=0;part<3;++part) {
+    auto bad=sample;bad.pose_age[part]=.051;
+    EXPECT_THROW(detail::require_linear_hold_entry(bad),std::runtime_error);
+    bad=sample;bad.pose_stamp[part]=-1.;
+    EXPECT_THROW(detail::require_linear_hold_entry(bad),std::runtime_error);
+  }
+  auto bad=sample;bad.feedback.status->mode_feedback=2;
+  EXPECT_THROW(detail::require_linear_hold_entry(bad),std::runtime_error);
+  bad=sample;bad.feedback.status->ctrl_mode=2;
+  EXPECT_THROW(detail::require_linear_hold_entry(bad),std::runtime_error);
+  bad=sample;bad.feedback.physical_teach_pending=true;
+  EXPECT_THROW(detail::require_linear_hold_entry(bad),std::runtime_error);
+  bad=sample;bad.feedback.velocity[3]=.0201;
+  EXPECT_THROW(detail::require_linear_hold_entry(bad),std::runtime_error);
+  bad=sample;bad.feedback.pose.reset();
+  EXPECT_THROW(detail::require_linear_hold_entry(bad),std::runtime_error);
+  auto standby=sample;standby.feedback.status->ctrl_mode=0;standby.feedback.status->mode_feedback=0;
+  EXPECT_NO_THROW(detail::require_linear_hold_entry(standby));
+  standby.feedback.status->ctrl_mode=1;
+  EXPECT_THROW(detail::require_linear_hold_entry(standby),std::runtime_error);
+  auto cancelled_destination=sample;cancelled_destination.feedback.status->motion_status=1;
+  EXPECT_NO_THROW(detail::require_linear_hold_entry(cancelled_destination));
+  cancelled_destination.feedback.status->ctrl_mode=0;cancelled_destination.feedback.status->mode_feedback=0;
+  EXPECT_NO_THROW(detail::require_linear_hold_entry(cancelled_destination));
+  cancelled_destination.feedback.velocity[0]=.021;
+  EXPECT_THROW(detail::require_linear_hold_entry(cancelled_destination),std::runtime_error);
+}
+
+TEST(PiperXDriverCppTest, LinearZeroHoldBoundsMotorGeometryAndVelocityWithoutCallingItAccuracy) {
+  MockArm arm;arm.power(true,.02);arm.mode("mit");arm.motor_ages_.fill(.005);
+  arm.motor_stamps_.fill(100.);arm.motor_position_=Vec6{{-.068,1.24,-1.057,1.322,.088,-.133}};
+  LinearHoldSample origin;origin.unix_time=100.005;origin.feedback=arm.snapshot();
+  origin.pose_age.fill(.005);origin.pose_stamp.fill(100.);
+  detail::JointHoldGeometry geometry(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  auto current=origin;current.feedback.status->mode_feedback=2;
+  EXPECT_NO_THROW(detail::require_linear_hold_envelope(origin,current,geometry));
+  (*current.feedback.motor_position)[3]+=.001;
+  EXPECT_NO_THROW(detail::require_linear_hold_envelope(origin,current,geometry));
+  EXPECT_GT(detail::linear_hold_displacement(origin,current,geometry),0.);
+  current=origin;(*current.feedback.motor_position)[2]+=.014;
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry),std::runtime_error);
+  current=origin;(*current.feedback.motor_position)[5]+=.01501;
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry),std::runtime_error);
+  current=origin;current.feedback.velocity[3]=.251;
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry),std::runtime_error);
+  current=origin;current.feedback.motor_stamp[0]=99.99;
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry),std::runtime_error);
+}
+
+TEST(PiperXDriverCppTest, LinearShortStepObservationMarginDoesNotRelaxZeroHoldOrAxisBounds) {
+  MockArm arm;arm.power(true,.02);arm.mode("mit");arm.motor_ages_.fill(.005);
+  arm.motor_stamps_.fill(100.);arm.motor_position_=Vec6{{-.068,1.24,-1.057,1.322,.088,-.133}};
+  LinearHoldSample origin;origin.unix_time=100.005;origin.feedback=arm.snapshot();
+  origin.pose_age.fill(.005);origin.pose_stamp.fill(100.);
+  detail::JointHoldGeometry geometry(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  auto current=origin;current.feedback.velocity[2]=.25;
+  ASSERT_GT(geometry.tcp_speed(*current.feedback.motor_position,current.feedback.velocity),.08);
+  ASSERT_LT(geometry.tcp_speed(*current.feedback.motor_position,current.feedback.velocity),.15);
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry),std::runtime_error);
+  EXPECT_NO_THROW(detail::require_linear_hold_envelope(origin,current,geometry,true));
+  current.feedback.velocity[2]=.251;
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry,true),std::runtime_error);
+  current=origin;current.feedback.velocity={{0,.25,.25,.25,0,0}};
+  ASSERT_GT(geometry.tcp_speed(*current.feedback.motor_position,current.feedback.velocity),.15);
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry,true),std::runtime_error);
+}
+
+TEST(PiperXDriverCppTest, LinearRecoveryFineBudgetDoesNotRelaxMotorOrCombinedBounds) {
+  MockArm arm;arm.power(true,.02);arm.mode("mit");arm.motor_ages_.fill(.005);
+  arm.motor_stamps_.fill(100.);arm.motor_position_=Vec6{{-.068,1.24,-1.057,1.322,.088,-.133}};
+  LinearHoldSample origin;origin.unix_time=100.005;origin.feedback=arm.snapshot();
+  origin.pose_age.fill(.005);origin.pose_stamp.fill(100.);origin.fine_stamp.fill(100.);
+  origin.feedback.status->ctrl_mode=0;origin.feedback.status->mode_feedback=0;
+  std::copy_n(origin.feedback.motor_position->begin(),6,origin.feedback.position->begin());
+  detail::JointHoldGeometry geometry(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  auto changed=origin;changed.unix_time+=.01;changed.fine_stamp.fill(100.01);
+  changed.feedback.motor_stamp.fill(100.01);
+  (*changed.feedback.position)[2]+=.0018;
+  detail::LinearRecoveryObservation fine_ok(geometry);fine_ok.observe(origin,0);
+  EXPECT_NO_THROW(fine_ok.observe(changed,0));
+  detail::LinearRecoveryObservation motor_bad(geometry);motor_bad.observe(origin,0);
+  (*changed.feedback.motor_position)[2]+=.002;
+  EXPECT_THROW(motor_bad.observe(changed,0),std::runtime_error);
+  changed=origin;changed.unix_time+=.01;changed.fine_stamp.fill(100.01);
+  changed.feedback.motor_stamp.fill(100.01);
+  (*changed.feedback.position)[1]+=.0018;(*changed.feedback.position)[2]+=.0018;
+  detail::LinearRecoveryObservation fine_bad(geometry);fine_bad.observe(origin,0);
+  EXPECT_THROW(fine_bad.observe(changed,0),std::runtime_error);
+}
+
+TEST(PiperXDriverCppTest, ReviewedX5J4MarginDoesNotChangeOtherAxesOrZeroHold) {
+  MockArm arm;arm.power(true,.02);arm.mode("mit");arm.motor_ages_.fill(.005);
+  arm.motor_stamps_.fill(100.);arm.motor_position_=Vec6{{-.068,1.24,-1.057,1.322,.088,-.133}};
+  LinearHoldSample origin;origin.unix_time=100.005;origin.feedback=arm.snapshot();
+  origin.pose_age.fill(.005);origin.pose_stamp.fill(100.);
+  detail::JointHoldGeometry geometry(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  auto current=origin;current.feedback.velocity[3]=-.4;
+  EXPECT_NO_THROW(detail::require_linear_hold_envelope(origin,current,geometry,true,true));
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry,true,false),std::runtime_error);
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry,false,true),std::runtime_error);
+  current.feedback.velocity[3]=-.501;
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry,true,true),std::runtime_error);
+  current=origin;current.feedback.velocity[5]=.251;
+  EXPECT_THROW(detail::require_linear_hold_envelope(origin,current,geometry,true,true),std::runtime_error);
+}
+
+TEST(PiperXDriverCppTest, TerminatedLinearRecoveryMarginKeepsActualOriginAndFineBudgets) {
+  MockArm arm;arm.power(true,.02);arm.mode("mit");arm.motor_ages_.fill(.005);arm.motor_stamps_.fill(100.);
+  arm.motor_position_=Vec6{{-.068,1.24,-1.057,1.322,.088,-.133}};
+  LinearHoldSample origin;origin.unix_time=100.005;origin.feedback=arm.snapshot();
+  origin.pose_age.fill(.005);origin.pose_stamp.fill(100.);origin.fine_stamp.fill(100.);
+  origin.feedback.status->ctrl_mode=0;origin.feedback.status->mode_feedback=2;
+  std::copy_n(origin.feedback.motor_position->begin(),6,origin.feedback.position->begin());
+  detail::JointHoldGeometry geometry(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  auto shifted=[&](double t,double motor,double fine) {
+    auto s=origin;s.unix_time+=t;s.fine_stamp.fill(100.+t);s.feedback.motor_stamp.fill(100.+t);
+    (*s.feedback.motor_position)[3]+=motor;(*s.feedback.position)[3]+=fine;return s;
+  };
+  detail::LinearRecoveryObservation special(geometry,true);special.observe(origin);
+  EXPECT_NO_THROW(special.observe(shifted(.01,.002,.0015)));
+  EXPECT_NO_THROW(special.observe(shifted(.02,-.002,-.0015)));
+  detail::LinearRecoveryObservation ordinary(geometry);ordinary.observe(origin);
+  ordinary.observe(shifted(.01,.002,.0015));
+  EXPECT_THROW(ordinary.observe(shifted(.02,-.002,-.0015)),std::runtime_error);
+  detail::LinearRecoveryObservation origin_bad(geometry,true);origin_bad.observe(origin);
+  EXPECT_THROW(origin_bad.observe(shifted(.01,.0045,.003)),std::runtime_error);
+  detail::LinearRecoveryObservation fine_bad(geometry,true);fine_bad.observe(origin);
+  EXPECT_THROW(fine_bad.observe(shifted(.01,0.,.004)),std::runtime_error);
+  detail::LinearRecoveryObservation wider_origin(geometry,true,true);wider_origin.observe(origin);
+  EXPECT_NO_THROW(wider_origin.observe(shifted(.01,.0045,.003)));
+  auto outside_origin=shifted(.01,.0049,.003);
+  (*outside_origin.feedback.motor_position)[2]+=.001;
+  detail::LinearRecoveryObservation wider_bad(geometry,true,true);wider_bad.observe(origin);
+  EXPECT_THROW(wider_bad.observe(outside_origin),std::runtime_error);
+  detail::LinearRecoveryObservation dual_bad(geometry,true,true);dual_bad.observe(origin);
+  EXPECT_THROW(dual_bad.observe(shifted(.01,.0045,0.)),std::runtime_error);
+  EXPECT_THROW((detail::LinearRecoveryObservation(geometry,false,true)),std::invalid_argument);
+  auto auxiliary_ok=shifted(.01,.001,.004);auxiliary_ok.feedback.velocity[4]=.245;
+  detail::LinearRecoveryObservation auxiliary(geometry,true,true,true);auxiliary.observe(origin);
+  EXPECT_NO_THROW(auxiliary.observe(auxiliary_ok));
+  detail::LinearRecoveryObservation old_velocity(geometry,true,true);old_velocity.observe(origin);
+  EXPECT_THROW(old_velocity.observe(auxiliary_ok),std::runtime_error);
+  auto auxiliary_bad=shifted(.01,.001,.0048);
+  detail::LinearRecoveryObservation excessive_fine(geometry,true,true,true);excessive_fine.observe(origin);
+  EXPECT_THROW(excessive_fine.observe(auxiliary_bad),std::runtime_error);
+  auto bad_speed=origin;bad_speed.feedback.velocity[4]=.301;
+  detail::LinearRecoveryObservation excessive_velocity(geometry,true,true,true);
+  EXPECT_THROW(excessive_velocity.observe(bad_speed),std::runtime_error);
+  EXPECT_THROW((detail::LinearRecoveryObservation(geometry,true,false,true)),std::invalid_argument);
+
+
+}
+
+TEST(PiperXDriverCppTest, AnalyticVelocityEncodingPreservesDampingDemandWithinTorqueResolution) {
+  for(double velocity : {-.5,-.35001,-.02198,-.001,0.,.001,.02198,.35001,.5})
+    for(double damping : {0.,.277,1.15,2.5,24.5,27.95085}) {
+      MitTarget cmd;cmd.position.fill(.123456);cmd.velocity.fill(velocity);
+      cmd.kp.fill(240.);cmd.kd.fill(damping);cmd.torque.fill(.073);
+      const auto old=encode_mit_command(cmd);cmd.direct_analytic_velocity=true;
+      const auto frames=encode_mit_command(cmd);
+      for(size_t j=0;j<6;++j) {
+        const auto & f=frames[j].data;
+        for(size_t k=0;k<6;++k) EXPECT_EQ(f[k],old[j].data[k]);
+        EXPECT_EQ(f[6]&0xf0,old[j].data[6]&0xf0);
+        const double v=((f[2]<<4)|(f[3]>>4))*90./4095.-45.;
+        const double kd=(((f[5]<<4)|(f[6]>>4))*10./4095.-5.)*MIT_GAIN_SCALE[j];
+        const double torque=(((f[6]&15)<<8)|f[7])*32./4095.-16.;
+        const double wanted=.073+std::min(damping,5.*MIT_GAIN_SCALE[j])*velocity;
+        EXPECT_NEAR(torque*JOINT_TORQUE_C[j]+kd*v,wanted,32.*JOINT_TORQUE_C[j]/4095.+1e-10);
+      }
+    }
+}
+
+TEST(PiperXDriverCppTest, AnalyticVelocityEncodingClampsAndDoesNotCompensateOutsideVelocityRange) {
+  MitTarget cmd;cmd.direct_analytic_velocity=true;cmd.velocity.fill(60.);cmd.kd.fill(.02);
+  auto high=encode_mit_command(cmd);cmd.velocity.fill(45.);auto edge=encode_mit_command(cmd);
+  for(size_t j=0;j<6;++j) EXPECT_EQ(high[j].data,edge[j].data);
+  cmd.velocity[3]=std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(encode_mit_command(cmd),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, AnalyticWireVelocityTimeoutAndShutdownResetToExistingPositionHold) {
+  MockArm arm;double now=0.;
+  arm.motor_position_=Vec6{{0.,.5,-.5,0.,0.,0.}};arm.motor_ages_.fill(0.);
+  Controller ctrl(arm,[&]{return now;},std::nullopt,0.,std::nullopt,0.,std::nullopt,
+    .05,.02,5.,0.,.08,3.,0.,Vec6{{500,500,500,240,45,36}},Vec6{{8,28,24.5,2.5,1.15,.277}});
+  ctrl.position_hold_on_timeout=true;ctrl.mit_velocity_reference_only=true;ctrl.start_mit();
+  auto cmd=*ctrl.mit_target;cmd.velocity.fill(.1);cmd.torque.fill(.073);
+  ctrl.mit(cmd);ctrl.watchdog(false);EXPECT_EQ(arm.mit_out_->velocity,Vec6{});
+  cmd.direct_analytic_velocity=true;now+=.01;ctrl.mit(cmd);ctrl.watchdog(false);
+  ASSERT_TRUE(arm.mit_out_->direct_analytic_velocity);EXPECT_EQ(arm.mit_out_->velocity,cmd.velocity);
+  const auto held=cmd.position;now+=.3;ctrl.watchdog(false);
+  EXPECT_FALSE(ctrl.mit_target->direct_analytic_velocity);EXPECT_FALSE(arm.mit_out_->direct_analytic_velocity);
+  EXPECT_EQ(arm.mit_out_->velocity,Vec6{});EXPECT_EQ(ctrl.mit_target->position,held);
+  now+=.01;ctrl.mit(cmd);ctrl.watchdog(false);EXPECT_TRUE(ctrl.shutdown_hold());
+  EXPECT_FALSE(ctrl.mit_target->direct_analytic_velocity);EXPECT_FALSE(arm.mit_out_->direct_analytic_velocity);
+  EXPECT_EQ(arm.mit_out_->velocity,Vec6{});EXPECT_EQ(ctrl.mit_target->torque,Vec6{});
+}
+
+}  // namespace piper_x_driver
+
+namespace piper_x_driver {
+
+TEST(PiperXDriverCppTest, GravityPositionAllocationConservesSupportAndCommandTorque) {
+  const Vec6 gains{{40.,40.,40.,96.,45.,36.}}, damping{{2.,2.,2.,1.5,1.15,.277}};
+  for (const double fraction : {0., .25, 1.}) {
+    MockArm arm; arm.pos_={{-.066,1.238,-1.055,1.322,.088,-.133,.02}};
+    arm.motor_position_=Vec6{{-.066,1.238,-1.055,1.322,.088,-.133}};arm.motor_ages_.fill(0.);
+    double now=0.; Vec6 allocation{{1.,1.,1.,fraction,1.,1.}};
+    Controller ctrl(arm,[&]{return now;},std::nullopt,1.,std::nullopt,0.,std::nullopt,
+      .05,.02,5.,0.,.08,3.,0.,gains,damping,DEFAULT_JOINT_STIFFNESS_LIMITS,allocation);
+    EXPECT_TRUE(arm.calls.empty());
+    EXPECT_EQ(ctrl.gravity_position_fraction(),allocation);
+    ctrl.position_hold_on_timeout=true;
+    ctrl.start_mit();
+    MitTarget cmd; cmd.kp=gains;cmd.kd=damping;
+    for (size_t j=0;j<6;++j) cmd.position[j]=arm.pos_[j];
+    cmd.torque[3]=.3;
+    now+=.005;ctrl.mit(cmd);ctrl.watchdog(false);
+    ASSERT_TRUE(arm.mit_out_.has_value());
+    auto check=[&](const MitTarget & output,const Vec6 & nominal,const Vec6 & torque) {
+      for(size_t j=0;j<6;++j) {
+        EXPECT_NEAR(output.position[j]-nominal[j],output.gravity_offset[j],1e-12);
+        EXPECT_NEAR(output.gravity_offset[j]*output.kp[j]+output.torque[j],ctrl.gravity[j]+torque[j],1e-12);
+      }
+    };
+    check(*arm.mit_out_,cmd.position,cmd.torque);
+    EXPECT_GT(std::abs(ctrl.gravity[3]),.01);
+    EXPECT_NEAR(arm.mit_out_->gravity_offset[3],fraction*ctrl.gravity[3]/gains[3],1e-12);
+    if(fraction==0.) EXPECT_DOUBLE_EQ(arm.mit_out_->position[3],cmd.position[3]);
+    // Explicit shutdown retains gravity support, clears the diagnostic force,
+    // and does not silently revert allocation while holding.
+    EXPECT_TRUE(ctrl.shutdown_hold());
+    ASSERT_TRUE(arm.mit_out_.has_value());
+    for(size_t j=0;j<6;++j)
+      EXPECT_NEAR(arm.mit_out_->gravity_offset[j]*arm.mit_out_->kp[j]+arm.mit_out_->torque[j],ctrl.gravity[j],1e-12);
+    EXPECT_EQ(ctrl.gravity_position_fraction(),allocation);
+  }
+}
+
+TEST(PiperXDriverCppTest, GravityPositionAllocationFallbackAndOffsetClippingConserveTorque) {
+  MockArm arm;double now=0.;Vec6 gains{{.1,.1,.1,.1,.1,.1}},damping{{1.,1.,1.,1.,1.,1.}};
+  Vec6 allocation{{.5,.5,.5,.5,.5,.5}};
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1.,std::nullopt,0.,std::nullopt,
+    .05,.02,5.,0.,.08,3.,0.,gains,damping,DEFAULT_JOINT_STIFFNESS_LIMITS,allocation);
+  ctrl.start_mit();
+  for(const double kp : {0.,2.}) {
+    MitTarget cmd;cmd.kp.fill(kp);cmd.kd=damping;
+    for(size_t j=0;j<6;++j)cmd.position[j]=arm.pos_[j];
+    now+=.005;ctrl.mit(cmd);ctrl.watchdog(false);
+    ASSERT_TRUE(arm.mit_out_.has_value());
+    for(size_t j=0;j<6;++j) {
+      const auto & out=*arm.mit_out_;
+      EXPECT_LE(std::abs(out.gravity_offset[j]),1.);
+      EXPECT_NEAR(out.gravity_offset[j]*out.kp[j]+out.torque[j],ctrl.gravity[j],1e-12);
+      if(kp==0.) EXPECT_DOUBLE_EQ(out.gravity_offset[j],0.);
+    }
+  }
+}
+
+TEST(PiperXDriverCppTest, GravityPositionAllocationRejectsInvalidBeforeAnyBackendCall) {
+  for(const double invalid : {-0.01,1.01,std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity()}) {
+    MockArm arm;Vec6 allocation{{1.,1.,1.,invalid,1.,1.}}, gains{{10.,10.,10.,10.,10.,10.}};
+    EXPECT_THROW((Controller(arm,[]{return 0.;},std::nullopt,1.,std::nullopt,0.,std::nullopt,
+      .05,.02,5.,0.,.08,3.,0.,gains,gains,DEFAULT_JOINT_STIFFNESS_LIMITS,allocation)),std::invalid_argument);
+    EXPECT_TRUE(arm.calls.empty());
+  }
+}
+
+}  // namespace piper_x_driver
+
+TEST(PiperXDriverCppTest, LowKiFineRecoveryKeepsCombinedBudgetAndCannotAuthorizeAdoption) {
+  using namespace piper_x_driver;
+  auto geometry=std::make_shared<const detail::JointHoldGeometry>(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  EXPECT_THROW(detail::JointHoldObservation(1,geometry,true),std::invalid_argument);
+  MockArm arm;arm.stream_mode_=5;arm.motor_ages_.fill(.005);arm.power(true,.02);
+  arm.motor_position_=Vec6{{-.067,1.237,-1.054,1.320,.084,-.131}};
+  for(size_t i=0;i<6;++i)arm.pos_[i]=(*arm.motor_position_)[i]+.002;
+  arm.status_.mode_feedback=5;const auto initial=arm.pos_;
+  detail::JointHoldObservation normal(5,geometry),recovery(5,geometry,true);
+  for(int n=0;n<=13;++n) {
+    arm.motor_stamps_.fill(100.+n*.01);arm.pos_[3]=initial[3]+(n%2)*.002094395;
+    recovery.observe(arm.snapshot(),1.+n*.01);
+    if(n==0)normal.observe(arm.snapshot(),1.);
+    if(n==1)EXPECT_THROW(normal.observe(arm.snapshot(),1.01),std::invalid_argument);
+  }
+  ASSERT_TRUE(recovery.complete());double now=1.13;
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1.,std::nullopt,0.,std::nullopt,
+    .05,.02,5.,0.,.08,3.,0.,Vec6{{17,16,15,4,3,3}},Vec6{{6,6,3,.6,.4,.1}});
+  EXPECT_THROW(ctrl.adopt_bounded_joint_hold(recovery),std::invalid_argument);
+  // J4 is under its 3mrad span, but its full fine TCP box exceeds .75mm.
+  arm.pos_[3]=initial[3]+.00295;arm.motor_stamps_.fill(100.14);
+  EXPECT_THROW(recovery.observe(arm.snapshot(),1.14),std::invalid_argument);
+  EXPECT_FALSE(recovery.complete());
+  arm.pos_=initial;
+  EXPECT_THROW(recovery.observe(arm.snapshot(),1.15),std::invalid_argument);
+  detail::JointHoldObservation other_axis(5,geometry,true);arm.motor_stamps_.fill(101.);
+  other_axis.observe(arm.snapshot(),2.);arm.pos_[4]+=.00006;arm.motor_stamps_.fill(101.01);
+  EXPECT_THROW(other_axis.observe(arm.snapshot(),2.01),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, Pp625MaintenanceProofCannotAuthorizeMotionAdoption) {
+  using namespace piper_x_driver;
+  auto geometry=std::make_shared<const detail::JointHoldGeometry>(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  EXPECT_THROW(detail::JointHoldObservation(1,geometry,false,true),std::invalid_argument);
+  EXPECT_THROW(detail::JointHoldObservation(5,geometry,true,true),std::invalid_argument);
+  MockArm arm;arm.stream_mode_=5;arm.motor_ages_.fill(.005);arm.power(true,.02);
+  arm.motor_position_=Vec6{{-.052,1.452,-1.252,1.309,.086,-.117}};
+  for(size_t i=0;i<6;++i)arm.pos_[i]=(*arm.motor_position_)[i]+.002;
+  arm.status_.mode_feedback=5;
+  detail::JointHoldObservation recovery(5,geometry,false,true);
+  for(int n=0;n<=13;++n) {
+    arm.motor_stamps_.fill(100.+n*.01);
+    recovery.observe(arm.snapshot(),1.+n*.01);
+  }
+  ASSERT_TRUE(recovery.complete());ASSERT_TRUE(recovery.pp_restoration());double now=1.13;
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1.,std::nullopt,0.,std::nullopt,
+    .05,.02,5.,0.,.08,3.,0.,Vec6{{17,16,15,4,3,3}},Vec6{{6,6,3,.6,.4,.1}});
+  EXPECT_THROW(ctrl.adopt_bounded_joint_hold(recovery),std::invalid_argument);
+}
+
+TEST(PiperXDriverCppTest, Ki900RecoveryProofCannotAuthorizeMotionAndKeepsSpatialBudget) {
+  using namespace piper_x_driver;
+  auto geometry=std::make_shared<const detail::JointHoldGeometry>(load_arm_chain_model(),Vec3{{-.0022,-.034,.155}});
+  EXPECT_THROW(detail::JointHoldObservation(5,geometry,false,false,true),std::invalid_argument);
+  EXPECT_THROW(detail::JointHoldObservation(5,geometry,true,true,true),std::invalid_argument);
+  MockArm arm;arm.stream_mode_=5;arm.motor_ages_.fill(.005);arm.power(true,.02);
+  arm.motor_position_=Vec6{{-.062,1.235,-1.04,1.297,.08,-.127}};
+  for(size_t i=0;i<6;++i)arm.pos_[i]=(*arm.motor_position_)[i]+.002;
+  arm.status_.mode_feedback=5;const auto initial=arm.pos_;
+  detail::JointHoldObservation recovery(5,geometry,true,false,true);
+  for(int n=0;n<=13;++n) {
+    arm.motor_stamps_.fill(100.+n*.01);arm.pos_[3]=initial[3]+(n%2)*.002;
+    recovery.observe(arm.snapshot(),1.+n*.01);
+  }
+  ASSERT_TRUE(recovery.complete());ASSERT_TRUE(recovery.low_ki_restoration());double now=1.13;
+  Controller ctrl(arm,[&]{return now;},std::nullopt,1.,std::nullopt,0.,std::nullopt,
+    .05,.02,5.,0.,.08,3.,0.,Vec6{{17,16,15,4,3,3}},Vec6{{6,6,3,.6,.4,.1}});
+  EXPECT_THROW(ctrl.adopt_bounded_joint_hold(recovery),std::invalid_argument);
+  arm.pos_[3]=initial[3]+.00295;arm.motor_stamps_.fill(100.14);
+  EXPECT_THROW(recovery.observe(arm.snapshot(),1.14),std::invalid_argument);
+  EXPECT_FALSE(recovery.complete());
 }

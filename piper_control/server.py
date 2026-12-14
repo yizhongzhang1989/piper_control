@@ -167,6 +167,8 @@ class ServoPose(Request):
 class Frames(Request):
     tool: Pose | None = None
     reference: Pose | None = None
+    tcp: dict | None = None
+    revision: int | None = None
 
 
 class Gripper(Request):
@@ -360,6 +362,8 @@ def create_app(controller, ros_bridge=None, *, request_scope=control_scope, mana
 
     @app.post('/api/frames')
     def configure_frames(req: Frames):
+        if not getattr(controller, 'configuration_via_parameters', False):
+            raise RuntimeError('Configuration writes use ROS set_parameters_atomically; use the ROS dashboard or parameter client')
         return controller.configure_frames(**req.model_dump())
 
     @app.post('/api/gripper')
@@ -372,6 +376,8 @@ def create_app(controller, ros_bridge=None, *, request_scope=control_scope, mana
 
     @app.post('/api/settings')
     def configure_settings(req: Settings):
+        if not getattr(controller, 'configuration_via_parameters', False):
+            raise RuntimeError('Configuration writes use ROS set_parameters_atomically; use the ROS dashboard or parameter client')
         return controller.configure_settings(**req.model_dump())
 
     @app.post('/api/settings/save')
@@ -384,6 +390,8 @@ def create_app(controller, ros_bridge=None, *, request_scope=control_scope, mana
 
     @app.post('/api/settings/restore')
     def restore_settings(req: Profile):
+        if not getattr(controller, 'configuration_via_parameters', False):
+            raise RuntimeError('Configuration writes use ROS set_parameters_atomically; use the ROS dashboard or parameter client')
         return controller.restore_settings(**req.model_dump())
 
     @app.get('/api/calibration')

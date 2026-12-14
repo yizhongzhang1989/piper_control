@@ -40,7 +40,7 @@ def create_dashboard(namespace="/piper"):
     @app.get("/robot/model.urdf")
     def model():
         information = proxy.info()
-        effector = information.get("end_effector", "gripper_with_wrench")
+        effector = information.get("end_effector", "gripper")
         if effector not in {"bare", "gripper", "gripper_with_wrench", "teaching_handle"}:
             raise ValueError("unsupported Piper model")
         if information.get("model_calibration"):

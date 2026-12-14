@@ -271,7 +271,7 @@ ArmConfig FleetConfig::load_arm(
     "id", "name", "namespace", "can_port", "end_effector", "gravity_scale", "mounting",
     "kp", "kd", "s_a", "friction_scale", "friction_config", "gravity_config",
     "friction_error_epsilon", "friction_velocity_epsilon", "target_velocity_cutoff_hz",
-    "adaptive_stiffness_b", "adaptive_stiffness_power", "offset_ramp_s"
+    "adaptive_stiffness_b", "adaptive_stiffness_power", "offset_ramp_s", "tcp"
   };
   static const std::set<std::string> required_base_keys = {
     "id", "name", "namespace", "can_port", "end_effector", "gravity_scale", "mounting"
@@ -293,6 +293,12 @@ ArmConfig FleetConfig::load_arm(
     if (!raw[req]) {
       throw std::invalid_argument("Invalid arm configuration fields");
     }
+  }
+  // TCP definitions belong to the application model, which validates their
+  // schema before launch. Sharing that configuration must not change native
+  // motor gains, zero offsets or activation. Preserve the map on save_arm().
+  if (raw["tcp"] && !raw["tcp"].IsMap()) {
+    throw std::invalid_argument("tcp application configuration must be a mapping");
   }
   if (!raw["kp"]) {
     throw std::invalid_argument("kp requires 6 values");

@@ -1,4 +1,7 @@
 #include "piper_x_driver/can_protocol.hpp"
+#include "piper_x_driver/controller.hpp"
+
+#include <stdexcept>
 
 #include <algorithm>
 #include <cmath>
@@ -107,7 +110,9 @@ RawCanFrame encode_mit_joint_wire(
   return f;
 }
 
-std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) noexcept {
+std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) {
+  if (command.position_quantization_compensation_mask > 0x3f)
+    throw std::invalid_argument("Position quantization compensation mask exceeds six axes");
   std::array<RawCanFrame, 6> frames{};
   for (int i = 0; i < 6; ++i) {
     const double scale = MIT_GAIN_SCALE[i];
@@ -140,6 +145,29 @@ std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) noexcep
       }
     }
     const double kd_wire = std::clamp(kd / scale, 0.0, 5.0);
+    const double compensation = (command.position_quantization_compensation_mask & (1u << i))
+      ? command.position_quantization_compensation_scale : 0.;
+    if (std::isfinite(compensation) && compensation > 0.0 && compensation <= 1.0) {
+      // Compensate only encoding loss inside the existing position range. Never
+      // turn a clamped, out-of-range position request into extra torque.
+      const double bounded_position = std::clamp(position, -12.5, 12.5);
+      const double encoded_position =
+        float_to_uint(bounded_position, -12.5, 12.5, 16) * 25.0 / 65535.0 - 12.5;
+      const double realized_kp = scale *
+        float_to_uint(std::clamp(kp_wire, 0.0, 500.0), 0.0, 500.0, 12) * 500.0 / 4095.0;
+      const double loss = std::clamp(bounded_position - encoded_position, 0.0, 25.0 / 65535.0);
+      torque += compensation * realized_kp * loss;
+    }
+    if (command.direct_analytic_velocity) {
+      if (!std::isfinite(command.velocity[i]) || !std::isfinite(kd))
+        throw std::invalid_argument("Nonfinite analytic MIT velocity encoding");
+      const double bounded_velocity = std::clamp(command.velocity[i], -45., 45.);
+      const double decoded_velocity = float_to_uint(bounded_velocity, -45., 45., 12) * 90. / 4095. - 45.;
+      const double decoded_kd = (float_to_uint(kd_wire, -5., 5., 12) * 10. / 4095. - 5.) * scale;
+      // Keep the requested joint damping feedforward, compensating both wire
+      // quantizers. Do not turn an out-of-range velocity into extra force.
+      torque += std::clamp(kd, 0., 5.*scale) * bounded_velocity - decoded_kd * decoded_velocity;
+    }
     frames[i] = encode_mit_joint_wire(
       i + 1, position, command.velocity[i], kp_wire, kd_wire, torque);
   }
@@ -293,12 +321,28 @@ std::array<RawCanFrame, 3> encode_end_pose_ctrl(const Vec6 & pose_xyz_rpy) noexc
   return out;
 }
 
+std::array<RawCanFrame, 6> encode_cpv_position(const Vec6 & joints_rad) {
+  std::array<RawCanFrame, 6> result{};
+  for (size_t i = 0; i < 6; ++i) {
+    const double q = joints_rad[i];
+    if (!std::isfinite(q) || q < SLIDER_LOWER[i] || q > SLIDER_UPPER[i])
+      throw std::invalid_argument("CPV position must be finite and within joint limits");
+    auto & frame = result[i];
+    frame.can_id = 0x181 + i; frame.dlc = 7;
+    frame.data[0] = 'w'; frame.data[1] = 'p'; frame.data[2] = 'o';
+    const double sign = (i == 3 || i == 4) ? -1. : 1.;
+    put_be32(frame.data.data() + 3,
+      static_cast<int32_t>(round_ties_to_even(sign * q * kRad2Deg * 1e3)));
+  }
+  return result;
+}
+
 std::array<RawCanFrame, 5> encode_joint_move_batch(
-  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode) noexcept
+  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode, bool direct_response) noexcept
 {
   std::array<RawCanFrame, 5> batch{};
   batch[0] = encode_mode_ctrl(1, 255, speed_percent, cached_mit_mode);
-  batch[1] = encode_mode_ctrl(1, 1, speed_percent, 0x00);
+  batch[1] = encode_mode_ctrl(1, 1, speed_percent, direct_response ? 0xAD : 0x00);
   const auto target = encode_joint_ctrl(joints_rad);
   batch[2] = target[0];
   batch[3] = target[1];
@@ -306,12 +350,12 @@ std::array<RawCanFrame, 5> encode_joint_move_batch(
   return batch;
 }
 
-std::array<RawCanFrame, 8> encode_joint_hold_entry_batch(
-  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t cached_mit_mode) noexcept
+std::array<RawCanFrame, 7> encode_joint_hold_entry_batch(
+  const Vec6 & joints_rad, uint8_t speed_percent, uint8_t /*cached_mit_mode*/, bool direct_response) noexcept
 {
   const auto target = encode_joint_ctrl(joints_rad);
-  const auto command = encode_joint_move_batch(joints_rad, speed_percent, cached_mit_mode);
-  return {{target[0], target[1], target[2], command[0], command[1],
+  const auto selector = encode_mode_ctrl(1, 1, speed_percent, direct_response ? 0xAD : 0);
+  return {{target[0], target[1], target[2], selector,
            target[0], target[1], target[2]}};
 }
 

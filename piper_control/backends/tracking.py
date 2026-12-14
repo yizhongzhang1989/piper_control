@@ -86,7 +86,7 @@ class ReferenceFeedforward:
             from piper_control.model import RobotModel
             from .dynamics import DynamicsFeedforward
             self.dynamics = DynamicsFeedforward(
-                RobotModel(end_effector=arm_config.get('end_effector', 'gripper_with_wrench')),
+                RobotModel(end_effector=arm_config.get('end_effector', 'gripper')),
                 **settings['dynamics'])
 
     def evaluate(self, target, velocity, state, sample, kp, kd, dt=.005, reference=None):

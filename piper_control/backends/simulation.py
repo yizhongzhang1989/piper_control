@@ -44,7 +44,7 @@ class SimulationBackend(BulletModel):
         self._p = bullet
         self.config_path = Path(arm_config).expanduser().resolve() if arm_config else None
         self.config = yaml.safe_load(self.config_path.read_text()) if self.config_path else {}
-        self.model = model or RobotModel(end_effector=self.config.get("end_effector", "gripper_with_wrench"))
+        self.model = model or RobotModel(end_effector=self.config.get("end_effector", "gripper"), tcp_config=self.config.get("tcp"))
         if self.config.get("end_effector", self.model.end_effector) != self.model.end_effector:
             raise ValueError("simulation arm config and model end effectors must match")
         self.kp = finite_vector(kp if kp is not None else self.config.get("kp", [17, 16, 15, 4, 3, 3]), 6, "kp")

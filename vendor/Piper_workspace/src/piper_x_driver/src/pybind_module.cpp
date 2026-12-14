@@ -1,6 +1,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <cmath>
 
 #include "piper_x_driver/can_protocol.hpp"
 #include "piper_x_driver/controller.hpp"
@@ -8,6 +9,7 @@
 #include "piper_x_driver/friction.hpp"
 #include "piper_x_driver/gravity.hpp"
 #include "piper_x_driver/terminal.hpp"
+#include "piper_x_driver/socketcan_arm.hpp"
 
 namespace py = pybind11;
 using namespace piper_x_driver;
@@ -138,6 +140,109 @@ PYBIND11_MODULE(_core, m) {
   m.doc() = "Native C++ kinematics, gravity/friction dynamics, and CAN protocol core for PiPER-X.";
   m.attr("MIT_GAIN_SCALE") = vec6_to_tuple(MIT_GAIN_SCALE);
   m.attr("JOINT_TORQUE_C") = vec6_to_tuple(JOINT_TORQUE_C);
+
+  auto change_cpv_parameter=[](const std::string & channel, int joint, const std::string & parameter,
+      double expected, double requested, const std::string & urdf, const py::sequence & tool,
+      bool low_ki_restoration = false, bool pp_restoration = false) {
+    if(parameter=="vv") validate_cpv_profile_velocity_change(joint,expected,requested);
+    else if(parameter=="ac" || parameter=="dc") validate_cpv_profile_acceleration_change(parameter,joint,expected,requested);
+    else validate_cpv_gain_change(parameter,joint,expected,requested);
+    if (urdf.empty() || py::len(tool)!=3) throw py::value_error("Explicit model and three-value tool required");
+    auto geometry=std::make_shared<const detail::JointHoldGeometry>(
+      load_arm_chain_model(urdf),seq_to_vec3(tool,"tool"));
+    CpvKiTransactionResult result;
+    { py::gil_scoped_release release;
+      SocketCanArm arm(channel,SocketCanArm::Access::Control,false,true);
+      result=pp_restoration ? (parameter=="kp" ? (expected==1.56 ? arm.reduce_cpv_j4_kp156_held(geometry) : arm.restore_cpv_j4_kp195_held(geometry)) : arm.restore_cpv_j4_pp625_held(geometry)) : low_ki_restoration ? (expected==9. ? arm.restore_cpv_j4_ki900_held(geometry) : arm.restore_cpv_j4_low_ki_held(geometry))
+        : parameter=="vv" ? arm.set_cpv_profile_velocity_held(joint,expected,requested,geometry)
+        : (parameter=="ac" || parameter=="dc") ? arm.set_cpv_profile_acceleration_held(joint,parameter,expected,requested,geometry)
+        : arm.tune_cpv_gain_held(joint,parameter,expected,requested,geometry);
+      arm.close();
+    }
+    py::dict out;
+    out["parameter"]=parameter;out["success"]=result.success;out["error"]=result.error;
+    out["write_attempted"]=result.write_attempted;out["tx_confirmed"]=result.tx_confirmed;
+    out["acknowledged"]=result.acknowledged;out["readback_confirmed"]=result.readback_confirmed;
+    out["post_hold_confirmed"]=result.post_hold_confirmed;
+    out["low_ki_restoration"]=result.low_ki_restoration;
+    out["pp_restoration"]=result.pp_restoration;out["kp_restoration"]=result.kp_restoration;out["context_ki_raw"]=result.context_ki_raw;
+    out["context_pp_raw"]=result.context_pp_raw;out["context_kp_raw"]=result.context_kp_raw;
+    out["before_raw"]=result.before_raw;out["requested_raw"]=result.requested_raw;
+    out["after_raw"]=result.after_raw;out["write_time"]=result.write_time;
+    auto feedback=[](const std::optional<Feedback> & sample,double stamp) {
+      py::dict d;if(!sample)return d;const auto & f=*sample;
+      d["snapshot_unix"]=stamp;d["component_age_s"]=f.age;d["motor_age_s"]=f.motor_age;
+      d["motor_kernel_stamps"]=f.motor_stamp;d["has_velocity_torque"]=f.has_velocity_torque;
+      d["motor_position"]=f.motor_position;d["firmware_position"]=f.position;
+      d["velocity"]=f.velocity;d["enabled"]=f.enabled;
+      d["physical_teach_active"]=f.physical_teach_active;
+      d["physical_teach_pending"]=f.physical_teach_pending;
+      d["physical_teach_generation"]=f.physical_teach_generation;
+      if(f.status) {py::dict status;status["ctrl_mode"]=f.status->ctrl_mode;
+        status["mode_feedback"]=f.status->mode_feedback;status["arm_status"]=f.status->arm_status;
+        status["motion_status"]=f.status->motion_status;status["teach_status"]=f.status->teach_status;
+        status["err_code"]=f.status->err_code;d["status"]=status;}
+      return d;
+    };
+    out["phase"]=result.phase;out["initial_wait_s"]=result.initial_wait_s;
+    out["initial_feedback"]=feedback(result.initial_feedback,result.initial_snapshot_time);
+    out["last_feedback"]=feedback(result.last_feedback,result.last_snapshot_time);
+
+    return out;
+  };
+  auto tune_cpv_gain=[change_cpv_parameter](const std::string & channel,int joint,
+      const std::string & parameter,double expected,double requested,
+      const std::string & urdf,const py::sequence & tool) {
+    validate_cpv_gain_change(parameter,joint,expected,requested);
+    return change_cpv_parameter(channel,joint,parameter,expected,requested,urdf,tool);
+  };
+  m.def("set_cpv_profile_velocity_held",[change_cpv_parameter](const std::string & channel,int joint,
+      double expected,double requested,const std::string & urdf,const py::sequence & tool) {
+    return change_cpv_parameter(channel,joint,"vv",expected,requested,urdf,tool);
+  },py::arg("channel"),py::arg("joint"),py::arg("expected_value"),
+    py::arg("requested_value"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("tune_cpv_gain_held",tune_cpv_gain,
+    py::arg("channel"),py::arg("joint"),py::arg("parameter"),py::arg("expected_value"),
+    py::arg("requested_value"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("restore_cpv_j4_kp195_held",[change_cpv_parameter](const std::string & channel,
+      const std::string & urdf,const py::sequence & tool) {
+    return change_cpv_parameter(channel,4,"kp",1.95,1.56,urdf,tool,false,true);
+  },py::arg("channel"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("reduce_cpv_j4_kp156_held",[change_cpv_parameter](const std::string & channel,
+      const std::string & urdf,const py::sequence & tool) {
+    return change_cpv_parameter(channel,4,"kp",1.56,1.25,urdf,tool,false,true);
+  },py::arg("channel"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("restore_cpv_j4_pp625_held",[change_cpv_parameter](const std::string & channel,
+      const std::string & urdf,const py::sequence & tool) {
+    return change_cpv_parameter(channel,4,"pp",6.25,5.,urdf,tool,false,true);
+  },py::arg("channel"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("restore_cpv_j4_ki900_held",[change_cpv_parameter](const std::string & channel,
+      const std::string & urdf,const py::sequence & tool) {
+    return change_cpv_parameter(channel,4,"ki",9.,11.25,urdf,tool,true);
+  },py::arg("channel"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("restore_cpv_j4_low_ki_held",[change_cpv_parameter](const std::string & channel,
+      const std::string & urdf,const py::sequence & tool) {
+    return change_cpv_parameter(channel,4,"ki",11.25,15.,urdf,tool,true);
+  },py::arg("channel"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("set_cpv_profile_acceleration_held",[change_cpv_parameter](const std::string & channel,int joint,
+      const std::string & parameter,double expected,double requested,
+      const std::string & urdf,const py::sequence & tool) {
+    validate_cpv_profile_acceleration_change(parameter,joint,expected,requested);
+    return change_cpv_parameter(channel,joint,parameter,expected,requested,urdf,tool);
+  },py::arg("channel"),py::arg("joint"),py::arg("parameter"),py::arg("expected_value"),
+    py::arg("requested_value"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("tune_cpv_velocity_gain_held",[tune_cpv_gain](const std::string & channel,int joint,
+      const std::string & parameter,double expected,double requested,
+      const std::string & urdf,const py::sequence & tool) {
+    validate_cpv_velocity_gain_change(parameter,joint,expected,requested);
+    return tune_cpv_gain(channel,joint,parameter,expected,requested,urdf,tool);
+  },py::arg("channel"),py::arg("joint"),py::arg("parameter"),py::arg("expected_value"),
+    py::arg("requested_value"),py::arg("model_urdf"),py::arg("tool_offset"));
+  m.def("tune_cpv_ki_held", [tune_cpv_gain](const std::string & channel,int joint,
+      double expected,double requested,const std::string & urdf,const py::sequence & tool) {
+    return tune_cpv_gain(channel,joint,"ki",expected,requested,urdf,tool);
+  },py::arg("channel"),py::arg("joint"),py::arg("expected_ki"),py::arg("requested_ki"),
+    py::arg("model_urdf"),py::arg("tool_offset"));
 
   py::class_<MitShadow>(m, "MitShadow")
     .def(py::init<const std::string &, const std::string &, const std::map<std::string, double> &>(),
@@ -404,7 +509,9 @@ PYBIND11_MODULE(_core, m) {
        const py::sequence & kp,
        const py::sequence & kd,
        const py::sequence & torque,
-       const py::sequence & gravity_offset)
+       const py::sequence & gravity_offset,
+       double position_quantization_compensation_scale,
+       unsigned position_quantization_compensation_mask)
     {
       MitTarget cmd;
       cmd.position = seq_to_vec6(pos, "position");
@@ -413,6 +520,13 @@ PYBIND11_MODULE(_core, m) {
       cmd.kd = seq_to_vec6(kd, "kd");
       cmd.torque = seq_to_vec6(torque, "torque");
       cmd.gravity_offset = seq_to_vec6(gravity_offset, "gravity_offset");
+      if (!std::isfinite(position_quantization_compensation_scale) ||
+          position_quantization_compensation_scale < 0.0 || position_quantization_compensation_scale > 1.0)
+        throw std::invalid_argument("Position quantization compensation scale must be in [0,1]");
+      cmd.position_quantization_compensation_scale = position_quantization_compensation_scale;
+      if (position_quantization_compensation_mask > 0x3f)
+        throw std::invalid_argument("Position quantization compensation mask exceeds six axes");
+      cmd.position_quantization_compensation_mask = position_quantization_compensation_mask;
       const auto frames = encode_mit_command(cmd);
       py::list out;
       for (const auto & f : frames) {
@@ -425,7 +539,9 @@ PYBIND11_MODULE(_core, m) {
     py::arg("kp"),
     py::arg("kd"),
     py::arg("torque"),
-    py::arg("gravity_offset") = py::make_tuple(0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+    py::arg("gravity_offset") = py::make_tuple(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    py::arg("position_quantization_compensation_scale") = 0.0,
+    py::arg("position_quantization_compensation_mask") = 0x3f);
 
   m.def(
     "encode_joint_ctrl",

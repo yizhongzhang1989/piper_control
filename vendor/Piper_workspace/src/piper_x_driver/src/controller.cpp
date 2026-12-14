@@ -1,3 +1,4 @@
+#include "piper_x_driver/reference_friction.hpp"
 #include "piper_x_driver/controller.hpp"
 
 #include <Eigen/Dense>
@@ -7,11 +8,26 @@
 #include <stdexcept>
 #include <thread>
 #include <chrono>
+#include <iomanip>
+#include <limits>
+#include <sstream>
 
 namespace piper_x_driver {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+// Decimal motor positions and the configured lead are independently rounded
+// doubles. Allow only subtraction roundoff, not additional physical lead.
+bool exceeds_joint_lead(double target, double measured, double limit) {
+  const auto ulp = [](double value) {
+    value = std::abs(value);
+    return std::nextafter(value, std::numeric_limits<double>::infinity()) - value;
+  };
+  const double tolerance = std::min(1e-12,
+    2. * std::max({ulp(target), ulp(measured), ulp(limit)}));
+  return std::abs(target - measured) > limit + tolerance;
+}
 
 double raised(double value, double power) noexcept {
   if (power == 1.0) return value;
@@ -26,18 +42,31 @@ bool is_valid_mode(const std::string & m) {
          m == "joint_stream" || m == "joint_stream_hold";
 }
 
-bool joint_feedback_ready(const Feedback & sample) {
+bool joint_feedback_ready(const Feedback & sample, int expected_mode) {
   return sample.status.has_value() && fresh(sample.age, 0.2) &&
-    sample.status->ctrl_mode == 1 && sample.status->mode_feedback == 1 &&
+    sample.status->ctrl_mode == 1 && sample.status->mode_feedback == expected_mode &&
     sample.status->teach_status != 1;
 }
 
-void require_joint_stream_measurement(const Feedback & sample, bool stationary) {
+Vec6 joint_stream_measured_position(const Feedback & sample, bool motor_reference) {
+  Vec6 result{};
+  if (motor_reference) {
+    if (!sample.motor_position || !fresh(sample.motor_age, .05))
+      throw std::invalid_argument("CPV position requires fresh motor-coordinate feedback");
+    return *sample.motor_position;
+  }
+  if (!sample.position) throw std::invalid_argument("Joint position feedback missing");
+  std::copy_n(sample.position->begin(), 6, result.begin());
+  return result;
+}
+
+void require_joint_stream_measurement(const Feedback & sample, bool stationary, bool motor_reference) {
   if (!fresh(sample.age, 0.2) || !sample.position.has_value() || !sample.has_velocity_torque) {
     throw std::invalid_argument("Joint stream requires complete measured feedback within 0.2 seconds");
   }
+  const auto measured = joint_stream_measured_position(sample, motor_reference);
   for (size_t i = 0; i < 6; ++i) {
-    const double q = (*sample.position)[i];
+    const double q = measured[i];
     if (!std::isfinite(q) || q < SLIDER_LOWER[i] || q > SLIDER_UPPER[i] ||
         !std::isfinite(sample.velocity[i])) {
       throw std::invalid_argument("Joint stream requires finite in-range measured joints and velocities");
@@ -105,6 +134,14 @@ double RateMeter::hz(double now) noexcept {
   return std::round(((static_cast<double>(size_) - 1.0) / span) * 10.0) / 10.0;
 }
 
+void validate_joint_stiffness_limits(const Vec6 & limits) {
+  for (size_t i = 0; i < limits.size(); ++i) {
+    if (!std::isfinite(limits[i]) || limits[i] <= 0. ||
+        limits[i] > EXPERIMENTAL_JOINT_STIFFNESS_CEILINGS[i])
+      throw std::invalid_argument("Invalid per-joint stiffness limits");
+  }
+}
+
 Controller::Controller(
   ArmBackend & arm,
   std::function<double()> clock_fn,
@@ -121,13 +158,26 @@ Controller::Controller(
   double adapt_power,
   double ramp_s,
   const Vec6 & kp_in,
-  const Vec6 & kd_in)
+  const Vec6 & kd_in,
+  const Vec6 & stiffness_limits,
+  const Vec6 & gravity_position_fraction)
 : effector(std::move(eff)),
   gravity_model(std::move(g_model)),
   friction_model(std::move(f_model)),
   arm_(arm),
   clock_(std::move(clock_fn))
 {
+  validate_joint_stiffness_limits(stiffness_limits);
+  stiffness_limits_ = stiffness_limits;
+  for (const double value : gravity_position_fraction) {
+    if (!std::isfinite(value) || value < 0. || value > 1.)
+      throw std::invalid_argument("Gravity position fractions must be finite and in [0, 1]");
+  }
+  gravity_position_fraction_ = gravity_position_fraction;
+  check_finite_6(kp_in, "kp");
+  for (size_t i = 0; i < kp_in.size(); ++i)
+    if (kp_in[i] < 0. || kp_in[i] > stiffness_limits_[i])
+      throw std::invalid_argument("Initial stiffness exceeds configured joint limit");
   gravity_scale = bounded(g_scale, "gravity_scale", 0.0, 1.0);
   gravity_scale_applied = gravity_scale;
   friction_scale = bounded(f_scale, "friction_scale", 0.0, 1.0);
@@ -285,6 +335,7 @@ void Controller::power(bool enabled) {
 }
 
 void Controller::reset_dynamics_state(bool clear_compensation) {
+  set_reference_friction_velocity_attenuation(false);
   reset_wrench_estimation();
   target_velocity = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   target_hold_time_ = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
@@ -413,6 +464,8 @@ bool Controller::shutdown_hold() {
   }
   command.velocity.fill(0.);
   command.torque.fill(0.);
+  command.position_quantization_compensation_scale = 0.;
+  command.direct_analytic_velocity = false;
   cartesian_mit_target.reset();
   // Keep the existing motor position loop and compensation, never switch to
   // Leader/drag, power off, or enter the firmware joint-trajectory controller.
@@ -523,6 +576,17 @@ void Controller::initialize_verified_startup_hold() {
 }
 
 void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
+  set_mode_impl(next_mode, preload_mit, nullptr);
+}
+
+void Controller::adopt_bounded_joint_hold(const detail::JointHoldObservation & observation) {
+  if (observation.low_ki_restoration() || observation.pp_restoration())
+    throw std::invalid_argument("Maintenance observation cannot authorize motion adoption");
+  set_mode_impl("joint_stream", false, &observation);
+}
+
+void Controller::set_mode_impl(const std::string & next_mode, bool preload_mit,
+                              const detail::JointHoldObservation * observation) {
   require_no_physical_teach();
   if (!is_valid_mode(next_mode)) {
     throw std::invalid_argument("Unknown mode " + next_mode);
@@ -537,22 +601,67 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
   }
   if (next_mode == "joint_stream") {
     const Feedback sample = healthy();
-    require_joint_stream_measurement(sample, true);
+    if (observation) {
+      if (arm_.joint_stream_mode() != observation->expected_mode())
+        throw std::invalid_argument("Bounded position adoption cannot change the confirmed mode");
+      if (mode != "standby" && !(mode == "joint_stream" && joint_stream_latched && joint_stream_ever_ready))
+        throw std::invalid_argument("Bounded J adoption requires an inactive existing J holder");
+      observation->require_current(sample, clock_());
+    }
+    require_joint_stream_measurement(sample, observation == nullptr, arm_.joint_stream_mode() == 5);
+    // Explicit adoption by a new inactive owner may retain already confirmed
+    // CAN joint-position control. Do not detour through MIT just to establish
+    // local bookkeeping; startup itself never calls this transition.
+    // Follower-link initialization can leave control=0 while enabled motors
+    // retain their J hold (mode feedback=1). This idle state is not a foreign
+    // producer; the explicit preload/entry below reacquires CAN control.
+    const bool existing_joint_hold = sample.status &&
+      (sample.status->ctrl_mode == 0 || sample.status->ctrl_mode == 1) &&
+      sample.status->teach_status != 1 &&
+      (sample.status->mode_feedback == 1 ||
+       (sample.status->mode_feedback == 5 &&
+        (arm_.joint_stream_mode() == 5 || joint_stream_recover_cpv_mode)));
+    const bool adopt_joint_hold = mode == "standby" && !mit_target && !cartesian_mit_target &&
+      !joint_stream_target && existing_joint_hold &&
+      std::all_of(sample.enabled.begin(), sample.enabled.begin() + 6, [](bool value) { return value; });
+    // 0xff reports the last speed-only request, not the retained motion mode.
+    // Recovery requires an explicit opt-in and the same stationary measured
+    // preload/TX confirmation/new J acknowledgement as a normal handoff.
+    const bool recover_unchanged_hold = joint_stream_recover_unchanged_mode &&
+      mode == "standby" && !mit_target && !cartesian_mit_target && !joint_stream_target &&
+      sample.status && (sample.status->ctrl_mode == 0 || sample.status->ctrl_mode == 1) &&
+      sample.status->mode_feedback == 0xff && sample.status->teach_status != 1 &&
+      std::all_of(sample.enabled.begin(), sample.enabled.begin() + 6, [](bool value) { return value; });
     if (!((mode == "mit" && mit_feedback_ready(sample)) ||
-          (mode == "joint_stream" && joint_feedback_ready(sample)))) {
+          (mode == "joint_stream" && joint_feedback_ready(sample, arm_.joint_stream_mode())) || adopt_joint_hold || recover_unchanged_hold)) {
       throw std::invalid_argument("Joint stream entry requires confirmed MIT or joint stream control");
     }
     if (mode == "mit" &&
         (!position_hold_on_timeout || !mit_target.has_value() || cartesian_mit_target.has_value() ||
+         mit_target->position_quantization_compensation_scale != 0. ||
          std::any_of(mit_target->velocity.begin(), mit_target->velocity.end(), [](double v) { return v != 0; }) ||
          std::any_of(mit_target->torque.begin(), mit_target->torque.end(), [](double v) { return v != 0; }) ||
          std::any_of(mit_target->kp.begin(), mit_target->kp.end(), [](double v) { return v <= 0; }))) {
       throw std::invalid_argument("Joint stream entry requires a persistent stationary MIT position hold");
     }
-    Vec6 seed{};
-    for (size_t i = 0; i < 6; ++i) {
-      seed[i] = (*sample.position)[i];
+    if (observation && arm_.joint_stream_mode() == 5 && mode == "joint_stream" &&
+        joint_stream_ever_ready && joint_stream_target) {
+      // Same native CPV owner: retain the exact last actuator target. Resuming
+      // a held stream must not repeatedly reseed from quantized motor feedback.
+      const auto measured = joint_stream_measured_position(sample, true);
+      if (!std::isfinite(joint_stream_max_lead) || joint_stream_max_lead <= 0. || joint_stream_max_lead > .035)
+        throw std::invalid_argument("Invalid retained CPV target lead bound");
+      for (size_t i=0;i<6;++i) {
+        const double q=(*joint_stream_target)[i];
+        if (!std::isfinite(q) || q<SLIDER_LOWER[i] || q>SLIDER_UPPER[i] ||
+            exceeds_joint_lead(q, measured[i], joint_stream_max_lead))
+          throw std::invalid_argument("Retained CPV target exceeds current motor lead bound");
+      }
+      joint_stream_received=clock_(); joint_stream_started=clock_();
+      joint_stream_ready=true; joint_stream_latched=false; hold_reason.clear();
+      return;
     }
+    const Vec6 seed = joint_stream_measured_position(sample, arm_.joint_stream_mode() == 5);
     // Transport failures are not followed by a mode change or a retry. The
     // observable state remains latched until the caller explicitly recovers.
     joint_stream_target = seed;
@@ -580,16 +689,17 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
       throw std::invalid_argument("Fresh explicitly prepared MIT target required after joint stream");
     }
     if (next_mode == "mit" &&
-        (std::any_of(mit_target->velocity.begin(), mit_target->velocity.end(), [](double v) { return v != 0; }) ||
+        (mit_target->position_quantization_compensation_scale != 0. ||
+         std::any_of(mit_target->velocity.begin(), mit_target->velocity.end(), [](double v) { return v != 0; }) ||
          std::any_of(mit_target->torque.begin(), mit_target->torque.end(), [](double v) { return v != 0; }))) {
       throw std::invalid_argument("Joint stream exit requires a stationary MIT hold target");
     }
     if (next_mode == "mit") {
       const Feedback sample = healthy();
-      require_joint_stream_measurement(sample, true);
+      require_joint_stream_measurement(sample, true, arm_.joint_stream_mode() == 5);
       // Only a failed entry may still belong to the original MIT producer.
       // Once joint mode has been observed, never reclaim a later foreign mode.
-      if (!joint_feedback_ready(sample) &&
+      if (!joint_feedback_ready(sample, arm_.joint_stream_mode()) &&
           !(!joint_stream_ever_ready && mit_feedback_ready(sample))) {
         throw std::invalid_argument("Joint stream exit cannot override unconfirmed or foreign control");
       }
@@ -680,17 +790,35 @@ void Controller::joints(const Vec6 & position, uint8_t speed_percent) {
         throw std::invalid_argument("Joint stream entry expired before first command");
       }
       const Feedback sample = healthy();
-      require_joint_stream_measurement(sample, false);
-      if (!joint_feedback_ready(sample)) {
+      require_joint_stream_measurement(sample, false, arm_.joint_stream_mode() == 5);
+      if (!joint_feedback_ready(sample, arm_.joint_stream_mode())) {
         throw std::invalid_argument("Firmware has not acknowledged joint position control");
       }
-      if (speed_percent < 1 || speed_percent > 5) {
-        throw std::invalid_argument("Joint stream speed_percent must be in 1..5");
+      if (speed_percent < 1 || speed_percent > 20) {
+        throw std::invalid_argument("Joint stream speed_percent must be in 1..20");
       }
+      const double lead_cap = arm_.joint_stream_mode() == 5 ? .035 : .02;
+      if (!std::isfinite(joint_stream_max_lead) || joint_stream_max_lead <= 0. || joint_stream_max_lead > lead_cap)
+        throw std::invalid_argument("Joint stream lead limit exceeds the selected mode's finite positive bound");
+      const auto measured = joint_stream_measured_position(sample, arm_.joint_stream_mode() == 5);
       for (size_t i = 0; i < 6; ++i) {
         if (position[i] < SLIDER_LOWER[i] || position[i] > SLIDER_UPPER[i] ||
-            std::abs(position[i] - (*sample.position)[i]) > JOINT_STREAM_MAX_LEAD) {
-          throw std::invalid_argument("Joint stream target exceeds position or measured lead bound");
+            exceeds_joint_lead(position[i], measured[i], joint_stream_max_lead)) {
+          std::ostringstream snapshot;
+          snapshot << std::setprecision(17) << "{\"candidate\":";
+          const auto array = [&snapshot](const auto & values) {
+            snapshot << '[';
+            for (size_t j=0;j<6;++j) { if (j) snapshot << ','; snapshot << values[j]; }
+            snapshot << ']';
+          };
+          array(position); snapshot << ",\"measured\":"; array(measured);
+          snapshot << ",\"motor_kernel_stamp\":"; array(sample.motor_stamp);
+          snapshot << ",\"motor_age_s\":"; array(sample.motor_age);
+          snapshot << ",\"motor_velocity\":"; array(sample.velocity);
+          snapshot << ",\"motor_coordinate\":" << (arm_.joint_stream_mode()==5 ? "true" : "false") << '}';
+          throw std::invalid_argument("Joint stream target exceeds position or measured lead bound: joint=" +
+            std::to_string(i + 1) + " delta=" + std::to_string(position[i] - measured[i]) +
+            " limit=" + std::to_string(joint_stream_max_lead) + " snapshot=" + snapshot.str());
         }
         if (std::abs(position[i]) < 0.006) {
           throw std::invalid_argument("Joint stream target enters firmware zero-band feedback region");
@@ -793,6 +921,13 @@ void Controller::mit(const MitTarget & raw_cmd) {
   check_finite_6(raw_cmd.kp, "kp");
   check_finite_6(raw_cmd.kd, "kd");
   check_finite_6(raw_cmd.torque, "torque");
+  if (!std::isfinite(raw_cmd.position_quantization_compensation_scale) ||
+      raw_cmd.position_quantization_compensation_scale < 0.0 ||
+      raw_cmd.position_quantization_compensation_scale > 1.0) {
+    throw std::invalid_argument("Position quantization compensation scale must be in [0,1]");
+  }
+  if (raw_cmd.position_quantization_compensation_mask > 0x3f)
+    throw std::invalid_argument("Position quantization compensation mask exceeds six axes");
 
   MitTarget command = raw_cmd;
   bool has_neg_gain = false;
@@ -810,7 +945,7 @@ void Controller::mit(const MitTarget & raw_cmd) {
   for (int i = 0; i < 6; ++i) {
     command.position[i] = std::clamp(command.position[i], -12.5, 12.5);
     command.velocity[i] = std::clamp(command.velocity[i], -45.0, 45.0);
-    command.kp[i] = std::clamp(command.kp[i], 0.0, 500.0);
+    command.kp[i] = std::clamp(command.kp[i], 0.0, stiffness_limits_[i]);
     command.kd[i] = std::clamp(command.kd[i], 0.0, 100.0);
     const double t_max = 8.0 * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
     command.torque[i] = std::clamp(command.torque[i], -t_max, t_max);
@@ -1096,7 +1231,7 @@ std::pair<Vec6, Vec6> Controller::resolve_adaptive_gains(
     }
     const double mult = compute_adaptive_stiffness_scale(
       position_errors[i], amount, adaptive_stiffness_b, adaptive_stiffness_power);
-    const double kp_new = std::min(500.0, kp_f * mult);
+    const double kp_new = std::min(stiffness_limits_[i], kp_f * mult);
     const double scale_real = kp_new / kp_f;
     const double kd_new = std::min(100.0, kd_f * std::sqrt(scale_real));
     kp_out[i] = kp_new;
@@ -1149,6 +1284,17 @@ void Controller::update_wrench_estimate(
     external_torque, q_meas, gravity_model.has_value() ? &(*gravity_model) : nullptr);
 }
 
+void Controller::set_reference_friction_velocity_margin(const Vec6 & margins) {
+  validate_reference_friction_velocity_margin(margins);
+  reference_friction_velocity_margin_ = margins;
+  reference_friction_velocity_gain_.fill(1.);
+}
+
+void Controller::set_reference_friction_velocity_attenuation(bool enabled) {
+  reference_friction_velocity_attenuation_ = enabled;
+  if (!enabled) reference_friction_velocity_gain_.fill(1.);
+}
+
 MitTarget Controller::send_mit(
   const MitTarget & command, const Feedback & sample, bool compute_wrench, bool transmit)
 {
@@ -1173,15 +1319,23 @@ MitTarget Controller::send_mit(
 
   Vec6 q_meas{};
   Vec6 position_errors{};
+  if (mit_motor_position_reference &&
+      (!sample.motor_position.has_value() || !fresh(sample.motor_age, .2))) {
+    throw std::runtime_error("Fresh motor positions required for MIT motor-reference compensation");
+  }
   for (int i = 0; i < 6; ++i) {
     q_meas[i] = (*sample.position)[i];
-    position_errors[i] = command.position[i] - q_meas[i];
+    // Gravity/harmonic models retain their calibrated firmware-angle input;
+    // spring error and stiction direction must match the commanded reference.
+    const double reference = mit_motor_position_reference ? (*sample.motor_position)[i] : q_meas[i];
+    position_errors[i] = command.position[i] - reference;
   }
   const Vec6 step_target_vel = update_target_velocity(command.position, dt);
   Vec6 target_velocities{};
   for (int i = 0; i < 6; ++i) {
     target_velocities[i] =
-      (std::abs(command.velocity[i]) > 1e-9) ? command.velocity[i] : step_target_vel[i];
+      (mit_velocity_reference_only || std::abs(command.velocity[i]) > 1e-9)
+        ? command.velocity[i] : step_target_vel[i];
   }
   const bool is_cart_mit = cartesian_mit_target.has_value();
   const Vec6 base_kd = resolve_kd(command.kp, command.kd);
@@ -1229,21 +1383,33 @@ MitTarget Controller::send_mit(
   }
   const Vec6 raw_friction = friction_model.has_value()
     ? friction_model->torques(
-        q_meas, velocity, stiction_errors, stiction_target_vels,
+        q_meas, mit_target_velocity_friction ? target_velocities : velocity,
+        stiction_errors, stiction_target_vels,
         raw_gravity, static_frictions,
         friction_error_epsilon, friction_velocity_epsilon, active_imp)
     : Vec6{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  reference_friction_velocity_gain_.fill(1.);
+  if (reference_friction_velocity_attenuation_) {
+    if (!mit_target_velocity_friction || !mit_velocity_reference_only || is_cart_mit)
+      throw std::runtime_error("Reference friction attenuation requires analytic MIT target-velocity friction");
+    reference_friction_velocity_gain_ = reference_friction_velocity_gains(
+      raw_friction, target_velocities, sample.velocity, reference_friction_velocity_margin_,
+      sample.motor_age, sample.has_velocity_torque);
+  }
   Vec6 f_vec{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   if (friction_scale_applied != 0.0) {
     for (int i = 0; i < 6; ++i) {
-      f_vec[i] = friction_scale_applied * raw_friction[i];
+      f_vec[i] = friction_scale_applied * raw_friction[i] * reference_friction_velocity_gain_[i];
     }
   }
 
   MitTarget out;
-  out.velocity = command.velocity;
+  out.velocity = (mit_velocity_reference_only && !command.direct_analytic_velocity) ? Vec6{} : command.velocity;
+  out.direct_analytic_velocity = command.direct_analytic_velocity;
   out.kp = effective_kp;
   out.kd = resolved_kd;
+  out.position_quantization_compensation_scale = command.position_quantization_compensation_scale;
+  out.position_quantization_compensation_mask = command.position_quantization_compensation_mask;
   for (int i = 0; i < 6; ++i) {
     const double q = command.position[i];
     const double g = g_vec[i];
@@ -1254,9 +1420,12 @@ MitTarget Controller::send_mit(
     if (active_imp[i]) {
       const double lo = std::max(-MAX_GRAVITY_OFFSET, -MIT_POSITION_LIMIT - q);
       const double hi = std::min(MAX_GRAVITY_OFFSET, MIT_POSITION_LIMIT - q);
-      const double raw = g / kp_i;
+      const double folded_gravity = g * gravity_position_fraction_[i];
+      const double raw = folded_gravity / kp_i;
       offset = std::clamp(raw, lo, hi);
-      residual = (offset == raw) ? 0.0 : (g - offset * kp_i);
+      // Preserve exact legacy arithmetic for the default allocation. A reduced
+      // position fraction changes only the route, never the total gravity.
+      residual = (offset == raw) ? g - folded_gravity : g - offset * kp_i;
     }
     out.gravity_offset[i] = offset;
     out.position[i] = q + offset;
@@ -1357,8 +1526,8 @@ Feedback Controller::watchdog(bool compute_wrench) {
   if (mode == "joint_stream") {
     try {
       const Feedback sample = healthy();
-      require_joint_stream_measurement(sample, false);
-      const bool ready = joint_feedback_ready(sample);
+      require_joint_stream_measurement(sample, false, arm_.joint_stream_mode() == 5);
+      const bool ready = joint_feedback_ready(sample, arm_.joint_stream_mode());
       const bool left = joint_stream_ready && !ready;
       joint_stream_ready = ready;
       joint_stream_ever_ready = joint_stream_ever_ready || ready;
@@ -1410,6 +1579,7 @@ Feedback Controller::watchdog(bool compute_wrench) {
       }
       MitTarget command;
       const bool fresh_rx = mit_received.has_value() && (now - *mit_received <= 0.2);
+      if (!fresh_rx) set_reference_friction_velocity_attenuation(false);
       if (fresh_rx && cartesian_mit_target.has_value()) {
         command = compute_cartesian_mit(*cartesian_mit_target, *sample);
       } else if (fresh_rx && mit_target.has_value()) {
@@ -1421,6 +1591,8 @@ Feedback Controller::watchdog(bool compute_wrench) {
         command = mit_target.value_or(gravity_command(*sample));
         command.velocity.fill(0.0);
         command.torque.fill(0.0);
+        command.position_quantization_compensation_scale = 0.;
+        command.direct_analytic_velocity = false;
         mit_target = command;
         cartesian_mit_target.reset();
       } else {
@@ -1449,6 +1621,7 @@ Feedback Controller::watchdog(bool compute_wrench) {
       hold_reason.clear();
     } catch (const std::exception & error) {
       if (observe_physical_teach(arm_.snapshot())) return arm_.snapshot();
+      set_reference_friction_velocity_attenuation(false);
       mit_ready = false;
       hold_reason = error.what();
       if (strict_startup_ownership_) {

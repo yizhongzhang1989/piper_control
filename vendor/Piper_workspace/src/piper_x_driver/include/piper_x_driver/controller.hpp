@@ -1,5 +1,7 @@
 #pragma once
 
+#include "piper_x_driver/joint_hold_observation.hpp"
+
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -87,6 +89,12 @@ struct ControllerReconfigureArgs {
   bool update_models{false};
 };
 
+inline constexpr Vec6 DEFAULT_JOINT_STIFFNESS_LIMITS{{500., 500., 500., 500., 500., 500.}};
+// Conservative opt-in experiment envelope in joint Nm/rad, not the CAN wire
+// gain range. Wrist limits are unchanged; these are not motor-rated limits.
+inline constexpr Vec6 EXPERIMENTAL_JOINT_STIFFNESS_CEILINGS{{750., 750., 750., 500., 500., 500.}};
+void validate_joint_stiffness_limits(const Vec6 & limits);
+
 class Controller {
 public:
   Controller(
@@ -105,7 +113,13 @@ public:
     double adaptive_stiffness_power,
     double offset_ramp_s,
     const Vec6 & kp,
-    const Vec6 & kd);
+    const Vec6 & kd,
+    const Vec6 & stiffness_limits = DEFAULT_JOINT_STIFFNESS_LIMITS,
+    const Vec6 & gravity_position_fraction = Vec6{{1., 1., 1., 1., 1., 1.}});
+
+  const Vec6 & stiffness_limits() const { return stiffness_limits_; }
+  // Immutable allocation: remaining gravity is retained as feedforward torque.
+  const Vec6 & gravity_position_fraction() const { return gravity_position_fraction_; }
 
   double clock() const { return clock_(); }
 
@@ -128,6 +142,9 @@ public:
   uint64_t physical_teach_generation{0};
   bool physical_teach_active{false}, physical_teach_pending{false};
   void set_mode(const std::string & next_mode, bool preload_mit = false);
+  // Explicit opt-in for already confirmed J holding; no ROS string command
+  // can manufacture this fixed, fresh dual-position observation.
+  void adopt_bounded_joint_hold(const detail::JointHoldObservation & observation);
   Feedback require_mode(const std::string & m1, const std::string & m2 = "");
 
   void joints(const Vec6 & position, uint8_t speed_percent);
@@ -176,6 +193,19 @@ public:
   bool mit_ready{false};
   // Opt-in daemon behavior: retain a fixed position after client commands stop.
   bool position_hold_on_timeout{false};
+  // The ros2_control MIT loop commands motor coordinates. Keep the legacy
+  // firmware-angle reference by default for existing non-MIT applications.
+  bool mit_motor_position_reference{false};
+  // Optional motion feedforward: avoid amplifying measured velocity noise
+  // through the steep near-zero friction model. Legacy clients remain unchanged.
+  bool mit_target_velocity_friction{false};
+  void set_reference_friction_velocity_margin(const Vec6 & margins);
+  void set_reference_friction_velocity_attenuation(bool enabled);
+  const Vec6 & reference_friction_velocity_gain() const { return reference_friction_velocity_gain_; }
+  bool reference_friction_velocity_attenuation_active() const { return reference_friction_velocity_attenuation_; }
+  // Use command.velocity as a precise reference for compensation, including
+  // zero, while retaining zero MIT wire velocity. Host supplies damping torque.
+  bool mit_velocity_reference_only{false};
   // Explicit experimental bounded position stream. Never selected at startup.
   std::optional<Vec6> joint_stream_target;
   std::optional<double> joint_stream_received;
@@ -185,6 +215,11 @@ public:
   bool joint_stream_ever_ready{false};
   bool joint_stream_latched{false};
   static constexpr double JOINT_STREAM_MAX_LEAD = 0.005;
+  double joint_stream_max_lead{JOINT_STREAM_MAX_LEAD};
+  // Explicit recovery opt-in for a speed-only 0x151 sentinel after a partial
+  // batch. Never treats 0xff as a confirmed mode or opens the streaming gate.
+  bool joint_stream_recover_unchanged_mode{false};
+  bool joint_stream_recover_cpv_mode{false};
   static constexpr double JOINT_STREAM_TIMEOUT = 0.2;
   Vec6 gravity{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 friction{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
@@ -207,6 +242,7 @@ public:
 
 private:
   void reset_dynamics_state(bool clear_compensation);
+  void set_mode_impl(const std::string &, bool, const detail::JointHoldObservation *);
   Vec6 resolve_kd(const Vec6 & kp_in, const Vec6 & kd_in) const;
   std::pair<Vec6, Vec6> resolve_command_gains(const MitTarget & cmd) const;
   std::pair<Vec6, Vec6> resolve_adaptive_gains(
@@ -235,6 +271,11 @@ private:
   bool startup_initialized_{false}, startup_first_send_{false}, strict_startup_ownership_{false};
   bool startup_control_fault_{false};
   std::function<double()> clock_;
+  Vec6 stiffness_limits_{DEFAULT_JOINT_STIFFNESS_LIMITS};
+  Vec6 gravity_position_fraction_{{1., 1., 1., 1., 1., 1.}};
+  Vec6 reference_friction_velocity_margin_{};
+  Vec6 reference_friction_velocity_gain_{{1., 1., 1., 1., 1., 1.}};
+  bool reference_friction_velocity_attenuation_{false};
   std::array<double, 6> target_hold_time_{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   std::optional<Vec6> previous_target_;
   std::optional<MitTarget> last_mit_command_;

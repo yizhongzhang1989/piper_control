@@ -7,6 +7,7 @@ the physical force-sensor assembly has a rotated visual flange frame.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Mapping, Sequence
 import xml.etree.ElementTree as ET
@@ -76,11 +77,12 @@ class RobotModel:
 
     def __init__(
         self,
-        tcp_offset: Sequence[float] = (0.0, 0.0, 0.16),
-        end_effector: str = "gripper_with_wrench",
+        tcp_offset: Sequence[float] | None = None,
+        end_effector: str = "gripper",
         angle_offsets: Sequence[float] | None = None,
-        tcp_orientation: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        tcp_orientation: Sequence[float] | None = None,
         *,
+        tcp_config=None,
         calibration_file=None,
         instance_id=None,
     ):
@@ -89,10 +91,9 @@ class RobotModel:
         if not self.urdf_path.is_file():
             raise ValueError(f"unknown end effector: {end_effector}")
         self.end_effector = end_effector
-        self.tcp_offset = finite_vector(tcp_offset, 3, "tcp_offset")
-        self.tool_transform = matrix_from_pose(
-            {"position": self.tcp_offset, "orientation": tcp_orientation}
-        )
+        from robot_application_toolkit.tcp_configuration import initialize_model
+
+        initialize_model(self, "link6", tcp=tcp_config, offset=tcp_offset, orientation=tcp_orientation)
         self.angle_offsets = finite_vector(
             angle_offsets if angle_offsets is not None else np.zeros(6), 6, "angle_offsets"
         )
@@ -261,6 +262,9 @@ class RobotModel:
             ],
             "base_frame": "base_link",
             "tcp_frame": "tcp",
+            "tcp_mount_frame": "link6",
+            "model_geometry_sha256": hashlib.sha256(self.description).hexdigest(),
+            "tcp_configuration": self.tcp_configuration.snapshot(),
             "tcp_offset": self.tcp_offset.tolist(),
             "tcp_orientation": Rotation.from_matrix(self.tool_transform[:3, :3]).as_quat().tolist(),
             "angle_offsets": self.angle_offsets.tolist(),

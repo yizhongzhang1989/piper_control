@@ -8,7 +8,8 @@ from tools.analyze_tcp_performance import reconstructed_stop_metrics
 def record(axis, anchored):
     q = np.array([.01, 1.3, -1.286, 1.08, -.01, 0.])
     q[axis] = -.003
-    model = RobotModel()
+    # This fixture measures a long work tool, now configured explicitly.
+    model = RobotModel(tcp_offset=[0, 0, .16])
     inferred, anchors = [False]*6, [True]*6
     inferred[axis], anchors[axis] = True, anchored
     rows = [dict(timestamp=1000.+i*.025, positions=q.tolist(),

@@ -265,12 +265,22 @@ class RuntimeSettings:
         if any(not k.startswith('motion.') for k in changed):
             c._require_no_hold_reference()
         if frames is not None:
-            if not isinstance(frames,dict) or set(frames)-{'tool','reference'}:
+            if not isinstance(frames,dict) or set(frames)-{'tool','reference','tcp'}:
                 raise ValueError('Invalid saved coordinate frames')
             for name,value in frames.items():
+                if name == 'tcp':
+                    continue
                 matrix = matrix_from_pose(value)
                 if name=='tool' and np.linalg.norm(matrix[:3,3])>1:
                     raise ValueError('Tool offset must be within 1 m')
+            if 'tcp' in frames:
+                from robot_application_toolkit.tcp_configuration import require_stationary
+                candidate = c.model.tcp_configuration.changed(tcp=frames['tcp'])
+                if 'tool' in frames and not np.allclose(candidate.matrix(),matrix_from_pose(frames['tool']),rtol=0,atol=1e-12):
+                    raise ValueError('Saved TCP configuration and tool pose disagree')
+                require_stationary(c.backend.read())
+                frames = dict(reference=frames.get('reference'),tcp=candidate.snapshot(),revision=c._frame_revision)
+        validated_frames = c.validate_frames(**frames) if frames is not None else None
         data = c.backend.read()
         if not data.get('connected'):
             raise RuntimeError('Fresh robot feedback required to apply parameters')
@@ -289,7 +299,7 @@ class RuntimeSettings:
             raw = getattr(c.backend,'raw',c.backend)
             raw.kd = np.asarray(values['motor.kd']) if isinstance(raw.kd,np.ndarray) else list(values['motor.kd'])
         if frames is not None:
-            c.configure_frames(**frames)
+            c._commit_frames(*validated_frames)
         if changed:
             self.revision += 1
             c._epoch += 1
@@ -308,7 +318,7 @@ class RuntimeSettings:
         path = self._path(name)
         frames = self.controller.frames()
         payload = dict(version=1,identity=self.identity, timestamp=time.time(),values=self.values(),
-                       frames={k:frames[k] for k in ('tool','reference')})
+                       frames={k:frames[k] for k in ('tool','reference','tcp')})
         path.parent.mkdir(parents=True,exist_ok=True)
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(payload,indent=2,allow_nan=False)+'\n')

@@ -55,8 +55,9 @@ def _main():
     parser.add_argument("--ros-namespace", help="simulation namespace override; hardware uses config namespace")
     parser.add_argument("--freeze-startup-heap", action="store_true",
                         help="opt in to freezing initialized Python objects before command services; automatic GC and feedback guards remain enabled")
-    parser.add_argument("--tcp-offset", type=float, nargs=3, default=(0.,0.,.16), metavar=("X", "Y", "Z"))
-    parser.add_argument("--tcp-orientation", type=float, nargs=4, default=(0.,0.,0.,1.), metavar=("QX", "QY", "QZ", "QW"))
+    parser.add_argument("--tcp-config-json", help="station-provided named TCP configuration JSON")
+    parser.add_argument("--tcp-offset", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"))
+    parser.add_argument("--tcp-orientation", type=float, nargs=4, default=None, metavar=("QX", "QY", "QZ", "QW"))
     parser.add_argument("--end-effector", choices=("bare", "gripper", "gripper_with_wrench", "teaching_handle"), default=None)
     import sys
     cli_arguments = None
@@ -101,7 +102,12 @@ def _main():
         if args.monitor_motor_velocity and (args.backend != 'hardware' or tracking is not None):
             parser.error("--monitor-motor-velocity requires hardware without a tracking profile (tracking already provides it)")
         end_effector = args.end_effector or config["end_effector"]
-        model = RobotModel(tcp_offset=args.tcp_offset, tcp_orientation=args.tcp_orientation, end_effector=end_effector)
+        from robot_application_toolkit.tcp_configuration import startup_configuration, verify_startup_bindings
+        tcp_config, tcp_bindings = startup_configuration(args.tcp_config_json, config.get("tcp"),
+            offset=args.tcp_offset, orientation=args.tcp_orientation)
+        model = RobotModel(tcp_offset=args.tcp_offset, tcp_orientation=args.tcp_orientation, end_effector=end_effector,
+                           tcp_config=tcp_config)
+        verify_startup_bindings(model, tcp_bindings)
         if args.backend == "sim":
             from .backends.simulation import SimulationBackend
             backend = SimulationBackend(model, arm_config=source_config,

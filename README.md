@@ -1,5 +1,7 @@
 # Piper Control
 
+运行中的 TCP、参考坐标和后端支持的控制参数统一通过标准 ROS 2 `set_parameters` / `set_parameters_atomically` 更新，节点为 `<namespace>/robot_interface`。旧直接 HTTP 配置写入已退役；独立 ROS Dashboard 已迁移。运行时更新不自动使能或保存，字段以 `ros2 param list/describe` 为准。
+
 AgileX Piper X 的 ROS 2 Humble / `ros2_control` 控制模块。
 `controller_manager` 在 C++ 中执行 200 Hz 读、控制器更新和写循环；
 硬件插件直接调用仓库已有的 CAN、重力补偿和物理拖动控制库。
@@ -116,3 +118,104 @@ ros2 launch piper_control dashboard.launch.py dashboard_port:=8090
 
 [配置](config/README.md) · [ros2_control](docs/ros2-control.md) ·
 [应用 API](docs/api.md) · [USB-CAN](docs/usb-can-setup.md) · [验证范围](docs/validation.md)
+
+
+## 命名 TCP 配置
+
+默认工作点为机械臂末端法兰安装参考（Piper `link6`，Nero `link7`），偏移为零。
+在机器人 YAML 的 `tcp` 块定义多个工作点；通过 `configure_frames(tcp=..., revision=...)`
+在停稳后选择或修改。URDF 只描述机械结构。Dashboard 的“TCP 配置”支持编辑、切换
+和导出；运行时更新不自动覆盖启动文件。协议见机器人工具库 `docs/tcp-configuration.md`。
+
+
+### MIT gravity allocation
+
+An optional control-profile `gravity_position_fraction` contains six finite fractions in `[0, 1]`, defaulting to all ones. It is fixed when the controller is constructed and applies only to MIT control. Each fraction selects how much model gravity is folded into the position target; the remainder, including position-offset clipping residuals, stays in feedforward torque. Zero stiffness or damping retains the existing torque fallback. The total requested model gravity is unchanged.
+
+The diagnostic `fixed_target_torque_probe` profile accepts `joint: 3` with
+`amplitude_nm` in `[0.05, 1.0]`, or `joint: 4` with amplitude in `[0.05, 0.3]`.
+The legacy `j4_amplitude_nm` form remains supported; the forms cannot be mixed.
+J3 supports only the finite signed quintic waveform; the optional `sine_3_5_7`
+waveform remains J4-only. The target must stay fixed under explicit analytic
+trajectory ownership. Startup and enabling do not start a probe. Other motion
+corrections must be disabled; loss of ownership, stale feedback, target changes,
+or the independent joint envelope clears the diagnostic force. This mode is for
+bounded identification and does not establish motion accuracy or physical torque
+calibration.
+
+J4 also supports the explicit diagnostic waveforms `signed_quintic_carrier40`
+and `signed_quintic_carrier20` (40 or 20 Hz respectively):
+the same 15-second signed waveform plus a fixed 0.2 Nm carrier. The carrier
+fades in over 0.5–0.75 seconds and out over 12.5–12.75 seconds, using quintic
+ramps; the combined request is at most 0.5 Nm. Its rate is bounded by 55 Nm/s
+at 40 Hz and 30 Nm/s at 20 Hz.
+It requires at least three controller writes per carrier cycle. It retains the
+10 mrad position envelope and the J4 oscillatory-probe speed bound of 0.35 rad/s.
+The carrier, base request and total request clear together on completion,
+cancellation or any fault. This is a fixed-target friction diagnostic, not a
+trajectory compensation option; selecting the profile alone produces no force.
+
+The J4-only `sine3_amplitude_ladder` diagnostic keeps one nominal target and one
+ownership epoch for five six-cycle 3 Hz bursts. Their amplitudes are one-third,
+two-thirds, full, two-thirds and one-third of the configured amplitude (maximum
+0.3 Nm). Bursts start at 1, 3.5, 6, 8.5 and 11 seconds, each with one-cycle
+quintic fades; the remaining time through 15 seconds is zero. This compares
+amplitude and friction history without controller restarts. The request rate
+is bounded by 8 Nm/s; the existing position, velocity, freshness and clearing
+checks still apply. A completed diagnostic is not motion accuracy validation.
+
+Nondefault profiles publish `gravity_position_fraction` and the native model contribution `gravity_torque_nm` in hardware state. Stopping clears motion-specific torque while retaining gravity support through the configured allocation. These are command/model quantities, not independent force measurements. Protocol quantization and firmware response can make routes physically different; selecting a fraction does not calibrate torque scale or verify accuracy. Configuration load does not enable or move hardware.
+
+The optional `joint_velocity_feedback` diagnostic remains disabled by default.
+Explicit configurations allow gain up to 4 Nm·s/rad, output up to 0.3 Nm and
+slew up to 40 Nm/s, independently bounded on each joint. These are experimental
+software envelopes, not actuator ratings. The last successful reference at each
+motor receive time, source freshness, position envelope and reset on invalid
+input or loss of tracking remain required. Aggregate frozen-input energy replay
+does not establish closed-loop stability; each hardware configuration needs its
+own finite-path observation and stopping evidence.
+
+Optional `motion_spatial_torque.j3_filter` overrides the common filter for J3 only (0.001–0.1 s). J3 has a bounded experimental slew of at most 60 Nm/s and unchanged 0.3 Nm amplitude; other axes retain the 0.01 s filter floor and 2 Nm/s slew. Defaults and the reference-only claim/reset behavior are unchanged. These are software experiment limits, not actuator ratings or accuracy guarantees.
+
+The J4-only `sine_7_10_12` fixed-target diagnostic adds twelve cycles at each
+of 7, 10 and 12 Hz, one-cycle quintic fades and one-second dwells. It retains
+15 s total duration, immutable nominal position, the existing joint/source/stop
+checks, and a 30 Nm/s analytic waveform envelope. It is disabled by default;
+startup or enable alone never starts it. The intended finite 0.2 Nm experiment
+uses complete successful-write history and raw CAN, since public snapshots can
+alias these frequencies. It is not a general motion controller or accuracy pass.
+
+For a configured fixed probe, the application accepts only two identical
+zero-velocity trajectory points at 0 and 18 s. It first activates the standard
+controller and confirms the native captured reference in two consecutive
+successful writes from that ownership interval, before excitation begins.
+A capture may differ from the earlier requested hold by at most one motor
+position code per axis and 0.75 mm combined model TCP displacement. The
+application returns both requested and captured positions in
+`fixed_target_probe_handoff` and submits the captured constant reference.
+The native immutable-reference check is unchanged. Stale evidence, a changed
+ownership epoch, nonzero excitation, a nonconstant request or a failed capture
+stops and releases through the existing control path. General trajectories and
+profiles without this diagnostic are unaffected.
+
+For the finite J4 `sine_7_10_12` diagnostic only, `input_route: position` can
+compare the MIT input paths: Kp must be exactly 96 and the equivalent force
+amplitude at most 0.2 Nm. The forcing is added as `force / 96` to the native
+position input, with no copy in the force field. The nominal action reference
+remains fixed, while successful-write history explicitly records the route and
+input offset. The whole offset envelope must remain inside joint limits.
+Cancellation, faults and ownership loss clear both requests and offsets. The
+default route stays `torque`; no general motion compensation is enabled by this
+experiment. Equivalent requested force is not calibrated physical torque, and
+position-field quantization must be included in the comparison.
+
+`joint_velocity_feedback.j4_phase_lead` optionally supplies `zero_time` and
+`pole_time` for one causal lead stage before the existing error filter. It is
+restricted to a 5 ms or slower pole, at most 30 ms zero and gain ratio 6, with
+feedback gain at most 0.5, force at most 0.08 Nm and slew at most 10 Nm/s.
+The default omits this stage. Invalid input, source age, reference alignment,
+tracking loss and stop reset its stored state as well as the output.
+A narrow fixed-target comparison permits only J4 gain 0.2, cap 0.08, slew 10,
+filter 3 ms, age 12 ms and lead 30/5 ms, with Kp96/D1.5 and the 0.2 Nm
+`sine_7_10_12` torque-field waveform. All other correction exclusions remain.
+These are experiment bounds; delayed energy replay does not establish stability.

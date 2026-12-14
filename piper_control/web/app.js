@@ -1,3 +1,4 @@
+import {setupTcpEditor} from '/shared/tcp_editor.js';
 import {createRealtimeControls} from '/shared/realtime_control.js';
 import {createControlSession} from '/shared/control_session.js';
 import {setupWorkbench} from './workbench.js';
@@ -34,6 +35,7 @@ function feedback(message, kind = '') {
 const controlSession = createControlSession(feedback);
 const request = controlSession.request;
 const realtime = createRealtimeControls({session: controlSession, getState: () => state, feedback});
+const updateTcpEditor = setupTcpEditor({request,feedback,quaternion:quaternionFromRPY,rpy:rpyFromQuaternion});
 
 async function command(path, body, message) {
   feedback('正在发送指令…');
@@ -208,6 +210,7 @@ function updateState(next) {
   viewer?.update(next);
   if (viewer?.loadedRevision !== undefined && viewer.loadedRevision !== (next.frames?.model_sha256 || '')) refreshModel();
   realtime.observe(next);
+  updateTcpEditor(next);
   if (next.connected !== false) firstStateReceived();
   const time = typeof next.timestamp === 'number' ? new Date(next.timestamp * 1000) : new Date(next.timestamp || Date.now());
   $('telemetry-stamp').textContent = `更新于 ${time.toLocaleTimeString('zh-CN', {hour12: false})}`;

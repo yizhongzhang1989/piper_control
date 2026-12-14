@@ -173,6 +173,14 @@ class RobotController:
             self.settings()
             return self._settings.apply(changes, revision)
 
+    def configure_settings_and_frames(self, changes, frames, revision=None):
+        with self._lock:
+            self.control_lease.require()
+            if self._holding_damping is not None:self._holding_damping.require_clear()
+            self._require_mit()
+            self.settings()
+            return self._settings.apply(changes, revision, frames=frames)
+
     def save_settings(self, name):
         with self._lock:
             self.control_lease.require()
@@ -385,34 +393,37 @@ class RobotController:
 
     def state(self):
         with self._lock:
-            data = self.backend.read()
-            result = dict(data)
-            q = data.get("positions")
-            result.update(joint_names=list(self.model.names),
-                          timestamp=time.time(), monotonic_time=time.monotonic(),
-                          mode=self._mode, backend=getattr(self.backend, "name", "unknown"),
-                          tcp_pose=self.model.pose(q) if q is not None and np.all(np.isfinite(q)) else None,
-                          motion=copy.deepcopy(self._motion),
-                          target_positions=None if self._q is None else self._q.tolist(),
-                          target_tcp_pose=(self.model.pose(self._q)
-                                           if self._q is not None and np.all(np.isfinite(self._q)) else None),
-                          control_rate_hz=((len(self._cycle_times)-1)/max(.001, self._cycle_times[-1]-self._cycle_times[0])
-                                           if len(self._cycle_times) > 1 else 0.))
-            result["errors"] = list(data.get("errors", [])) + ([self._error] if self._error else [])
-            result['control_lease'] = self.control_lease.snapshot()
-            result['frames'] = self.frames()
-            result['motor_velocity_guard'] = self._velocity_guard_status()
-            result['tcp_pose_reference'] = (pose_from_matrix(np.linalg.inv(self._reference_frame) @ self.model.forward(q))
-                                            if result['tcp_pose'] is not None else None)
-            result['freedrive'] = dict(active=self._freedrive, available=callable(getattr(self.backend, 'command_freedrive', None)),
-                                       confirmed=bool(self._freedrive and data.get('freedrive_confirmed', False)))
-            result['operation'] = self._calibration.snapshot() if self._calibration else None
-            result['holding_damping'] = self._holding_damping.snapshot() if self._holding_damping else None
-            result['holding_probe'] = self._holding_probe.snapshot() if self._holding_probe else None
-            if self._damping_recovery_unavailable:
-                result['holding_damping'] = dict(available=False,active=False,requires_restore=True,
-                                                status='tracking_profile_required')
-            return result
+            return self._state_from_feedback(self.backend.read())
+
+    def _state_from_feedback(self, data):
+        """Caller holds the controller lock; all feedback fields share one sample."""
+        result = dict(data)
+        q = data.get("positions")
+        result.update(joint_names=list(self.model.names),
+                      timestamp=time.time(), monotonic_time=time.monotonic(),
+                      mode=self._mode, backend=getattr(self.backend, "name", "unknown"),
+                      tcp_pose=self.model.pose(q) if q is not None and np.all(np.isfinite(q)) else None,
+                      motion=copy.deepcopy(self._motion),
+                      target_positions=None if self._q is None else self._q.tolist(),
+                      target_tcp_pose=(self.model.pose(self._q)
+                                       if self._q is not None and np.all(np.isfinite(self._q)) else None),
+                      control_rate_hz=((len(self._cycle_times)-1)/max(.001, self._cycle_times[-1]-self._cycle_times[0])
+                                       if len(self._cycle_times) > 1 else 0.))
+        result["errors"] = list(data.get("errors", [])) + ([self._error] if self._error else [])
+        result['control_lease'] = self.control_lease.snapshot()
+        result['frames'] = self.frames()
+        result['motor_velocity_guard'] = self._velocity_guard_status()
+        result['tcp_pose_reference'] = (pose_from_matrix(np.linalg.inv(self._reference_frame) @ self.model.forward(q))
+                                        if result['tcp_pose'] is not None else None)
+        result['freedrive'] = dict(active=self._freedrive, available=callable(getattr(self.backend, 'command_freedrive', None)),
+                                   confirmed=bool(self._freedrive and data.get('freedrive_confirmed', False)))
+        result['operation'] = self._calibration.snapshot() if self._calibration else None
+        result['holding_damping'] = self._holding_damping.snapshot() if self._holding_damping else None
+        result['holding_probe'] = self._holding_probe.snapshot() if self._holding_probe else None
+        if self._damping_recovery_unavailable:
+            result['holding_damping'] = dict(available=False,active=False,requires_restore=True,
+                                            status='tracking_profile_required')
+        return result
 
     def holding_probe(self, joint, direction, baseline_s=10., pulse_s=10., recovery_s=10., *, native_identity):
         with self._lock:
@@ -634,28 +645,50 @@ class RobotController:
     def frames(self):
         with self._lock:
             result = dict(tool=pose_from_matrix(self.model.tool_transform),
-                          reference=pose_from_matrix(self._reference_frame), revision=self._frame_revision)
+                          reference=pose_from_matrix(self._reference_frame), revision=self._frame_revision,
+                          tcp=self.model.tcp_configuration.snapshot())
             if getattr(self.model, "calibration", None):
                 result["model_sha256"] = self.model.calibration["model_sha256"]
             return result
 
-    def configure_frames(self, tool=None, reference=None):
+    def preview_cartesian_path(self, poses, speed=0.005, angular_speed=0.05):
+        from robot_application_toolkit.cartesian_preview import preview
+        return preview(self, poses, speed=speed, angular_speed=angular_speed)
+
+    def validate_frames(self, tool=None, reference=None, tcp=None, revision=None):
         # Neither coordinate editing nor reading a new TCP commands the joints.
         tool_matrix = matrix_from_pose(tool) if tool is not None else None
         reference_matrix = matrix_from_pose(reference) if reference is not None else None
         if tool_matrix is not None and np.linalg.norm(tool_matrix[:3, 3]) > 1:
             raise ValueError('Tool offset must be within 1 m of its mounting frame')
+        from robot_application_toolkit.tcp_configuration import require_stationary
+
         with self._lock:
             self.control_lease.require()
+            if revision is not None and (type(revision) is not int or revision != self._frame_revision):
+                raise RuntimeError('Coordinate revision changed; read frames before editing')
+            if tcp is not None:
+                if revision is None:
+                    raise ValueError('Named TCP changes require the current coordinate revision')
+            if tcp is not None or tool is not None or reference is not None:
+                require_stationary(self.backend.read())
+            candidate = self.model.tcp_configuration.changed(tool=tool, tcp=tcp)
             self._require_idle('changing tool or reference frames')
-            if tool_matrix is not None:
-                self.model.tool_transform = tool_matrix
-                self.model.tcp_offset = tool_matrix[:3, 3].copy()
-            if reference_matrix is not None:
-                self._reference_frame = reference_matrix
-            self._epoch += 1  # Invalidate any concurrently prepared old-frame plan.
-            self._frame_revision += 1
-            return self.frames()
+            return candidate, reference_matrix
+
+    def _commit_frames(self, candidate, reference_matrix):
+        from robot_application_toolkit.tcp_configuration import apply_model
+        apply_model(self.model, candidate)
+        if reference_matrix is not None:
+            self._reference_frame = reference_matrix
+        self._epoch += 1
+        self._frame_revision += 1
+        return self.frames()
+
+    def configure_frames(self, tool=None, reference=None, tcp=None, revision=None):
+        with self._lock:
+            candidate, reference_matrix = self.validate_frames(tool, reference, tcp, revision)
+            return self._commit_frames(candidate, reference_matrix)
 
     def _base_pose(self, pose, frame):
         if frame not in ('base', 'reference'):
@@ -697,7 +730,7 @@ class RobotController:
                     tcp_position_tolerance=self.tcp_position_tolerance,
                     units={"position":"m", "joint":"rad", "orientation":"quaternion_xyzw",
                            "time":"s", "effort":"Nm"},
-                    capabilities=["servo_joints", "servo_pose", "servo_twist", "trajectory", "movej", "movel", "movec",
+                    capabilities=["cartesian_path_preview", "servo_joints", "servo_pose", "servo_twist", "trajectory", "movej", "movel", "movec",
                                   "commanded_tcp_state", "direct_joint_target", "optional_joint_velocity_limits"])
         if callable(getattr(self.backend, 'command_freedrive', None)):
             data['capabilities'].append('freedrive')

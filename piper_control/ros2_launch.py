@@ -22,6 +22,8 @@ def robot_description(config_file, backend="sim", namespace=None, control_profil
     limit = float(max_velocity) if max_velocity else 0.
     if not math.isfinite(limit) or limit < 0:
         raise ValueError("max_velocity must be finite and nonnegative; 0 means no software cap")
+    from robot_application_toolkit.tcp_configuration import TcpConfiguration
+    TcpConfiguration("link6", config.get("tcp"))
     effector = config["end_effector"]
     if effector not in {"bare", "gripper", "gripper_with_wrench", "teaching_handle"}:
         raise ValueError("unsupported end effector")
@@ -54,6 +56,10 @@ def robot_description(config_file, backend="sim", namespace=None, control_profil
         command = ET.SubElement(joint, "command_interface", name="position")
         for field, attr in (("min", "lower"), ("max", "upper")):
             ET.SubElement(command, "param", name=field).text = limit_element.get(attr)
+        reference = ET.SubElement(joint, "command_interface", name="velocity")
+        speed = float(limit_element.get("velocity"))
+        ET.SubElement(reference, "param", name="min").text = str(-speed)
+        ET.SubElement(reference, "param", name="max").text = str(speed)
         for interface in ("position", "velocity", "effort"):
             ET.SubElement(joint, "state_interface", name=interface)
     return ET.tostring(root, encoding="unicode"), namespace

@@ -85,7 +85,7 @@ def main():
     config_path, config = load_config(args.config)
     args.namespace = args.namespace or config['namespace']
     reader = FeedbackReader(config)
-    controller = RobotController(reader, RobotModel(end_effector=config['end_effector']))
+    controller = RobotController(reader, RobotModel(end_effector=config['end_effector'], tcp_config=config.get('tcp')))
     information = controller.info()
     information.update(capabilities=[], observation_only=True, control_rate_hz=0.)
     rclpy.init()

@@ -20,7 +20,8 @@ def test_dynamic_model_excludes_gravity_and_contains_stationary_axis_coupling():
         assert abs(slow[1]) > .1
         assert fast == pytest.approx(4*slow, abs=1e-10)
         accelerating = body.dynamic_efforts(Q, np.zeros(6), [10., 0, 0, 0, 0, 0])
-        assert abs(accelerating[4]) > .2  # J1 acceleration loads stationary J5.
+        # Factory gripper has less wrist inertia than the removed sensor stack.
+        assert abs(accelerating[4]) > .1  # J1 acceleration loads stationary J5.
     finally:
         body.close()
 
@@ -62,7 +63,7 @@ def test_feedforward_coupling_survives_stationary_axis_gate_and_total_torque_lim
         assert abs(effort[1]) > .4
         effort = ff.evaluate(MOTOR, [2.05, 0, 0, 0, 0, 0], raw.read(), Receiver.value,
                              raw.kp, raw.kd, .005, Q)
-        assert abs(effort[4]) > .1
+        assert abs(effort[4]) > .05  # Coupling with the factory gripper alone.
         for speed in [3., -3., 3.]:
             effort = ff.evaluate(MOTOR, [speed]*6, raw.read(), Receiver.value,
                                  raw.kp, raw.kd, .005, Q)
@@ -99,5 +100,5 @@ def test_simulated_stationary_wrist_tracks_during_fast_base_sweep():
             peaks.append(max(errors))
         finally:
             sim.close()
-    assert peaks[0] > .03
+    assert peaks[0] > .02  # Reduced load after removing sensor and adapters.
     assert peaks[1] < .004 and peaks[1] < peaks[0]/8

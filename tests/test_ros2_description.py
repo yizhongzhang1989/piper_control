@@ -15,7 +15,7 @@ def test_model_exposes_six_position_resources_and_measured_states():
     assert len(root.findall("ros2_control")) == 1
     assert [j.get("name") for j in system.findall("joint")] == [f"joint{i}" for i in range(1, 7)]
     for joint in system.findall("joint"):
-        assert [x.get("name") for x in joint.findall("command_interface")] == ["position"]
+        assert [x.get("name") for x in joint.findall("command_interface")] == ["position", "velocity"]
         assert {x.get("name") for x in joint.findall("state_interface")} == {"position", "velocity", "effort"}
         original = root.find(f"joint[@name='{joint.get('name')}']/limit")
         assert joint.findtext("command_interface/param[@name='min']") == original.get("lower")

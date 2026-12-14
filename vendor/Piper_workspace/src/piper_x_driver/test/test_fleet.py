@@ -108,6 +108,25 @@ def test_duplicate_identity_is_rejected(fleet_path, field):
         FleetConfig(fleet_path)
 
 
+def test_application_tcp_does_not_change_native_arm_and_survives_save(fleet_path):
+    original = FleetConfig(fleet_path).arm('arm_1')
+    tcp = {'mount_frame': 'link6', 'active': 'probe', 'definitions': {
+        'probe': {'position': [0., 0., .15], 'orientation': [0., 0., 0., 1.]}}}
+    edit_arm(fleet_path, 'arm_1', tcp=tcp)
+    fleet = FleetConfig(fleet_path)
+    arm = fleet.arm('arm_1')
+    assert arm == original
+    fleet.save_arm(arm, arm.end_effector, arm.gravity_scale)
+    assert yaml.safe_load((fleet_path / 'arm_1.yaml').read_text())['tcp'] == tcp
+
+
+@pytest.mark.parametrize('field,value', [('tcp', []), ('tcp', 'probe'), ('unknown_field', {})])
+def test_application_metadata_does_not_allow_unknown_or_nonmap_fields(fleet_path, field, value):
+    edit_arm(fleet_path, 'arm_1', **{field: value})
+    with pytest.raises(ValueError):
+        FleetConfig(fleet_path)
+
+
 def test_concurrent_updates_preserve_other_arms(fleet_path):
     initial = FleetConfig(fleet_path)
 
