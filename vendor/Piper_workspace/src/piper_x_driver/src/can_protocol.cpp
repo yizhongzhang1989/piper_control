@@ -122,7 +122,16 @@ std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) {
     const double offset = command.gravity_offset[i];
     const double base_pos = position - offset;
     double torque = command.torque[i];
-    const long raw_uint = (kp > 0.0) ? round_ties_to_even(kp / MIT_KP_LSB[i]) : 0;
+    if (command.native_gains) {
+      const int k = command.kp_codes[i], d = command.kd_codes[i];
+      if (!command.precision_encoding || !command.direct_analytic_velocity || offset != 0. ||
+          k < 1 || k >= 4095 || d <= 2048 || d >= 4095 ||
+          !std::isfinite(kp) || !std::isfinite(kd) || !std::isfinite(position) ||
+          std::abs(position) > 12.5 || std::abs(kp-k*MIT_KP_LSB[i]) > 1e-9 ||
+          std::abs(kd-(d*10./4095.-5.)*scale) > 1e-9)
+        throw std::invalid_argument("Native MIT fields disagree with applied gains");
+    }
+    const long raw_uint = command.native_gains ? command.kp_codes[i] : (kp > 0.0) ? round_ties_to_even(kp / MIT_KP_LSB[i]) : 0;
     double kp_wire = 0.0;
     if (raw_uint <= 0 || kd < MIT_KD_LSB[i]) {
       kp_wire = (raw_uint <= 0)
@@ -144,7 +153,10 @@ std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) {
         position = std::clamp(position, -12.5, 12.5);
       }
     }
-    const double kd_wire = std::clamp(kd / scale, 0.0, 5.0);
+    // A quarter-code interior value prevents the floor encoder from drifting
+    // down one code when the decoded damping lies on a floating point edge.
+    const double kd_wire = command.native_gains ? (command.kd_codes[i]+.25)*10./4095.-5. :
+      std::clamp(kd / scale, 0.0, 5.0);
     const double compensation = (command.position_quantization_compensation_mask & (1u << i))
       ? command.position_quantization_compensation_scale : 0.;
     if (std::isfinite(compensation) && compensation > 0.0 && compensation <= 1.0) {
@@ -171,7 +183,7 @@ std::array<RawCanFrame, 6> encode_mit_command(const MitTarget & command) {
     }
     if (command.precision_encoding) {
       const double c = JOINT_TORQUE_C[i];
-      if (!std::isfinite(torque) || std::abs(torque) >= 16.*c || kd_wire != kd/scale ||
+      if (!std::isfinite(torque) || std::abs(torque) >= 16.*c || (!command.native_gains && kd_wire != kd/scale) ||
           raw_uint <= 0 || raw_uint > MIT_KP_STEPS || std::abs(command.velocity[i]) > 3.)
         throw std::invalid_argument("Unrepresentable precision MIT command");
       const long code = round_ties_to_even((torque/c + 16.)*4095./32.);

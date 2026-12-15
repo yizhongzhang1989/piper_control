@@ -71,6 +71,7 @@ private:
   std::recursive_mutex mutex_;
   Vec position_{}, velocity_{}, effort_{}, command_{}, held_{}, lower_{}, upper_{};
   Vec firmware_position_{}, motor_position_{};
+  std::optional<piper_x_driver::ArmGravityModel> precision_gravity_;
   std::unique_ptr<PrecisionMit> precision_;
   std::optional<piper_x_driver::MitTarget> precision_hold_;
   // Retain receive times with the exact measured values; feedback is never

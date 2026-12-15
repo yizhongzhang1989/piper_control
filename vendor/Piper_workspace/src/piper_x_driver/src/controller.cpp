@@ -1411,6 +1411,9 @@ MitTarget Controller::send_mit(
   out.velocity = (mit_velocity_reference_only && !command.direct_analytic_velocity) ? Vec6{} : command.velocity;
   out.direct_analytic_velocity = command.direct_analytic_velocity;
   out.precision_encoding = command.precision_encoding;
+  out.native_gains = command.native_gains;
+  out.kp_codes = command.kp_codes;
+  out.kd_codes = command.kd_codes;
   out.kp = effective_kp;
   out.kd = resolved_kd;
   out.position_quantization_compensation_scale = command.position_quantization_compensation_scale;

@@ -26,7 +26,8 @@ pytestmark = pytest.mark.skipif(os.environ.get("PIPER_TEST_ROS2_VCAN") != "1",
 @pytest.mark.parametrize('use_spatial', [False, True, 'j3', 'j3_fast', 'j3_bandwidth', 'j3_taper', 'j3_phase_lead', 'j3_quant_j4', 'friction_gate', 'cartesian_hold', 'torque_dither'])
 @pytest.mark.parametrize('initial_control,initial_motion', [(2, 6), (0, 5)])
 def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial_control, initial_motion, use_spatial, cartesian_stiffness, *, fixed_probe_damping=1.5, joint_feedback_gains=(.5,.08,10.)):
-    precision = cartesian_stiffness == 'precision'
+    native = cartesian_stiffness == 'native_mit'
+    precision = native or cartesian_stiffness == 'precision'
     if precision:
         cartesian_stiffness = 500.
     fixed_probe = str(cartesian_stiffness).startswith('fixed_probe_')
@@ -179,7 +180,8 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
         if fixed_probe_gravity:
             contents.update(gravity_scale=1.,gravity_position_fraction=[1.,1.,1.,0.,1.,1.])
     if precision:
-        contents = yaml.safe_load((default_config().parent/"profiles/arm_2_precision.yaml").read_text())
+        precision_name = "arm_2_native.yaml" if native else "arm_2_precision.yaml"
+        contents = yaml.safe_load((default_config().parent/"profiles"/precision_name).read_text())
         contents["precision_mit"]["arm_id"] = config["id"]
     profile.write_text(yaml.safe_dump(contents))
     bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
@@ -299,6 +301,12 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
             held = t.read()["precision_mit"]
             assert held["velocity_rad_s"] == [0.]*6
             assert held["support_nm"][0] > 0.
+            if native:
+                profile = contents["native_mit"]
+                actual = held["native_mit"]
+                assert actual["kd_codes"] == profile["kd_codes"]
+                assert actual["inertia_kg_m2"][0] == pytest.approx(.14131868, abs=.00001)
+                assert any(k < k0 for k, k0 in zip(actual["kp_codes"], profile["kp_codes"]))
             start = len(frames)
             time.sleep(.1)
             after = frames[start:]
@@ -307,6 +315,9 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
                 assert commands and len(set(commands)) == 1
                 data = commands[-1]
                 assert (data[2] << 4 | data[3] >> 4) == 2047
+                if native:
+                    assert ((data[3] & 15) << 8 | data[4]) == actual["kp_codes"][j]
+                    assert (data[5] << 4 | data[6] >> 4) == actual["kd_codes"][j]
                 assert abs(int.from_bytes(data[:2],"big")*25/65535-12.5-held["motor_target_rad"][j]) < .000382
             assert not any(i in (0x155,0x156,0x157) for i,_ in frames)
             state["feedback"] = False
@@ -841,3 +852,7 @@ def test_low_frequency_fixed_target_probe_native_lifecycle(tmp_path,scenario):
 
 def test_precision_dual_encoder_gravity_and_frozen_stop(tmp_path):
     test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, 0, 5, False, "precision")
+
+
+def test_native_gain_codes_and_inertia_survive_stop(tmp_path):
+    test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, 0, 5, False, "native_mit")

@@ -10,6 +10,8 @@ Dashboard 是 ROS 客户端，关闭网页不会关闭机械臂控制器。
 
 新臂标定、双编码器映射、显式重力补偿、标准接口与实例选择见 [MIT 运动精度标定](docs/precision-mit.md)。
 
+原生 MIT 增益码、根据关节惯量调整整臂刚度及跟踪误差预算见[原生阻抗调节](docs/native-impedance.md)。
+
 ## 构建与启动
 
 第一次接入 USB-CAN，按 [USB-CAN 首次配置](docs/usb-can-setup.md) 配置驱动、

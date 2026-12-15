@@ -34,12 +34,32 @@ PrecisionMit::PrecisionMit(const YAML::Node &profile, const std::string &arm, co
           p["end_effector"].as<std::string>() == tool, "MIT precision instance/tool mismatch");
   for (const auto &item : profile) {
     const auto key = item.first.as<std::string>();
-    require(key == "precision_mit" || key == "kp" || key == "kd" || key == "actuation_mode",
+    require(key == "precision_mit" || key == "kp" || key == "kd" || key == "native_mit" || key == "actuation_mode",
             "MIT precision cannot be mixed with other compensation profiles");
   }
   require(profile["actuation_mode"].as<std::string>() == "mit", "MIT precision requires MIT");
-  field(profile, "kp", .01, 500.);
-  field(profile, "kd", .01, 100.);
+  if (const auto native = profile["native_mit"]) {
+    require(!profile["kp"] && !profile["kd"], "Cannot mix native and equivalent MIT gains");
+    require(native.IsMap() && native.size() == 7, "Expected exact native MIT schedule");
+    const auto kp = native["kp_codes"].as<std::vector<int>>();
+    const auto kd = native["kd_codes"].as<std::vector<int>>();
+    require(kp.size() == 6 && kd.size() == 6, "Expected six native MIT gain codes");
+    for (size_t i=0; i<6; ++i) {
+      require(kp[i] >= 1 && kp[i] < 4095 && kd[i] > 2048 && kd[i] < 4095,
+              "Invalid native MIT gains");
+      kp_codes_[i] = kp[i];
+      kd_codes_[i] = kd[i];
+    }
+    inertia_ref_ = field(native, "inertia_ref", 1e-6, 10.);
+    outer_stiffness_ = field(native, "outer_stiffness", .01, 500.);
+    stiffness_ = checked(native["stiffness_scale"].as<double>(), .95, 1.);
+    trim_ = checked(native["inertia_trim"].as<double>(), 0., .02);
+    slew_ = checked(native["slew_per_s"].as<double>(), .001, .02);
+    native_ = true;
+  } else {
+    field(profile, "kp", .01, 500.);
+    field(profile, "kd", .01, 100.);
+  }
   lead_ = field(p, "dynamic_position_lead_s", -.02, .02);
   delay_ = checked(p["integral_reference_delay_s"].as<double>(), 0., .025);
   ki_ = field(p, "integral_gain", 0., 500.);
@@ -97,6 +117,17 @@ double PrecisionMit::map(double q) const {
   return d[3];
 }
 
+void PrecisionMit::configure_native(const piper_x_driver::ArmGravityModel *model, Vec &kp, Vec &kd) {
+  if (!native_) return;
+  require(model != nullptr, "Native MIT requires an instance inertia model");
+  model_ = model;
+  factors_.fill(1.);
+  for (size_t i=0; i<6; ++i) {
+    kp[i] = checked(kp_codes_[i]*piper_x_driver::MIT_KP_LSB[i], .01, 500.);
+    kd[i] = checked((kd_codes_[i]*10./4095.-5.)*piper_x_driver::MIT_GAIN_SCALE[i], .001, 100.);
+  }
+}
+
 void PrecisionMit::seed(const Vec &output, const Vec &motor, const Vec &kp, const Vec &kd) {
   Vec offset{};
   for (size_t i = 0; i < 6; ++i) {
@@ -111,6 +142,14 @@ void PrecisionMit::seed(const Vec &output, const Vec &motor, const Vec &kp, cons
   last_.position = motor;
   last_.kp = kp;
   last_.kd = kd;
+  if (native_) {
+    require(model_ != nullptr, "Native MIT is not configured");
+    factors_.fill(1.);
+    inertia_ = model_->inertias(output);
+    last_.native_gains = true;
+    last_.kp_codes = kp_codes_;
+    last_.kd_codes = kd_codes_;
+  }
   last_.precision_encoding = true;
   last_.direct_analytic_velocity = true;
   last_.position_quantization_compensation_scale = 1.;
@@ -141,6 +180,18 @@ PrecisionMit::Target PrecisionMit::advance(
   }
   const double blend = right.t > left.t ? std::clamp((at-left.t)/(right.t-left.t), 0., 1.) : 0.;
   Target command = last_;
+  Vec factors = factors_, inertia = inertia_;
+  if (native_) {
+    inertia = model_->inertias(output);
+    for (size_t i=0; i<6; ++i) {
+      const double ratio = checked(inertia[i]/inertia_ref_[i], .5, 1.8);
+      const double reduction = trim_*std::clamp((1.-ratio)/.30, 0., 1.);
+      const double goal = std::max(.95, stiffness_-reduction);
+      factors[i] += std::clamp(goal-factors[i], -slew_*dt, slew_*dt);
+      command.kp_codes[i] = std::max(1, static_cast<int>(std::floor(kp_codes_[i]*factors[i]+.5)));
+      command.kp[i] = command.kp_codes[i]*piper_x_driver::MIT_KP_LSB[i];
+    }
+  }
   Vec bias{}, outer{}, filtered{}, offset{}, residual = residual_;
   for (size_t i = 0; i < 6; ++i) {
     const double ref = left.q[i] + blend*(right.q[i]-left.q[i]);
@@ -165,7 +216,7 @@ PrecisionMit::Target PrecisionMit::advance(
     const double bounded = std::clamp(gain_[i]*deadzone(error, deadband_[i]), -bound_[i], bound_[i]);
     filtered[i] = filtered_[i] - std::expm1(-2.*M_PI*cutoff_[i]*dt)*(bounded-filtered_[i]);
     const double ff = checked(friction_[i]*std::tanh(v[i]/scale_) + acceleration_[i]*a, -.003, .003);
-    const double demand = checked(command.kp[i]*(filtered[i]+ff), -limit_[i], limit_[i]);
+    const double demand = checked((native_ ? outer_stiffness_[i] : command.kp[i])*(filtered[i]+ff), -limit_[i], limit_[i]);
     outer[i] = outer_[i] + std::clamp(demand-outer_[i], -rate_[i]*dt, rate_[i]*dt);
     command.torque[i] = bias[i]+outer[i];
   }
@@ -178,6 +229,8 @@ PrecisionMit::Target PrecisionMit::advance(
   filtered_ = filtered;
   outer_ = outer;
   residual_ = residual;
+  factors_ = factors;
+  inertia_ = inertia;
   offset_ = offset;
   return last_ = command;
 }

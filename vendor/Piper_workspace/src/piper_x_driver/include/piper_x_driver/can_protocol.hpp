@@ -94,6 +94,10 @@ struct MitTarget {
   // Kd*v and encoded Kd*v folded into torque. Default retains legacy encoding.
   bool direct_analytic_velocity{false};
   bool precision_encoding{false};
+  // Zero arrays select the historical equivalent-gain path. Native mode
+  // specifies both 12-bit fields, with no second gain quantization.
+  bool native_gains{false};
+  std::array<int, 6> kp_codes{}, kd_codes{};
 
   bool operator==(const MitTarget & other) const noexcept {
     return position == other.position && velocity == other.velocity &&
@@ -102,7 +106,8 @@ struct MitTarget {
            position_quantization_compensation_scale == other.position_quantization_compensation_scale &&
            position_quantization_compensation_mask == other.position_quantization_compensation_mask &&
            direct_analytic_velocity == other.direct_analytic_velocity &&
-           precision_encoding == other.precision_encoding;
+           precision_encoding == other.precision_encoding &&
+           native_gains == other.native_gains && kp_codes == other.kp_codes && kd_codes == other.kd_codes;
   }
 };
 

@@ -4,6 +4,7 @@
 #include <vector>
 #include <yaml-cpp/yaml.h>
 #include <piper_x_driver/can_protocol.hpp>
+#include <piper_x_driver/gravity.hpp>
 
 namespace piper_control {
 
@@ -14,6 +15,12 @@ class PrecisionMit {
   using Vec = std::array<double, 6>;
   using Target = piper_x_driver::MitTarget;
   PrecisionMit(const YAML::Node &profile, const std::string &arm, const std::string &tool);
+  void configure_native(const piper_x_driver::ArmGravityModel *model, Vec &kp, Vec &kd);
+  bool native() const { return native_; }
+  const Vec &inertias() const { return inertia_; }
+  const Vec &factors() const { return factors_; }
+  double scale() const { return stiffness_; }
+  double trim() const { return trim_; }
   void seed(const Vec &output, const Vec &motor, const Vec &kp, const Vec &kd);
   Target advance(const Vec &q, const Vec &v, const Vec &output, const Vec &motor,
                  const Vec &speed, const Vec &lower, const Vec &upper, double dt);
@@ -34,6 +41,10 @@ class PrecisionMit {
   Vec ki_, irate_, ilimit_;
   Vec residual_{}, offset_{}, previous_v_{}, filtered_{}, outer_{}, bias_{};
   Target last_{};
-  bool seeded_{};
+  bool seeded_{}, native_{};
+  const piper_x_driver::ArmGravityModel *model_{};
+  std::array<int, 6> kp_codes_{}, kd_codes_{};
+  Vec inertia_ref_{}, inertia_{}, factors_{}, outer_stiffness_{};
+  double stiffness_{1.}, trim_{}, slew_{.02};
 };
 }  // namespace piper_control

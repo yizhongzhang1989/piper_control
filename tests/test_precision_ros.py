@@ -19,7 +19,14 @@ PROFILE = yaml.safe_load(
 )
 
 
-@pytest.mark.parametrize("runtime", [dict(PROFILE, _launch_max_velocity=0.3)], indirect=True)
+NATIVE = yaml.safe_load(
+    (Path(__file__).parents[1] / "config/profiles/arm_2_native.yaml").read_text()
+)
+
+
+@pytest.mark.parametrize(
+    "runtime", [dict(p, _launch_max_velocity=0.3) for p in (PROFILE, NATIVE)], indirect=True
+)
 def test_precision_record_replay_and_stop(runtime):
     t, client, port, _, log, _ = runtime
 

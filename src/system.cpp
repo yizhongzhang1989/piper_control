@@ -203,10 +203,13 @@ CallbackReturn PiperSystem::on_configure(const rclcpp_lifecycle::State &) {
     lead_horizon_.fill(0.); lead_limit_.fill(0.); lead_rate_.fill(0.); lead_torque_.fill(0.);
     cartesian_feedback_.reset();
     precision_.reset();
+    precision_gravity_.reset();
     precision_hold_.reset();
     const auto profile_path = parameter("control_profile");
     if (!profile_path.empty() && profile_path != "source") {
       const auto profile = YAML::LoadFile(profile_path);
+      if (profile["native_mit"] && !profile["precision_mit"])
+        throw std::invalid_argument("Native gains require a precision MIT configuration");
       if (profile["precision_mit"]) {
         if (!fleet_->gravity_model(config.id) || !velocity_interface_available_ ||
             max_velocity_ <= 0. || max_velocity_ > 3.)
@@ -216,6 +219,11 @@ CallbackReturn PiperSystem::on_configure(const rclcpp_lifecycle::State &) {
                              parameter("gravity_sha256").size() != 64))
           throw std::invalid_argument("Precision MIT requires the verified gravity model digest");
         precision_ = std::make_unique<PrecisionMit>(profile, config.id, config.end_effector);
+        // FleetConfig substitutes the selected terminal into its model.
+        // Precision calibration binds the complete fitted load instead: use
+        // the very same model for both feedforward and the inertia schedule.
+        precision_gravity_ = piper_x_driver::load_gravity_model(config.gravity_config);
+        precision_->configure_native(&*precision_gravity_, kp_, kd_);
         gravity = 1.;
         friction = 0.;
         gravity_position_fraction_.fill(0.);
@@ -894,7 +902,8 @@ CallbackReturn PiperSystem::on_configure(const rclcpp_lifecycle::State &) {
         firmware_position_control_ && firmware_cpv_response_);
       std::optional<piper_x_driver::ArmGravityModel> gm;
       std::optional<piper_x_driver::ArmFrictionModel> fm;
-      if (const auto * model = fleet_->gravity_model(config.id)) gm = *model;
+      if (precision_gravity_) gm = *precision_gravity_;
+      else if (const auto * model = fleet_->gravity_model(config.id)) gm = *model;
       if (const auto * model = fleet_->friction_model(config.id)) fm = *model;
       native_ = std::make_unique<piper_x_driver::Controller>(*arm_, &PiperSystem::now,
         fleet_->effectors.at(config.end_effector), gravity, gm, friction, fm,
@@ -2012,6 +2021,17 @@ void PiperSystem::publish() {
     out << ",\"integral_nm\":"; array(out, precision_->bias());
     out << ",\"outer_nm\":"; array(out, precision_->outer());
     out << ",\"seeded\":" << precision_hold_.has_value();
+    if (precision_->native()) {
+      out << ",\"native_mit\":{\"stiffness_scale\":" << precision_->scale()
+          << ",\"inertia_trim\":" << precision_->trim() << ",\"inertia_kg_m2\":";
+      array(out, precision_->inertias());
+      out << ",\"scale_before_quantization\":"; array(out, precision_->factors());
+      if (precision_hold_) {
+        out << ",\"kp_codes\":"; array(out, precision_hold_->kp_codes);
+        out << ",\"kd_codes\":"; array(out, precision_hold_->kd_codes);
+      }
+      out << '}';
+    }
     if (precision_hold_) {
       out << ",\"motor_target_rad\":"; array(out, precision_hold_->position);
       out << ",\"velocity_rad_s\":"; array(out, precision_hold_->velocity);

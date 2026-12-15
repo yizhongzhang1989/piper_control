@@ -51,6 +51,9 @@ def robot_description(config_file, backend="sim", namespace=None, control_profil
     if profile != "source":
         profile = str(Path(profile).expanduser().resolve(strict=True))
         settings = yaml.safe_load(Path(profile).read_text()) or {}
+        if isinstance(settings, dict) and "native_mit" in settings:
+            from .native_impedance import NativeImpedance
+            NativeImpedance.from_profile(settings)
         if isinstance(settings, dict) and "precision_mit" in settings:
             precision = settings["precision_mit"]
             if precision.get("gravity_sha256", digest) != digest:
