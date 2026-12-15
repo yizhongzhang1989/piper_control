@@ -39,7 +39,13 @@ def test_lower_inertia_reduces_codes_and_retains_damping():
 @pytest.mark.parametrize(
     "invalid",
     [
-        {"stiffness_scale": 1.01},
+        {"stiffness_scale": 1.251},
+        {"stiffness_scale": 0.749},
+        {"kp_delta": 5.01},
+        {"kp_span": -0.1},
+        {"kp_span": 5.01},
+        {"stiffness_scale": 1.0, "inertia_trim": 0.0, "kp_delta": -2.0, "kp_span": 4.0},
+        {"kp_delta": 1.0},
         {"stiffness_scale": 0},
         {"inertia_trim": 0.03},
         {"kd_codes": [2047] * 6},
@@ -108,3 +114,49 @@ def test_native_candidate_changes_only_scale_and_trim():
         broken["native_mit"].update(bad)
         with pytest.raises(ValueError):
             candidate_profile(broken, 0.98, 0.01)
+
+
+@pytest.mark.parametrize("ratio,offset", [(0.7, -41), (1.0, 0), (1.3, 41)])
+def test_bilateral_inertia_range_reaches_at_least_five(ratio, offset):
+    m = schedule(stiffness_scale=1.0, inertia_trim=0.0, kp_span=5.0)
+    previous = (1.0,) * 6
+    inertia = [ratio * x for x in m.inertia_ref]
+    for _ in range(3200):
+        previous, codes = m.step(previous, inertia, 0.005)
+    assert codes == tuple(k + offset for k in m.kp_codes)
+    if offset:
+        assert all(abs(x - y) >= 5 for x, y in zip(m.raw_gains(codes)[0], m.raw_gains()[0]))
+
+
+def test_peak_checked_before_ramp_and_relative_endpoints():
+    for scale, expected in [(0.75, 124), (1.25, 206)]:
+        m = schedule(stiffness_scale=scale, inertia_trim=0.0)
+        assert m.code_bounds(165) == (expected, expected)
+    # Wrist baseline is legal; adding 5 would exceed the existing wrist limit.
+    with pytest.raises(ValueError, match="envelope"):
+        schedule(
+            kp_codes=[165, 165, 144, 1940, 271, 197],
+            stiffness_scale=1.0,
+            inertia_trim=0.0,
+            kp_span=5.0,
+        )
+    with pytest.raises(ValueError, match="envelope"):
+        schedule(
+            kp_codes=[40, 165, 144, 390, 271, 197],
+            stiffness_scale=1.0,
+            inertia_trim=0.0,
+            kp_span=5.0,
+        )
+
+
+def test_offset_can_ramp_back_to_baseline_without_a_jump():
+    high = schedule(stiffness_scale=1.0, inertia_trim=0.0, kp_delta=5.0)
+    fixed = schedule(stiffness_scale=1.0, inertia_trim=0.0)
+    previous = (1.0,) * 6
+    for _ in range(3000):
+        previous, codes = high.step(previous, high.inertia_ref, 0.005)
+    for _ in range(3000):
+        previous, new = fixed.step(previous, fixed.inertia_ref, 0.005)
+        assert all(0 <= before - after <= 1 for before, after in zip(codes, new))
+        codes = new
+    assert codes == fixed.kp_codes

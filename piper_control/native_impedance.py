@@ -9,8 +9,8 @@ from pathlib import Path
 class NativeImpedance:
     """A reviewed wire baseline, not inferred physical motor constants.
 
-    Stiffness may only be reduced. Damping stays at the measured codes. The
-    inertia schedule is a small trim, not a full inertia-proportional gain.
+    Keep damping codes fixed. Use either relative scale/trim or a native
+    offset and a bilateral span about the reference inertia.
     """
 
     kp_codes: tuple
@@ -19,6 +19,8 @@ class NativeImpedance:
     stiffness_scale: float = 1.0
     inertia_trim: float = 0.0
     slew_per_s: float = 0.02
+    kp_delta: float = 0.0
+    kp_span: float = 0.0
 
     def __post_init__(self):
         for key in ("kp_codes", "kd_codes", "inertia_ref"):
@@ -31,13 +33,45 @@ class NativeImpedance:
         if any(type(x) is not int or not 2048 < x < 4095 for x in self.kd_codes):
             raise ValueError("Expected positive native damping codes")
         for value, lo, hi in [
-            (self.stiffness_scale, 0.95, 1.0),
+            (self.stiffness_scale, 0.75, 1.25),
+            (self.kp_delta, -5.0, 5.0),
+            (self.kp_span, 0.0, 5.0),
             (self.inertia_trim, 0.0, 0.02),
             (self.slew_per_s, 0.001, 0.02),
             *((x, 1e-6, 10.0) for x in self.inertia_ref),
         ]:
             if type(value) not in (int, float) or not lo <= value <= hi:
                 raise ValueError("Native schedule outside commissioning envelope")
+
+        if abs(self.kp_delta) + self.kp_span > 5 or (
+            (self.kp_delta or self.kp_span) and (self.stiffness_scale != 1 or self.inertia_trim)
+        ):
+            raise ValueError("Native Kp offset/span cannot stack with scale or trim")
+        scales = (24.75, 24.75, 28.41, 2.10, 1.36, 1.0)
+        ceilings = (750.0, 750.0, 750.0, 500.0, 500.0, 500.0)
+        for base, kd, scale, limit in zip(self.kp_codes, self.kd_codes, scales, ceilings):
+            low, high = self.code_bounds(base)
+            if (
+                low < 1
+                or high >= 4095
+                or base * 500 / 4095 * scale > 500
+                or high * 500 / 4095 * scale > limit
+                or (kd * 10 / 4095 - 5) * scale > 100
+            ):
+                raise ValueError("Native gain exceeds the configured joint envelope")
+
+    def _factor(self, base, ratio):
+        if self.kp_delta or self.kp_span:
+            shift = self.kp_delta + self.kp_span * min(1.0, max(-1.0, (ratio - 1.0) / 0.20))
+            return 1.0 + shift * 4095 / (500 * base)
+        return max(
+            0.75,
+            self.stiffness_scale - self.inertia_trim * min(1.0, max(0.0, (1.0 - ratio) / 0.30)),
+        )
+
+    def code_bounds(self, base):
+        """Steady-state endpoints, excluding the ramp from the nominal code."""
+        return tuple(math.floor(base * self._factor(base, ratio) + 0.5) for ratio in (0.5, 1.8))
 
     @classmethod
     def from_profile(cls, profile):
@@ -51,33 +85,32 @@ class NativeImpedance:
             type(x) not in (int, float) or not 0.01 <= x <= 500 for x in outer
         ):
             raise ValueError("Invalid outer calibration")
-        if set(raw) != set(cls.__dataclass_fields__):
+        if (set(raw) | {"kp_delta", "kp_span"}) != set(cls.__dataclass_fields__):
             raise ValueError("Invalid native gain fields")
-        schedule = cls(**raw)
-        scales = (24.75, 24.75, 28.41, 2.10, 1.36, 1.0)
-        k, d = schedule.raw_gains()
-        if any(kp * s > 500 or kd * s > 100 for kp, kd, s in zip(k, d, scales)):
-            raise ValueError("Native gain exceeds the configured joint envelope")
-        return schedule
+        return cls(**raw)
 
     def step(self, previous, inertia, dt):
         if not 0.0005 <= dt <= 0.020 or len(previous) != 6 or len(inertia) != 6:
             raise ValueError("Invalid sample interval or joint count")
         factors, codes = [], []
         for base, old, measured, ref in zip(self.kp_codes, previous, inertia, self.inertia_ref):
-            if not 0.95 <= old <= 1 or not math.isfinite(measured) or measured <= 0:
+            # Permit a return from any previously valid schedule without
+            # snapping to the new profile's narrower target interval.
+            span = max(0.25, 5 * 4095 / (500 * base))
+            low, high = 1.0 - span, 1.0 + span
+            if not low <= old <= high or not math.isfinite(measured) or measured <= 0:
                 raise ValueError("Invalid stiffness or inertia")
             ratio = measured / ref
             if not 0.5 <= ratio <= 1.8:
                 raise ValueError("Inertia outside screened workspace")
-            desired = max(
-                0.95,
-                self.stiffness_scale - self.inertia_trim * min(1.0, max(0.0, (1.0 - ratio) / 0.30)),
-            )
+            desired = self._factor(base, ratio)
             step = dt * self.slew_per_s
             value = old + min(step, max(-step, desired - old))
             factors.append(value)
-            codes.append(max(1, math.floor(base * value + 0.5)))
+            code = math.floor(base * value + 0.5)
+            if not 1 <= code < 4095:
+                raise ValueError("Unrepresentable prior stiffness")
+            codes.append(code)
         return tuple(factors), tuple(codes)
 
     def raw_gains(self, kp_codes=None):
@@ -138,13 +171,19 @@ def qualify_stiffness(reference, trial, *, rms_margin_mm, limits_mm, required_se
     return {"within_budget": not issues, "rms_ceiling_mm": ceiling, "issues": issues}
 
 
-def candidate_profile(source, stiffness_scale, inertia_trim):
-    """Change only the two scheduling knobs in a calibrated native profile."""
+def candidate_profile(source, stiffness_scale=1.0, inertia_trim=0.0, *, kp_delta=0.0, kp_span=0.0):
+    """Change only the scheduling knobs in a calibrated native profile."""
     import copy
 
     profile = copy.deepcopy(source)
     NativeImpedance.from_profile(profile)
-    profile["native_mit"].update(stiffness_scale=stiffness_scale, inertia_trim=inertia_trim)
+    native = profile["native_mit"]
+    native.update(stiffness_scale=stiffness_scale, inertia_trim=inertia_trim)
+    for key, value in (("kp_delta", kp_delta), ("kp_span", kp_span)):
+        if value == 0 and type(value) in (int, float):
+            native.pop(key, None)
+        else:
+            native[key] = value
     NativeImpedance.from_profile(profile)
     return profile
 
@@ -158,11 +197,31 @@ def main():
         description="Write an offline Piper stiffness candidate. No ROS or CAN access."
     )
     parser.add_argument("source", type=Path)
-    parser.add_argument("--scale", required=True, type=float)
-    parser.add_argument("--trim", required=True, type=float)
+    parser.add_argument(
+        "--scale", type=float, default=1.0, help="Whole-arm multiplier: 0.75 to 1.25"
+    )
+    parser.add_argument("--trim", type=float, default=0.0, help="Low-inertia reduction: 0 to 0.02")
+    parser.add_argument(
+        "--kp-delta", type=float, default=0.0, help="Signed offset in native Kp units"
+    )
+    parser.add_argument(
+        "--kp-span", type=float, default=0.0, help="Bilateral native Kp span, up to 5"
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    candidate = candidate_profile(yaml.safe_load(args.source.read_text()), args.scale, args.trim)
+    candidate = candidate_profile(
+        yaml.safe_load(args.source.read_text()),
+        args.scale,
+        args.trim,
+        kp_delta=args.kp_delta,
+        kp_span=args.kp_span,
+    )
+    schedule = NativeImpedance.from_profile(candidate)
+    for i, base in enumerate(schedule.kp_codes, 1):
+        lo, hi = schedule.code_bounds(base)
+        print(
+            f"J{i}: Kp {base * 500 / 4095:.4f} -> [{lo * 500 / 4095:.4f}, {hi * 500 / 4095:.4f}] (codes {lo}..{hi})"
+        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as out:
         out.write("# Offline candidate. Validate both complete trials before selection.\n")

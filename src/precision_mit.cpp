@@ -1,4 +1,5 @@
 #include "piper_control/precision_mit.hpp"
+#include <piper_x_driver/controller.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -40,7 +41,9 @@ PrecisionMit::PrecisionMit(const YAML::Node &profile, const std::string &arm, co
   require(profile["actuation_mode"].as<std::string>() == "mit", "MIT precision requires MIT");
   if (const auto native = profile["native_mit"]) {
     require(!profile["kp"] && !profile["kd"], "Cannot mix native and equivalent MIT gains");
-    require(native.IsMap() && native.size() == 7, "Expected exact native MIT schedule");
+    const auto optional = static_cast<size_t>(native["kp_delta"].IsDefined()) +
+                          static_cast<size_t>(native["kp_span"].IsDefined());
+    require(native.IsMap() && native.size() == 7 + optional, "Expected exact native MIT schedule");
     const auto kp = native["kp_codes"].as<std::vector<int>>();
     const auto kd = native["kd_codes"].as<std::vector<int>>();
     require(kp.size() == 6 && kd.size() == 6, "Expected six native MIT gain codes");
@@ -52,9 +55,14 @@ PrecisionMit::PrecisionMit(const YAML::Node &profile, const std::string &arm, co
     }
     inertia_ref_ = field(native, "inertia_ref", 1e-6, 10.);
     outer_stiffness_ = field(native, "outer_stiffness", .01, 500.);
-    stiffness_ = checked(native["stiffness_scale"].as<double>(), .95, 1.);
+    stiffness_ = checked(native["stiffness_scale"].as<double>(), .75, 1.25);
     trim_ = checked(native["inertia_trim"].as<double>(), 0., .02);
     slew_ = checked(native["slew_per_s"].as<double>(), .001, .02);
+    if (native["kp_delta"]) delta_ = checked(native["kp_delta"].as<double>(), -5., 5.);
+    if (native["kp_span"]) span_ = checked(native["kp_span"].as<double>(), 0., 5.);
+    require(std::abs(delta_) + span_ <= 5. &&
+            ((delta_ == 0. && span_ == 0.) || (stiffness_ == 1. && trim_ == 0.)),
+            "Native Kp offset/span cannot stack with scale or trim");
     native_ = true;
   } else {
     field(profile, "kp", .01, 500.);
@@ -117,7 +125,24 @@ double PrecisionMit::map(double q) const {
   return d[3];
 }
 
-void PrecisionMit::configure_native(const piper_x_driver::ArmGravityModel *model, Vec &kp, Vec &kd) {
+// The absolute knobs use protocol units, not equivalent Nm/rad. At ±20%
+// of reference inertia the bilateral schedule reaches its requested ends.
+double PrecisionMit::factor(size_t axis, double ratio) const {
+  if (delta_ != 0. || span_ != 0.) {
+    const double shift = delta_ + span_ * std::clamp((ratio-1.)/.20, -1., 1.);
+    return 1. + shift * 4095. / (500. * kp_codes_[axis]);
+  }
+  return std::max(.75, stiffness_ - trim_*std::clamp((1.-ratio)/.30, 0., 1.));
+}
+
+int PrecisionMit::code(size_t axis, double factor) const {
+  const int result = static_cast<int>(std::floor(kp_codes_[axis]*factor+.5));
+  require(result >= 1 && result < 4095, "Scheduled Kp outside native code range");
+  return result;
+}
+
+void PrecisionMit::configure_native(const piper_x_driver::ArmGravityModel *model,
+                                    Vec &kp, Vec &kd, Vec &limits) {
   if (!native_) return;
   require(model != nullptr, "Native MIT requires an instance inertia model");
   model_ = model;
@@ -125,6 +150,13 @@ void PrecisionMit::configure_native(const piper_x_driver::ArmGravityModel *model
   for (size_t i=0; i<6; ++i) {
     kp[i] = checked(kp_codes_[i]*piper_x_driver::MIT_KP_LSB[i], .01, 500.);
     kd[i] = checked((kd_codes_[i]*10./4095.-5.)*piper_x_driver::MIT_GAIN_SCALE[i], .001, 100.);
+    // Check both ends before opening CAN. Reserve only the required peak
+    // for this profile: a downstream clamp would invalidate the raw codes.
+    code(i, factor(i, .5));
+    const int peak = std::max(kp_codes_[i], code(i, factor(i, 1.8)));
+    const double required = peak*piper_x_driver::MIT_KP_LSB[i];
+    checked(required, .01, piper_x_driver::EXPERIMENTAL_JOINT_STIFFNESS_CEILINGS[i]);
+    limits[i] = std::max(limits[i], required);
   }
 }
 
@@ -185,10 +217,9 @@ PrecisionMit::Target PrecisionMit::advance(
     inertia = model_->inertias(output);
     for (size_t i=0; i<6; ++i) {
       const double ratio = checked(inertia[i]/inertia_ref_[i], .5, 1.8);
-      const double reduction = trim_*std::clamp((1.-ratio)/.30, 0., 1.);
-      const double goal = std::max(.95, stiffness_-reduction);
+      const double goal = factor(i, ratio);
       factors[i] += std::clamp(goal-factors[i], -slew_*dt, slew_*dt);
-      command.kp_codes[i] = std::max(1, static_cast<int>(std::floor(kp_codes_[i]*factors[i]+.5)));
+      command.kp_codes[i] = code(i, factors[i]);
       command.kp[i] = command.kp_codes[i]*piper_x_driver::MIT_KP_LSB[i];
     }
   }

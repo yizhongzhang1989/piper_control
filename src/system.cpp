@@ -223,7 +223,7 @@ CallbackReturn PiperSystem::on_configure(const rclcpp_lifecycle::State &) {
         // Precision calibration binds the complete fitted load instead: use
         // the very same model for both feedforward and the inertia schedule.
         precision_gravity_ = piper_x_driver::load_gravity_model(config.gravity_config);
-        precision_->configure_native(&*precision_gravity_, kp_, kd_);
+        precision_->configure_native(&*precision_gravity_, kp_, kd_, stiffness_limits_);
         gravity = 1.;
         friction = 0.;
         gravity_position_fraction_.fill(0.);
@@ -2023,6 +2023,7 @@ void PiperSystem::publish() {
     out << ",\"seeded\":" << precision_hold_.has_value();
     if (precision_->native()) {
       out << ",\"native_mit\":{\"stiffness_scale\":" << precision_->scale()
+          << ",\"kp_delta\":" << precision_->delta() << ",\"kp_span\":" << precision_->span()
           << ",\"inertia_trim\":" << precision_->trim() << ",\"inertia_kg_m2\":";
       array(out, precision_->inertias());
       out << ",\"scale_before_quantization\":"; array(out, precision_->factors());

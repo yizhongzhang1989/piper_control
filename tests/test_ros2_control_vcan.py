@@ -26,7 +26,9 @@ pytestmark = pytest.mark.skipif(os.environ.get("PIPER_TEST_ROS2_VCAN") != "1",
 @pytest.mark.parametrize('use_spatial', [False, True, 'j3', 'j3_fast', 'j3_bandwidth', 'j3_taper', 'j3_phase_lead', 'j3_quant_j4', 'friction_gate', 'cartesian_hold', 'torque_dither'])
 @pytest.mark.parametrize('initial_control,initial_motion', [(2, 6), (0, 5)])
 def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial_control, initial_motion, use_spatial, cartesian_stiffness, *, fixed_probe_damping=1.5, joint_feedback_gains=(.5,.08,10.)):
-    native = cartesian_stiffness == 'native_mit'
+    wide_delta = {'native_low': -5, 'native_high': 5}.get(cartesian_stiffness)
+    bilateral = cartesian_stiffness == 'native_span'
+    native = cartesian_stiffness == 'native_mit' or wide_delta is not None or bilateral
     precision = native or cartesian_stiffness == 'precision'
     if precision:
         cartesian_stiffness = 500.
@@ -183,6 +185,15 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
         precision_name = "arm_2_native.yaml" if native else "arm_2_precision.yaml"
         contents = yaml.safe_load((default_config().parent/"profiles"/precision_name).read_text())
         contents["precision_mit"]["arm_id"] = config["id"]
+        if wide_delta is not None or bilateral:
+            from piper_control.native_impedance import candidate_profile
+            if bilateral:
+                contents = candidate_profile(contents, kp_span=5.)
+                # Exercise opposite ends of the inertia law simultaneously
+                # against the same measured pose, with synthetic reference loads.
+                contents["native_mit"]["inertia_ref"] = [.1, .5, .25, .05, .009, .0012]
+            else:
+                contents = candidate_profile(contents, kp_delta=wide_delta)
     profile.write_text(yaml.safe_dump(contents))
     bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
     bus.bind(("testcan0",)); bus.setblocking(False)
@@ -296,6 +307,12 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
             target[0] += .006
             t.position(target)
             wait_for(lambda: t.read()["precision_mit"]["motor_target_rad"][0] > .105, log.read_text)
+            if wide_delta is not None or bilateral:
+                base = contents["native_mit"]["kp_codes"]
+                signs = [1, -1, 1, -1, 1, -1] if bilateral else [1 if wide_delta > 0 else -1]*6
+                expected = [k + 41*sign for k,sign in zip(base, signs)]
+                wait_for(lambda: t.read()["precision_mit"]["native_mit"]["kp_codes"] == expected,
+                         log.read_text, timeout=23.)
             t.hold()
             wait_for(lambda: not t.read()["ros2_control"]["claimed"], log.read_text)
             held = t.read()["precision_mit"]
@@ -306,7 +323,14 @@ def test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, initial
                 actual = held["native_mit"]
                 assert actual["kd_codes"] == profile["kd_codes"]
                 assert actual["inertia_kg_m2"][0] == pytest.approx(.14131868, abs=.00001)
-                assert any(k < k0 for k, k0 in zip(actual["kp_codes"], profile["kp_codes"]))
+                if wide_delta is None and not bilateral:
+                    assert any(k < k0 for k, k0 in zip(actual["kp_codes"], profile["kp_codes"]))
+                else:
+                    assert actual["kp_codes"] == expected
+                    for j in range(6):
+                        codes = [((data[3]&15)<<8) | data[4] for ident, data in frames if ident == 0x15A+j]
+                        assert codes[0] == base[j] and codes[-1] == expected[j]
+                        assert set(np.diff(codes)) == {0, signs[j]}
             start = len(frames)
             time.sleep(.1)
             after = frames[start:]
@@ -856,3 +880,8 @@ def test_precision_dual_encoder_gravity_and_frozen_stop(tmp_path):
 
 def test_native_gain_codes_and_inertia_survive_stop(tmp_path):
     test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, 0, 5, False, "native_mit")
+
+
+@pytest.mark.parametrize('mode', ['native_low', 'native_high', 'native_span'])
+def test_native_five_unit_ramp_reaches_wire_endpoint(tmp_path, mode):
+    test_native_can_button_priority_recovery_and_shutdown_hold(tmp_path, 0, 5, False, mode)
