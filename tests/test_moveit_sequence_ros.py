@@ -11,12 +11,11 @@ pytest.importorskip("moveit_msgs.action")
 import test_ros2_control_ros
 from action_msgs.msg import GoalStatus
 from moveit_msgs.msg import MoveItErrorCodes
+from piper_control.model import RobotModel
+from piper_control.moveit_sequence import LinkModel
 from robot_application_toolkit.moveit_client import MoveItSequenceClient
 from test_moveit_sequence import START, sequence
 from test_ros2_control_ros import controllers, wait_for
-
-from piper_control.model import RobotModel
-from piper_control.moveit_sequence import LinkModel
 
 runtime = test_ros2_control_ros.runtime
 
@@ -230,7 +229,7 @@ def test_same_feature_application_uses_piper_simulated_driver(
         assert all(
             r["source"] == "FollowJointTrajectory.feedback.actual" for r in result["observations"]
         )
-        assert run.speed_l is None and run.acc_l is None
+        assert run.rate_feedback == []
         assert robot.query_state()["backend"] == "simulation"
         assert np.linalg.norm(np.asarray(result["final_tcp_m"]) - pose["position"]) < 0.003
     finally:

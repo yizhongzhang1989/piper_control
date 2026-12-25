@@ -100,6 +100,18 @@ class PiperSequenceProvider:
             collision_checked=False,
             producer_heartbeat=True,
             producer_heartbeat_timeout_s=1.5,
+            execution=dict(
+                planner="driver_joint_spline",
+                controller="follow_joint_trajectory",
+                cancel="goal_uuid",
+                completion="hold_and_release",
+                producer_loss="hold_and_release",
+            ),
+            observation=dict(
+                source="FollowJointTrajectory.feedback.actual",
+                position="measured_joints_fk",
+                rates=[],
+            ),
             rate_basis=dict(
                 source="URDF joint velocity and explicit sequence planning configuration",
                 joint_velocity=list(limits.velocity),
