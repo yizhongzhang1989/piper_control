@@ -411,6 +411,7 @@ class RobotController:
                                        if len(self._cycle_times) > 1 else 0.))
         result["errors"] = list(data.get("errors", [])) + ([self._error] if self._error else [])
         result['control_lease'] = self.control_lease.snapshot()
+        result['command_generation'] = self._epoch
         result['frames'] = self.frames()
         result['motor_velocity_guard'] = self._velocity_guard_status()
         result['tcp_pose_reference'] = (pose_from_matrix(np.linalg.inv(self._reference_frame) @ self.model.forward(q))
@@ -1002,7 +1003,12 @@ class RobotController:
             via, pose = self._base_pose(via, frame), self._base_pose(pose, frame)
         return self._submit(self.planner.cartesian(start, pose, via, duration, speed, angular_speed), "movec", epoch)
 
-    def motion(self, motion_id):
+    def motion(self, motion_id, *, cursor=None):
+        provider = getattr(self, "sequence_provider", None)
+        if provider is not None and (evidence := provider.evidence.get(motion_id, cursor=cursor)) is not None:
+            return evidence
+        if cursor is not None:
+            raise ValueError("No sequence evidence for this UUID")
         with self._lock:
             if self._motion and self._motion["id"] == motion_id:
                 return copy.deepcopy(self._motion)

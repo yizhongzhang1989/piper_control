@@ -1,0 +1,7 @@
+# Planning references for the standard Cartesian sequence provider.
+# These are not measured actuator maxima. Velocity uses the individual URDF
+# joint limits (and any explicitly configured lower joint limit). The dashboard
+# scales these references over 1..100% separately for every path phase.
+joint_acceleration: [3.0, 3.0, 3.0, 3.0, 3.0, 3.0]  # rad/s^2
+linear_velocity: 0.2  # m/s
+angular_velocity: 0.8  # rad/s

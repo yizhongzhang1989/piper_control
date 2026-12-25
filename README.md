@@ -23,7 +23,8 @@ Dashboard 是 ROS 客户端，关闭网页不会关闭机械臂控制器。
 ```bash
 sudo apt install ros-humble-controller-manager ros-humble-joint-trajectory-controller \
   ros-humble-joint-state-broadcaster ros-humble-forward-command-controller \
-  ros-humble-ros2controlcli ros-humble-control-msgs ros-humble-robot-state-publisher
+  ros-humble-ros2controlcli ros-humble-control-msgs ros-humble-robot-state-publisher \
+  ros-humble-moveit-msgs
 bash scripts/build_ros.sh
 source install/setup.bash
 ```
@@ -81,6 +82,8 @@ ros2 launch piper_control dashboard.launch.py dashboard_port:=8090
 | --- | --- | --- |
 | 关节反馈 | `joint_states` | `sensor_msgs/msg/JointState` |
 | 定时轨迹 | `joint_trajectory_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` |
+| 笛卡尔序列预检 | `plan_sequence_path` | `moveit_msgs/srv/GetMotionSequence` |
+| 笛卡尔序列执行/取消 | `sequence_move_group` | `moveit_msgs/action/MoveGroupSequence` |
 | 轨迹 topic | `joint_trajectory_controller/joint_trajectory` | `trajectory_msgs/msg/JointTrajectory` |
 | 即时关节目标 | `forward_position_controller/commands` | `std_msgs/msg/Float64MultiArray` |
 | 控制器切换 | `controller_manager/switch_controller` | `controller_manager_msgs/srv/SwitchController` |
@@ -93,6 +96,14 @@ ros2 launch piper_control dashboard.launch.py dashboard_port:=8090
 正时长和笛卡尔规划转成标准轨迹 action。
 状态及工具坐标仍通过 `state`、`control` 提供应用兼容；旧专用实验不会绕过标准控制器执行。
 完整命令、控制权边界、停止／恢复及迁移范围见 [ros2_control 接入](docs/ros2-control.md)。
+
+序列使用 `joint_spline_sequence` pipeline，驱动规划后交给现有轨迹控制器执行。
+速度百分比基于 URDF 关节速度与 [sequence_planning.yaml](config/sequence_planning.yaml)
+中的规划参考值，加速度独立缩放；100% 不表示实测电机最大能力。
+预检不使能，执行要求已使能并取得控制权，取消或失联后保持并释放。
+除标准 action 外，客户端需遵循工具库 `docs/moveit-sequences.md` 的 UUID 心跳及逐段观测契约。
+支持 LIN/CIRC 与恒姿态相切连接，不自动生成拐角圆角或检查碰撞；当前只通过隔离仿真，
+新设备仍需真机验收。
 
 物理按钮始终优先：接管时硬件层立即停止写指令、停用运动控制器并终止旧任务。
 按钮释放后，新显式控制请求从当前姿态恢复；旧轨迹不继续。

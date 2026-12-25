@@ -14,7 +14,8 @@ root = Path(os.environ.get("PIPER_ROS_EXTRAS_ROOT", str(Path(sys.argv[1]) / ".ru
 root.mkdir(parents=True, exist_ok=True)
 packages = ["ros-humble-controller-manager", "ros-humble-joint-trajectory-controller",
             "ros-humble-joint-state-broadcaster", "ros-humble-forward-command-controller",
-            "ros-humble-ros2controlcli", "ros-humble-control-msgs", "ros-humble-robot-state-publisher"]
+            "ros-humble-ros2controlcli", "ros-humble-control-msgs", "ros-humble-robot-state-publisher",
+            "ros-humble-moveit-msgs"]
 env = dict(os.environ, LC_ALL="C")
 plan = subprocess.check_output(["apt-get", "-s", "install", *packages], text=True, env=env)
 missing = re.findall(r"^Inst (\S+)", plan, re.M)

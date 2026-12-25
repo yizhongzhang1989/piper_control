@@ -77,6 +77,9 @@ class ManagedController(Ros2ManagedControllerMixin, RobotController):
 
     def info(self):
         data = super().info()
+        if hasattr(self, "sequence_provider"):
+            data["capabilities"].append("moveit_sequence")
+            data["moveit_sequence"] = self.sequence_provider.profile()
         measured = self.backend.read()
         data['precision_mit'] = 'precision_mit' in measured
         data['arm_id'] = measured.get('arm_id')
@@ -176,7 +179,7 @@ def main():
                        calibration_file=args.kinematic_calibration, instance_id=config["id"])
     verify_startup_bindings(model, bindings)
     identity = reserve_namespace(args.namespace)
-    transport = controller = None
+    transport = controller = sequence_server = None
     stopped = threading.Event()
     try:
         with startup_stop_signals():
@@ -187,6 +190,17 @@ def main():
         signal.signal(signal.SIGINT, lambda *_: stopped.set())
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         server = RosControlServer(transport.node, controller, callback_group=transport.group)
+        import yaml
+        from robot_application_toolkit.moveit_server import MoveItSequenceServer
+
+        from .configuration import config_directory
+        from .moveit_sequence import PiperSequenceProvider
+
+        sequence_config = config.get("sequence_planning")
+        if sequence_config is None:
+            sequence_config = yaml.safe_load((config_directory() / "sequence_planning.yaml").read_text())
+        controller.sequence_provider = PiperSequenceProvider(controller, sequence_config)
+        sequence_server = MoveItSequenceServer(transport.node, controller.sequence_provider)
 
         def bool_call(method):
             def invoke(request, response):
@@ -217,11 +231,29 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        if controller:
-            controller.close()
-        if transport:
-            transport.close()
-        identity.close()
+        try:
+            if sequence_server:
+                sequence_server.retire()
+        finally:
+            try:
+                if controller:
+                    controller.close()
+            finally:
+                try:
+                    if transport:
+                        try:
+                            # Drain queued heartbeat callbacks before destroying
+                            # their subscription on Humble's executor.
+                            transport.executor.shutdown(timeout_sec=3.0)
+                            transport.thread.join(timeout=3.0)
+                            if transport.thread.is_alive():
+                                raise RuntimeError("Piper callback executor did not retire")
+                            if sequence_server:
+                                sequence_server.close()
+                        finally:
+                            transport.close()
+                finally:
+                    identity.close()
 
 
 if __name__ == "__main__":
